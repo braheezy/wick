@@ -359,8 +359,8 @@ pub fn foreground(o: Options, a: A, path: Str, id: Str, r: *client.Response, sta
     const waiter = try wait.post(path, id, condition, "", 200);
     defer _ = c.close(waiter);
     if (start) |action| {
-        const route = try fmt(a, "{s}{s}", .{ prefix, action });
-        if (r.open(path, "POST", route, "", 204)) |started| {
+        const start_route = try fmt(a, "{s}{s}", .{ prefix, action });
+        if (r.open(path, "POST", start_route, "", 204)) |started| {
             _ = c.close(started);
         } else |err| {
             // Another client may have started the slot after attachment.

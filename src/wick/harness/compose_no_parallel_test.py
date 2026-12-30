@@ -1,10 +1,10 @@
-"""Check native Compose pull scheduling against a disposable local API socket."""
+"""Check Compose parallel flags using a disposable API socket and offline build previews."""
+import argparse
 import json
 import os
 from pathlib import Path
 import socketserver
 import subprocess
-import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler
@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 
 
 IMAGES = ["alpine:3.22", "busybox:1.37"]
+NO_PARALLEL_WARNING = "option '--no-parallel' is DEPRECATED and will be ignored."
 WARNING = "option '--parallel' is DEPRECATED and will be ignored."
 
 
@@ -68,49 +69,112 @@ def exercise(binary, home):
         worker = threading.Thread(target=server.serve_forever)
         worker.start()
         try:
-            for limit, flags, peak, warnings in (
-                (4, (), 2, 0),
-                (4, ("--no-parallel",), 1, 0),
-                (4, ("--no-parallel=true",), 1, 0),
-                (4, ("--no-parallel", "--no-parallel=false"), 2, 0),
-                (4, ("--no-parallel=false", "--no-parallel"), 1, 0),
-                (4, ("--parallel",), 2, 1),
-                (4, ("--parallel=true",), 2, 1),
-                (4, ("--parallel=false",), 2, 1),
-                (4, ("--parallel=false", "--parallel"), 2, 1),
-                (1, ("--parallel",), 1, 1),
-                (4, ("service0", "--parallel", "service1"), 1, 1),
-                (4, ("--no-parallel", "--parallel"), 1, 1),
-                (4, ("--parallel", "--no-parallel"), 1, 1),
+            for root_flags, environment, file_limit, flags, peak in (
+                ((), None, None, (), 2),
+                ((), "1", None, (), 1),
+                ((), None, "1", (), 1),
+                ((), "2", "1", (), 2),
+                (("--parallel=2",), "invalid", "1", (), 2),
+                (("--parallel=2", "--parallel", "1"), None, None, (), 1),
+                (("--parallel=0",), None, None, (), 2),
+                (("--parallel=-1",), None, None, (), 2),
+                (("--parallel=4",), None, None, ("--no-parallel",), 2),
+                (("--parallel=4",), None, None, ("--no-parallel=true",), 2),
+                (("--parallel=4",), None, None, ("--no-parallel=false",), 2),
+                (("--parallel=4",), None, None, ("--no-parallel=false", "--no-parallel"), 2),
+                (("--parallel=4",), None, None, ("--parallel",), 2),
+                (("--parallel=4",), None, None, ("--parallel=true",), 2),
+                (("--parallel=4",), None, None, ("--parallel=false",), 2),
+                (("--parallel=4",), None, None, ("--parallel=false", "--parallel"), 2),
+                (("--parallel=1",), None, None, ("--parallel", "--no-parallel"), 1),
+                (("--parallel=4",), None, None, ("--no-parallel", "--parallel"), 2),
+                (("--parallel=4",), None, None, ("service0", "--parallel", "service1"), 1),
             ):
                 server.seen = []
                 server.active = server.peak = 0
-                result = subprocess.run([binary, "compose", f"--parallel={limit}", "pull", *flags],
-                                        cwd=home, env=env, timeout=15, capture_output=True, text=True)
+                run_env = dict(env)
+                if environment is not None:
+                    run_env["COMPOSE_PARALLEL_LIMIT"] = environment
+                dotenv = home / ".env"
+                if file_limit is not None:
+                    dotenv.write_text(f"COMPOSE_PARALLEL_LIMIT={file_limit}\n")
+                else:
+                    dotenv.unlink(missing_ok=True)
+                result = subprocess.run([binary, "compose", *root_flags, "pull", *flags],
+                                        cwd=home, env=run_env, timeout=15, capture_output=True, text=True)
                 assert result.returncode == 0, result.stderr
                 assert sorted(server.seen) == sorted(IMAGES), server.seen
-                assert server.peak == peak, (limit, flags, server.peak)
-                assert result.stderr.count(WARNING) == warnings, result.stderr
-                assert WARNING not in result.stdout, result.stdout
+                assert server.peak == peak, (root_flags, flags, server.peak)
+                for flag, warning in (("--parallel", WARNING), ("--no-parallel", NO_PARALLEL_WARNING)):
+                    expected = any(arg.split("=")[0] == flag for arg in flags)
+                    assert result.stderr.count(warning) == expected, result.stderr
+                    assert warning not in result.stdout, result.stdout
             server.seen = []
             for flag in ("--no-parallel=invalid", "--parallel=invalid"):
                 result = subprocess.run([binary, "compose", "pull", flag],
                                         cwd=home, env=env, timeout=10, capture_output=True, text=True)
                 assert result.returncode != 0, result
                 assert WARNING not in result.stderr, result.stderr
+                assert NO_PARALLEL_WARNING not in result.stderr, result.stderr
+            invalid = subprocess.run([binary, "compose", "pull"], cwd=home,
+                                     env=dict(env, COMPOSE_PARALLEL_LIMIT="invalid"),
+                                     timeout=10, capture_output=True, text=True)
+            assert invalid.returncode != 0, invalid
             result = subprocess.run([binary, "compose", "pull", "--parallel=false", "--dry-run"],
                                     cwd=home, env=env, timeout=10, capture_output=True, text=True)
             assert result.returncode == 0, result.stderr
             assert result.stderr.count(WARNING) == 1, result.stderr
             assert sorted(result.stdout.splitlines()) == sorted(f"Would pull {image}" for image in IMAGES)
             assert not server.seen, server.seen
+            (home / "limits.env").write_text("COMPOSE_PARALLEL_LIMIT=1\n")
+            server.active = server.peak = 0
+            result = subprocess.run([binary, "compose", "--env-file", "limits.env", "pull"],
+                                    cwd=home, env=env, timeout=15, capture_output=True, text=True)
+            assert result.returncode == 0, result.stderr
+            assert sorted(server.seen) == sorted(IMAGES), server.seen
+            assert server.peak == 1, server.peak
             assert not (home / ".wick").exists()
         finally:
             server.shutdown()
             worker.join()
 
 
+def exercise_build(binary, home):
+    (home / "compose.yaml").write_text("services:\n  app: {build: .}\n  extra: {build: .}\n")
+    env = dict(HOME=str(home), PATH=os.environ["PATH"], DOCKER_HOST=f"unix://{home}/missing.sock")
+
+    def invoke(*args, environment=env):
+        return subprocess.run([binary, "compose", *args], cwd=home, env=environment,
+                              timeout=10, capture_output=True, text=True)
+
+    for root, tail in (((), ("--print",)), (("--dry-run",), ())):
+        baseline = invoke(*root, "--parallel=1", "build", *tail)
+        assert baseline.returncode == 0, baseline.stderr
+        assert "app" in baseline.stdout and "extra" in baseline.stdout, baseline.stdout
+        for flags in (("--parallel",), ("--parallel=true",), ("--parallel=false",),
+                      ("--parallel=false", "--parallel")):
+            result = invoke(*root, "--parallel=1", "build", *flags, *tail)
+            assert result.returncode == 0, result.stderr
+            assert result.stdout == baseline.stdout, result.stdout
+            assert result.stderr == baseline.stderr, result.stderr
+        assert invoke(*root, "build", "--parallel=invalid", *tail).returncode != 0
+        assert invoke(*root, "build", *tail,
+                      environment=dict(env, COMPOSE_PARALLEL_LIMIT="invalid")).returncode != 0
+        assert invoke(*root, "--parallel=1", "build", *tail,
+                      environment=dict(env, COMPOSE_PARALLEL_LIMIT="invalid")).returncode == 0
+    assert not (home / ".wick").exists()
+
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--build-only", action="store_true")
+    args = parser.parse_args()
+    binary = args.binary.resolve()
+    if not args.build_only:
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as directory:
+            exercise(binary, Path(directory))
+        print("Compose root and legacy parallel flags passed pull scheduling")
     with tempfile.TemporaryDirectory(dir="/private/tmp") as directory:
-        exercise(Path(sys.argv[1]).resolve(), Path(directory))
-    print("Compose pull parallel flag scheduling passed")
+        exercise_build(binary, Path(directory))
+    print("Compose root and legacy parallel flags passed build previews")

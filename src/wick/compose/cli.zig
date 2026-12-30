@@ -6,22 +6,28 @@ const model = @import("model.zig");
 const Str = []const u8;
 const eq = std.mem.eql;
 
-// Docker Compose 5.8.1 --help. -1 removes the client limit. The engine
-// always imposes its own bound on the number of outstanding preparations.
+// Compose v5.8.1 cmd/compose/compose.go resolveMaxConcurrency and
+// pkg/compose/compose.go WithMaxConcurrency. Wick bounds outstanding work.
 fn parallelLimit(value: Str) !u8 {
-    if (eq(u8, value, "-1")) return wire.parallel_max;
-    for (value) |byte| if (!std.ascii.isDigit(byte)) return error.Usage;
-    const n = std.fmt.parseInt(u32, value, 10) catch return error.Usage;
-    if (n == 0) return error.Usage;
+    const digits = if (value.len > 0 and (value[0] == '-' or value[0] == '+'))
+        value[1..]
+    else
+        value;
+    for (digits) |byte| if (!std.ascii.isDigit(byte)) return error.Usage;
+    const n = std.fmt.parseInt(i64, value, 10) catch return error.Usage;
+    if (n <= 0) return wire.parallel_max;
     return @intCast(@min(n, wire.parallel_max));
 }
 
 test "parallel flag clamps to the preparation budget" {
     const t = std.testing;
     try t.expectEqual(1, try parallelLimit("1"));
+    try t.expectEqual(1, try parallelLimit("+1"));
     try t.expectEqual(wire.parallel_max, try parallelLimit("-1"));
+    try t.expectEqual(wire.parallel_max, try parallelLimit("-2"));
+    try t.expectEqual(wire.parallel_max, try parallelLimit("0"));
     try t.expectEqual(wire.parallel_max, try parallelLimit("1024"));
-    for ([_]Str{ "", "0", "1_0", "-2", "x" }) |bad| {
+    for ([_]Str{ "", "-", "1_0", "x" }) |bad| {
         try t.expectError(error.Usage, parallelLimit(bad));
     }
 }
@@ -224,7 +230,6 @@ const Invocation = struct {
                 .profile => try self.selection.enabled.put(arena, value, .null),
                 .@"env-file" => try self.env_files.append(arena, value),
                 .parallel => {
-                    if (self.parallel != null) return error.Usage;
                     self.parallel = try parallelLimit(value);
                 },
                 .file => try self.files.add(value),
@@ -493,6 +498,10 @@ pub fn run(
     var vars = @import("Variables.zig"){ .arena = arena, .host = environ };
     try vars.resolveWorkingDirectory();
     try @import("dotenv.zig").project(&vars, std.mem.span(absolute), options.env_files.items);
+    const parallel = options.parallel orelse if (vars.lookup("COMPOSE_PARALLEL_LIMIT")) |value|
+        try parallelLimit(value)
+    else
+        wire.parallel_default;
     try selection.environment(arena, vars.lookup("COMPOSE_PROFILES") orelse "");
     var result = try model.normalizeFiles(arena, inputs, .{
         .scope = options.scope(),
@@ -514,7 +523,7 @@ pub fn run(
     const live = beginProgress(&options, result.object.get("name").?.string, environ, colors);
     defer if (live) report.finish();
     if (options.pull) |pull| {
-        const width = @import("pulls.zig").limit(options.parallel orelse wire.parallel_default, selection.targets.count() != 0);
+        const width = @import("pulls.zig").limit(parallel, selection.targets.count() != 0);
         return pull.run(arena, result.object.get("services").?.object, environ, width, out);
     }
     if (command) |op| {
@@ -555,7 +564,7 @@ pub fn run(
             .timeout_s = options.timeout_s,
             .selection = selection,
             .scales = options.scales,
-            .parallel = options.parallel orelse wire.parallel_default,
+            .parallel = parallel,
             .command = op,
             .dry = options.dry or op == .plan,
         };
@@ -750,7 +759,6 @@ test "compose rejects incomplete or conflicting flags before project discovery" 
         &.{ "up", "--progress=invalid" },
         &.{ "--progress=json", "pull", "--progress", "quiet" },
         &.{ "build", "--progress" },
-        &.{ "--parallel=2", "--parallel", "3", "plan" },
         &.{ "config", "--format" },
         &.{ "config", "--dry-run=invalid" },
         &.{ "config", "--services", "--images" },

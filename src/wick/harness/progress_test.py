@@ -159,12 +159,12 @@ def exercise_logs(binary, cwd, listener, flags=(), mode="auto", tty=1, global_fl
         assert sorted(re.sub(ansi, b"", data).decode().splitlines()) == sorted(expected), data
 
 
-def exercise_pulls(binary, cwd, listener, action, width, targeted=False, failure=None):
+def exercise_pulls(binary, cwd, listener, action, width, targeted=False, failure=None, env_limit=False):
     (cwd / "compose.yaml").write_text(
         "services:\n  db: {image: alpine}\n  cache: {image: busybox}\n"
         "  web: {image: redis, depends_on: [db, cache]}\n")
     command = [binary, "compose", "-p", "trial", "--progress", "json"]
-    if width == 2:
+    if width == 2 and not env_limit:
         command += ["--parallel", "2"]
     command += ["up", "-d"] if action == "up" else ["pull"]
     if failure == "ignore":
@@ -174,6 +174,8 @@ def exercise_pulls(binary, cwd, listener, action, width, targeted=False, failure
             command.append("--include-deps")
         command.append("web")
     env = dict(HOME=str(cwd), TERM="dumb", DOCKER_HOST=f"unix://{cwd}/sock")
+    if env_limit:
+        env["COMPOSE_PARALLEL_LIMIT"] = str(width)
     requests = []
 
     def finish(conn, fail=False):
@@ -228,6 +230,7 @@ if __name__ == "__main__":
             exercise_pulls(binary_path, home, server, action, 2, failure="stop")
             exercise_pulls(binary_path, home, server, action, 3)
             exercise_pulls(binary_path, home, server, action, 2)
+            exercise_pulls(binary_path, home, server, action, 2, env_limit=True)
             exercise_pulls(binary_path, home, server, action, 1, targeted=True)
         (home / "compose.yaml").write_text("services: {db: {image: alpine}}\n")
         for progress in ("plain", "quiet", "json", None):

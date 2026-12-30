@@ -60,6 +60,8 @@ def main():
         evidence = summarize(json.loads(output.read_text()))
         rejection_checks(client, directory)
         subprocess.run([sys.executable, "-B", COMPARE.with_name("vip_test.py"), "--wick", client], check=True)
+    subprocess.run([sys.executable, "-B", HERE.parent / "harness/compose_no_parallel_test.py",
+                    client, "--build-only"], check=True)
     if args.record:
         BASELINE.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
     elif evidence != json.loads(BASELINE.read_text()):

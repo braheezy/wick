@@ -14,7 +14,7 @@ pub const Options = struct {
     quiet: bool = false,
     progress_mode: ?[]const u8 = null,
     skip_build: bool = false,
-    no_parallel: bool = false,
+    legacy_no_parallel: bool = false,
     legacy_parallel: bool = false,
     ignore_errors: bool = false,
     policy: ?Policy = null,
@@ -37,7 +37,7 @@ pub const Options = struct {
                 },
                 .@"include-deps" => selection.dependencies = true,
                 .@"ignore-buildable" => self.skip_build = true,
-                .@"no-parallel" => self.no_parallel = eq(u8, token.value, "true"),
+                .@"no-parallel" => self.legacy_no_parallel = true,
                 .parallel => self.legacy_parallel = true,
                 .@"ignore-pull-failures" => self.ignore_errors = true,
                 .@"dry-run" => self.dry = true,
@@ -50,6 +50,9 @@ pub const Options = struct {
 
     // cmd/compose/pull.go PreRunE warns once whenever the hidden flag is supplied.
     pub fn warnDeprecated(self: Options) void {
+        if (self.legacy_no_parallel) {
+            std.log.warn("option '--no-parallel' is DEPRECATED and will be ignored.", .{});
+        }
         if (self.legacy_parallel) {
             std.log.warn("option '--parallel' is DEPRECATED and will be ignored.", .{});
         }
@@ -104,7 +107,6 @@ pub const Options = struct {
             jobs[count] = .{ .image = image.name };
             count += 1;
         }
-        const pull_width = if (self.no_parallel) 1 else width;
-        try pulls.run(&engine, jobs[0..count], pull_width, self.ignore_errors);
+        try pulls.run(&engine, jobs[0..count], width, self.ignore_errors);
     }
 };

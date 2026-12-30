@@ -49,6 +49,9 @@ pub const Options = struct {
                 // Compose v5.8.1 build --print ignores this legacy flag.
                 // BuildKit owns context transfer.
                 .compress => {},
+                // Compose v5.8.1 registers this hidden legacy boolean without
+                // binding it to build options. The root limit controls Bake.
+                .parallel => {},
                 // Compose v5.8.1 cmd/compose/build.go registers legacy cleanup flags.
                 // BuildKit manages build execution and cleanup for both values.
                 .@"force-rm", .@"no-rm" => {},

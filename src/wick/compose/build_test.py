@@ -97,7 +97,7 @@ services:
         (root / "Extra").write_text("FROM scratch\nARG MODE\nCOPY $MODE /value\n")
         (root / "override").write_text("arg override")
         try:
-            built = compose("--parallel", "1", "build", "--no-cache",
+            built = compose("--parallel", "1", "build", "--parallel=false", "--no-cache",
                             "--build-arg=MODE=override")
             assert built.count("build ") == 3 and ids() == after
             invoke("docker", "image", "inspect", project + "-extra")

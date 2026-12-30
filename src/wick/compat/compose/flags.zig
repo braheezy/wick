@@ -419,7 +419,7 @@ pub const tables = [_]Table{
             .{ .id = .memory, .handled = true, .short = 'm' },
             .{ .id = .@"no-cache", .kind = .boolean, .handled = true },
             .{ .id = .@"no-rm", .kind = .boolean, .handled = true, .allow_false = true },
-            .{ .id = .parallel, .kind = .boolean },
+            .{ .id = .parallel, .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .print, .kind = .boolean, .handled = true },
             .{ .id = .progress, .handled = true },
             .{ .id = .provenance },

@@ -1780,7 +1780,8 @@ wick compose up -d --no-build
 - Independent targets share one Bake invocation with `--parallel` as the
   jobs limit. Buildx 0.39.1 rejects a smaller jobs limit on linked targets.
   Wick counts each connected set as one job and batches independent sets
-  when needed. BuildKit schedules work inside each set.
+  when needed. The native BuildKit client currently executes targets serially;
+  the global limit is an upper bound on target concurrency.
 
 Local string and mapping contexts resolve from the Compose file directory.
 Dockerfile paths resolve from their context. The mapping supports
@@ -2136,11 +2137,16 @@ health checks and application readiness are outside the timed interval.
 Without service arguments, `wick compose pull` and `wick compose up` pull
 distinct images concurrently. The default is four. Use `--parallel 2` to
 limit concurrency to two or `--parallel -1` for the maximum of eight.
-Use `wick compose pull --no-parallel` to pull sequentially even when the
-global parallel limit is greater than one. `--no-parallel=false` restores
-the ordinary limit. The hidden `pull --parallel[=true|false]` flag is accepted
-with a deprecation warning and leaves scheduling unchanged, matching
-Compose v5.8.1's [pull command](https://github.com/docker/compose/blob/v5.8.1/cmd/compose/pull.go).
+`COMPOSE_PARALLEL_LIMIT` supplies the limit from the shell, project `.env`
+or explicit `--env-file` unless the root flag is present. Nonpositive
+limits select the bounded maximum.
+Compose v5.8.1 registers hidden legacy booleans on `build` and `pull`.
+`build --parallel[=true|false]` is accepted silently. Pull's `--parallel`
+and `--no-parallel` emit one deprecation warning per spelling, regardless
+of the supplied boolean. All leave scheduling governed by the root limit.
+See [build.go](https://github.com/docker/compose/blob/v5.8.1/cmd/compose/build.go),
+[pull.go](https://github.com/docker/compose/blob/v5.8.1/cmd/compose/pull.go)
+and [compose.go](https://github.com/docker/compose/blob/v5.8.1/cmd/compose/compose.go).
 With explicit services, pulls run sequentially,
 including dependencies.
 On pull failure Wick stops scheduling new pulls and waits for active requests
