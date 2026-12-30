@@ -56,6 +56,7 @@ const Invocation = struct {
     remove_orphans: bool = false,
     remove_volumes: bool = false,
     wait_ready: bool = false,
+    wait_timeout_s: i64 = 0,
     foreground: bool = false,
     progress: ?report.Mode = null,
     watch: @import("watch.zig").Options = .{},
@@ -279,10 +280,7 @@ const Invocation = struct {
                 .prune => self.watch.prune = if (eq(u8, token.value, "true"))
                     true
                 else if (eq(u8, token.value, "false")) false else return error.Usage,
-                .timeout => {
-                    if (op == .start or self.timeout_s != null) return error.Usage;
-                    self.timeout_s = try @import("lifecycle.zig").seconds(token.value);
-                },
+                .timeout => try self.setStopTimeout(op, token.value),
                 .volumes => self.remove_volumes = true,
                 .@"remove-orphans" => {
                     if (!startup and op != .down) return error.Usage;
@@ -304,6 +302,8 @@ const Invocation = struct {
                     self.preserve = true;
                 },
                 .wait, .watch => try self.setWaitWatch(op, flag == .wait),
+                .@"wait-timeout" => self.wait_timeout_s =
+                    std.fmt.parseInt(i64, token.value, 10) catch return error.Usage,
                 .@"no-deps" => self.selection.dependencies = false,
                 .build, .@"no-build" => {
                     if (self.builds.mode != .auto) return error.Usage;
@@ -313,6 +313,11 @@ const Invocation = struct {
             }
         }
         try self.finishLifecycle(op, detached);
+    }
+
+    fn setStopTimeout(self: *Invocation, op: plan.Command, value: Str) !void {
+        if (op == .start or self.timeout_s != null) return error.Usage;
+        self.timeout_s = try @import("lifecycle.zig").seconds(value);
     }
 
     fn setWaitWatch(self: *Invocation, op: plan.Command, wait: bool) !void {
@@ -420,6 +425,7 @@ pub fn run(
                 .declared = if (options.remove_orphans) selection.all_services else null,
             },
             .wait_ready = options.wait_ready,
+            .wait_timeout_s = @intCast(@max(0, options.wait_timeout_s)),
             .foreground = options.foreground,
             .timeout_s = options.timeout_s,
             .selection = selection,
@@ -1151,5 +1157,32 @@ test "cat takes a single source before or after the command" {
     for ([_]Args{ &.{ "cat", "-f" }, &.{ "cat", "a", "b" }, &.{ "cat", "--bad" } }) |args| {
         var options = Invocation{};
         try t.expectError(error.Usage, options.parse(t.allocator, args));
+    }
+}
+
+test "up wait timeout uses signed seconds and does not imply wait" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    var cmd: Invocation = .{};
+    try cmd.parse(storage.allocator(), &.{ "up", "--wait", "--wait-timeout", "12" });
+    try t.expect(cmd.wait_ready);
+    try t.expect(!cmd.foreground);
+    try t.expectEqual(12, cmd.wait_timeout_s);
+    cmd = .{};
+    try cmd.parse(storage.allocator(), &.{ "up", "--wait-timeout=0" });
+    try t.expect(!cmd.wait_ready);
+    try t.expect(cmd.foreground);
+    try t.expectEqual(0, cmd.wait_timeout_s);
+    cmd = .{};
+    try cmd.parse(storage.allocator(), &.{ "up", "--wait", "--wait-timeout=-1" });
+    try t.expectEqual(-1, cmd.wait_timeout_s);
+    for ([_]Args{
+        &.{ "up", "--wait-timeout" },
+        &.{ "up", "--wait-timeout=1s" },
+        &.{ "up", "--wait-timeout=9223372036854775808" },
+    }) |args| {
+        cmd = .{};
+        try t.expectError(error.Usage, cmd.parse(storage.allocator(), args));
     }
 }

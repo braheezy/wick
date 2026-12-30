@@ -355,6 +355,36 @@ test "interim extraction messages preserve a coalesced final status and reject e
     }
 }
 
+test "readiness deadline survives interim probe messages and bounds a silent read" {
+    const t = std.testing;
+    const response = try t.allocator.create(Response);
+    defer t.allocator.destroy(response);
+    var pair: [2]i32 = @splat(-1);
+    try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    defer _ = c.close(pair[0]);
+    defer if (pair[1] >= 0) {
+        _ = c.close(pair[1]);
+    };
+    const now_ns = c.clock_gettime_nsec_np(c.CLOCK_UPTIME_RAW);
+    response.* = .{
+        .health = .{ .action = "ready", .name = "db" },
+        .deadline_ns = now_ns + std.time.ns_per_s / 20,
+    };
+    const sample = Probe.header ++
+        "{\"failures\":1,\"retries\":3,\"exit_code\":1}\r\n\r\n";
+    try writeAll(pair[1], sample);
+    try t.expectError(error.RequestTimeout, response.readHead(pair[0]));
+    try t.expect(c.clock_gettime_nsec_np(c.CLOCK_UPTIME_RAW) >= response.deadline_ns.?);
+    // A later service shares the expired deadline, even if a reply is buffered.
+    try writeAll(pair[1], "HTTP/1.1 204 No Content\r\n\r\n");
+    try t.expectError(error.RequestTimeout, response.readHead(pair[0]));
+    response.deadline_ns = c.clock_gettime_nsec_np(c.CLOCK_UPTIME_RAW) + std.time.ns_per_s;
+    _ = c.close(pair[1]);
+    pair[1] = -1;
+    _ = try response.readHead(pair[0]);
+    try response.finish(pair[0]);
+}
+
 // Only print bounded Wick error identifiers. Arbitrary daemon responses may
 // contain secrets or terminal control sequences.
 fn rejectionReason(body: Str) ?Str {
@@ -380,6 +410,7 @@ pub const Response = struct {
     archive_directory: bool = false,
     raw: bool = false,
     receive_timeout_s: u16 = default_timeout_s,
+    deadline_ns: ?u64 = null,
     data: [@import("compose/wire.zig").snapshot_max + 1024]u8 = undefined,
     len: usize = 0,
 
@@ -422,11 +453,27 @@ pub const Response = struct {
     fn read(self: *Response, fd: i32) !bool {
         if (self.len == self.data.len) return error.ResponseTooLarge;
         const space = self.data[self.len..];
+        if (self.deadline_ns) |deadline| try receiveDeadline(fd, deadline);
         const n = c.read(fd, space.ptr, space.len);
         if (n < 0 and std.c._errno().* == c.EAGAIN) return error.RequestTimeout;
         if (n < 0) return error.ReadFailed;
         self.len += @intCast(n);
         return n != 0;
+    }
+
+    fn receiveDeadline(fd: i32, deadline_ns: u64) !void {
+        var event = c.struct_pollfd{ .fd = fd, .events = c.POLLIN, .revents = 0 };
+        // Recompute after each interim response. A closed peer also wakes poll,
+        // allowing read to consume the final response and EOF normally.
+        while (true) {
+            const now_ns = c.clock_gettime_nsec_np(c.CLOCK_UPTIME_RAW);
+            if (now_ns >= deadline_ns) return error.RequestTimeout;
+            const remaining_ms = @divFloor(deadline_ns - now_ns - 1, std.time.ns_per_ms) + 1;
+            const timeout_ms: i32 = @intCast(@min(remaining_ms, std.math.maxInt(i32)));
+            const result = c.poll(&event, 1, timeout_ms);
+            if (result > 0) return;
+            if (result < 0) return error.ReadFailed;
+        }
     }
 
     pub fn pullStream(self: *Response, fd: i32, image: Str) !void {

@@ -24,6 +24,15 @@ Run `wick compose up` to follow output from the selected services. Ctrl+C
 or SIGTERM stops those containers in reverse dependency order. Check the
 stopped containers with `wick compose ps -a`. Use `up -d` to detach or
 `up --wait` to return once the services are running or healthy.
+With Compose 5.8.1's `up --wait-timeout SECONDS`, a positive timeout
+limits the final readiness phase across all selected replicas. The clock
+starts after reconciliation and dependency gates. Probe progress does
+not renew the deadline. On expiry the command fails and leaves the
+started project running for inspection or a subsequent `up --wait`.
+Zero and negative values retain Wick's default readiness watchdog.
+The timeout has no effect without `--wait`.
+Run `python3 -B src/wick/harness/compose_wait_timeout_test.py PATH_TO_WICK`
+against a signed runtime to exercise expiry, reuse, replacement and teardown.
 
 For interactive filtering, run `wick compose up --log-filter` or
 `wick compose logs -f --log-filter` in a terminal. Type `/?` to list services,

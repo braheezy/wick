@@ -29,10 +29,15 @@ pub const Options = struct {
     remove_volumes: bool = false,
     policy: plan.Recreate = .{},
     wait_ready: bool = false,
+    wait_timeout_s: u64 = 0,
     foreground: bool = false,
     timeout_s: ?u8 = null,
     selection: *const @import("profiles.zig").Selection,
     scales: @import("replicas.zig").Overrides,
+
+    fn waitTimeout(self: Options) ?u64 {
+        return if (self.wait_ready) self.wait_timeout_s else null;
+    }
 
     fn limits(self: Options, parallelism: u8) Limits {
         return .{
@@ -148,13 +153,13 @@ pub fn run(
             const target = steps[last];
             if (target.action != .create or !std.mem.eql(u8, key, target.service) or
                 steps[last + 1].action != .start) return error.InvalidRunPlan;
-            _ = try apply(steps[0..last], &engine, limits, false, &entries);
+            _ = try apply(steps[0..last], &engine, limits, null, &entries);
             defer anonymous.cleanup(&engine, target.request.?.mounts_list);
             options.code.* = try @import("stream.zig").run(arena, engine.path, &engine.response, target.request.?);
         } else if (options.foreground) {
             try foreground(arena, steps, &engine, limits, &entries, options.commands);
         } else {
-            const active = try apply(steps, &engine, limits, options.wait_ready, &entries);
+            const active = try apply(steps, &engine, limits, options.waitTimeout(), &entries);
             if (options.command == .up) try endpoints(arena, &engine, active);
         }
     }
@@ -284,7 +289,7 @@ fn foreground(arena: std.mem.Allocator, steps: []const plan.Step, engine: *Engin
     // Match engine/Logs.zig receipt timestamps on the same Darwin host.
     const c = @import("c");
     const since = c.clock_gettime_nsec_np(c.CLOCK_REALTIME);
-    const active = try apply(steps, engine, limits, false, entries);
+    const active = try apply(steps, engine, limits, null, entries);
     try endpoints(arena, engine, active);
     report.finish();
     if (!Signals.stopping.load(.acquire)) {
@@ -626,10 +631,11 @@ fn launchBatch(jobs: []Launch, engine: *Engine, later: []const plan.Step) void {
 
 // Roll back only IDs returned by this invocation. A failed start can leave
 // a running container. Stop it but preserve the failing ID and logs.
-fn apply(steps: []const plan.Step, engine: *Engine, limits: Limits, wait_ready: bool, started: *[wire.slots]Entry) ![]Entry {
+fn apply(steps: []const plan.Step, engine: *Engine, limits: Limits, wait_timeout_s: ?u64, started: *[wire.slots]Entry) ![]Entry {
     var count: usize = 0;
+    var rollback = true;
     errdefer {
-        while (count != 0) {
+        while (rollback and count != 0) {
             count -= 1;
             if (started[count].origin == .kept) continue;
             const grace_s = started[count].grace_s;
@@ -712,7 +718,25 @@ fn apply(steps: []const plan.Step, engine: *Engine, limits: Limits, wait_ready: 
         }
         index += n * 2;
     }
-    if (wait_ready) for (started[0..count]) |*entry| {
+    if (wait_timeout_s) |seconds| {
+        const c = @import("c");
+        const deadline_ns: ?u64 = if (seconds > 0)
+            c.clock_gettime_nsec_np(c.CLOCK_UPTIME_RAW) +| (seconds *| std.time.ns_per_s)
+        else
+            null;
+        engine.response.deadline_ns = deadline_ns;
+        defer engine.response.deadline_ns = null;
+        waitReady(engine, started[0..count]) catch |err| {
+            // Compose leaves the started project running when its wait deadline expires.
+            if (deadline_ns != null and err == error.ReadinessTimeout) rollback = false;
+            return err;
+        };
+    }
+    return started[0..count];
+}
+
+fn waitReady(engine: *Engine, active: []Entry) !void {
+    for (active) |*entry| {
         if (entry.completed) continue;
         const ready = readiness(entry, "ready", true);
         engine.healthy(&entry.id, true, ready) catch |err| {
@@ -720,8 +744,7 @@ fn apply(steps: []const plan.Step, engine: *Engine, limits: Limits, wait_ready: 
             return err;
         };
         ready.done();
-    };
-    return started[0..count];
+    }
 }
 
 test "startup batches respect dependencies, mount barriers, images and host capacity" {
