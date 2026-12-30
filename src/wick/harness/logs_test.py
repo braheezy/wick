@@ -46,6 +46,7 @@ def run(cli, env, streams):
                 raise RuntimeError(("log follow", child.returncode, result))
         finally:
             child.kill()
+    expect((b"end\x00partial", b"diagnostic\n"), "--details", "--since", boundary)
     expect((b"end\x00partial", b"diagnostic\n"), "--since", boundary)
     expect((b"first\n" + line, b""), "--until", boundary)
     expect((b"end\x00partial", b""), "--tail", "1", "-f")

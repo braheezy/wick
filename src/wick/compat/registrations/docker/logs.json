@@ -1,1 +1,1 @@
-{"flags": ["follow", "since", "tail", "timestamps", "until"]}
+{"flags": ["details", "follow", "since", "tail", "timestamps", "until"], "allow_false": ["details"]}

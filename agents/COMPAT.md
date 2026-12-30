@@ -426,15 +426,15 @@ None
 </details>
 
 <details>
-<summary>container logs — 5 of 6 flags accepted</summary>
+<summary>container logs — 6 of 6 flags accepted</summary>
 
 **Accepted**
 
-`--follow`, `--since`, `--tail`, `--timestamps`, `--until`
+`--details`, `--follow`, `--since`, `--tail`, `--timestamps`, `--until`
 
 **Unsupported**
 
-`--details`
+None
 
 </details>
 
@@ -875,15 +875,15 @@ None
 
 - logout — no local flags
 <details>
-<summary>logs — 5 of 6 flags accepted</summary>
+<summary>logs — 6 of 6 flags accepted</summary>
 
 **Accepted**
 
-`--follow`, `--since`, `--tail`, `--timestamps`, `--until`
+`--details`, `--follow`, `--since`, `--tail`, `--timestamps`, `--until`
 
 **Unsupported**
 
-`--details`
+None
 
 </details>
 

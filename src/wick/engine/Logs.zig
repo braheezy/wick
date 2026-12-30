@@ -26,6 +26,7 @@ const Options = struct {
     follow: bool = false,
     wick_retries: bool = false,
     timestamps: bool = false,
+    // Wick has no configured logging attributes, so details preserves the log bytes.
     details: bool = false,
     tail: usize = capacity,
     since: u64 = 0,
@@ -363,6 +364,8 @@ test "log query accepts Docker timestamps and rejects malformed or repeated sele
     try t.expectEqual(1123000000, q.since);
     try t.expectEqual(3000000001, q.until);
     try t.expectEqual(0, q.tail);
+    try t.expect((try Options.parse("/logs?stdout=1&details=1")).details);
+    try t.expect(!(try Options.parse("/logs?stdout=1&details=false")).details);
     try t.expectError(error.MissingStream, Options.parse("/logs?stderr=false"));
     inline for (.{ "tail=-1", "tail=1_0", "since=1.", "until=.2", "until=2.1234567890", "until=1.1.1", "follow=2", "stdout=1", "details=" }) |bad| {
         try t.expectError(error.InvalidLogOption, Options.parse("/logs?stdout=1&" ++ bad));
@@ -390,11 +393,16 @@ test "fragmented lines preserve stream boundaries and original times" {
     view = .{ .options = .{ .stdout = true, .stderr = true, .since = 2 }, .skip = 1 };
     try h.walk(&view, &output);
     try t.expectEqualStrings("err\n\nlast!", output.buf[0..output.used]);
-    output.used = 0;
     output.tty = false;
-    view = .{ .options = .{ .stderr = true } };
-    try h.walk(&view, &output);
-    try t.expectEqualStrings("\x02\x00\x00\x00\x00\x00\x00\x04err\n", output.buf[0..output.used]);
+    for ([_]bool{ false, true }) |details| {
+        output.used = 0;
+        view = .{ .options = .{ .stderr = true, .details = details } };
+        try h.walk(&view, &output);
+        try t.expectEqualStrings(
+            "\x02\x00\x00\x00\x00\x00\x00\x04err\n",
+            output.buf[0..output.used],
+        );
+    }
 }
 
 test "log ring evicts by both bytes and fragment count" {

@@ -369,6 +369,7 @@ fn renderRows(a: A, data: Str, images: bool, quiet: bool, full: bool, template: 
 fn logs(a: A, path: Str, args: []const Str, r: *client.Response) !void {
     var name: Str = "";
     var query: Str = "stdout=1&stderr=1";
+    var details = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -378,6 +379,10 @@ fn logs(a: A, path: Str, args: []const Str, r: *client.Response) !void {
         }
         if (eq(u8, arg, "-t") or eq(u8, arg, "--timestamps")) {
             query = try fmt(a, "{s}&timestamps=1", .{query});
+            continue;
+        }
+        if (eq(u8, arg, "--details") or eq(u8, arg, "--details=false")) {
+            details = eq(u8, arg, "--details");
             continue;
         }
         const k = std.mem.sliceTo(arg, '=');
@@ -395,6 +400,8 @@ fn logs(a: A, path: Str, args: []const Str, r: *client.Response) !void {
         name = arg;
     }
     if (name.len == 0) return error.MissingTarget;
+    // Docker CLI v29.10.2 cli/command/container/logs.go forwards ShowDetails.
+    if (details) query = try fmt(a, "{s}&details=1", .{query});
     const route = try fmt(a, "/containers/{s}/logs?{s}", .{ name, query });
     const fd = try r.open(path, "GET", route, "", 200);
     defer _ = c.close(fd);

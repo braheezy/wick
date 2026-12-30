@@ -257,8 +257,9 @@ kill, pause, unpause, start after exit, restart, removal after exit and forced r
 Docker Engine API v1.52 ContainerLogs supports stdout and stderr selection,
 `--tail N`, `--tail all`, `--since`, `--until`, `--timestamps`, and `--follow`.
 The CLI converts durations and dates to Unix seconds with optional fractional
-nanoseconds. The API uses that decimal form. Wick accepts `--details` and has
-no configured logging attributes to add.
+nanoseconds. The API uses that decimal form. Both Wick logs command spellings
+forward `--details` and `--details=true` as `details=1`. Explicit false disables
+it. Wick has no configured logging attributes to add, so logs remain unchanged.
 
 - PIPE mode retains the most recent 64 KiB or 4,096 transfer fragments per
   service, whichever fills first. Storage is allocated on first output.
