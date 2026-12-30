@@ -15,6 +15,8 @@ const eq = std.mem.eql;
 opts: @import("../compose/commands.zig").Options = .{},
 tty: bool = false,
 stdin: bool = false,
+stdout: bool = true,
+stderr: bool = true,
 detach: bool = false,
 detach_keys: Str = "",
 sig_proxy: bool = false,
@@ -55,7 +57,7 @@ fn flag(o: *Options, key: Str, exec: bool) bool {
         o.stdin = true;
     } else if (eq(u8, key, "--detach")) {
         o.detach = true;
-    } else if (exec and eq(u8, key, "--detach=false")) {
+    } else if (eq(u8, key, "--detach=false")) {
         o.detach = false;
     } else if (!exec and eq(u8, key, "--rm")) {
         o.remove = true;
@@ -264,10 +266,11 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
     }
     _ = try Limits.parse(o.resources);
     const route = if (o.name.len == 0) "/create" else try fmt(a, "/create?name={s}", .{o.name});
-    const selected: CreateStreams = metadata.create_streams orelse .{
+    var selected: CreateStreams = metadata.create_streams orelse .{
         .stdout = !o.detach,
         .stderr = !o.detach,
     };
+    selected.stdin = selected.stdin or (o.stdin and !o.detach);
     const body = try std.json.Stringify.valueAlloc(a, .{
         .NetworkingConfig = try o.networking(a),
         .Image = target,
@@ -279,12 +282,12 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
         .Env = o.opts.env.items,
         .Entrypoint = o.entry,
         .Labels = std.json.Value{ .object = o.labels },
-        .AttachStdin = selected.stdin or (o.stdin and !o.detach),
+        .AttachStdin = selected.stdin,
         .OpenStdin = o.stdin,
         .Tty = o.tty,
         .AttachStdout = selected.stdout,
         .AttachStderr = selected.stderr,
-        .StdinOnce = create and o.stdin,
+        .StdinOnce = o.stdin and selected.stdin,
         .HostConfig = .{
             .BlkioWeight = o.resources.BlkioWeight,
             .Memory = o.resources.Memory,
@@ -313,7 +316,12 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
         .policy = o.pull_policy,
         .cidfile = metadata.cidfile,
     }, r, env);
-    if (!create and !o.detach) return o.foreground(a, path, &id, r, "/start");
+    if (!create and !o.detach) {
+        o.stdin = selected.stdin;
+        o.stdout = selected.stdout;
+        o.stderr = selected.stderr;
+        return o.foreground(a, path, &id, r, "/start");
+    }
     if (!create) _ = c.close(try r.post(path, &id, "/start", "", 204));
     try client.writeAll(1, try fmt(a, "{s}\n", .{&id}));
     return 0;
@@ -328,7 +336,12 @@ pub fn foreground(o: Options, a: A, path: Str, id: Str, r: *client.Response, sta
     defer if (proxy) |p| p.deinit();
     const term = if (o.tty) try Terminal.init(path, prefix, o.stdin) else null;
     defer if (term) |t| t.deinit();
-    const fd = try r.post(path, id, if (o.stdin) "/attach?stream=1&stdin=1&stdout=1&stderr=1" else "/attach?stream=1&stdout=1&stderr=1", "", 101);
+    const route = try fmt(a, "/attach?stream=1{s}{s}{s}", .{
+        if (o.stdin) "&stdin=1" else "",
+        if (o.stdout) "&stdout=1" else "",
+        if (o.stderr) "&stderr=1" else "",
+    });
+    const fd = try r.post(path, id, route, "", 101);
     defer _ = c.close(fd);
     var decoder = stream.Decoder{ .raw = o.tty };
     try decoder.feed(r.data[0..r.len]);

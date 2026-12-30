@@ -612,3 +612,17 @@ separate lifecycle policy.
 Run `python3 -B src/wick/harness/create_attach_test.py zig-out/bin/wick`
 for stock Docker and native CLI wire parity. Supply `--live` with a signed
 runtime to verify creation, inspection, exit, logs and removal.
+
+## Container run attachment streams
+
+`wick container run` and `wick run` accept the same repeated stream flags as
+create. Explicit selection replaces the default output subscriptions, and
+`-i` also selects stdin. Explicit attachment conflicts with detached run
+(Docker CLI 29.10.2 `cli/command/container/run.go`).
+The Engine API v1.52 attach request subscribes to the requested streams,
+while container logs retain all output. A TTY merges output into stdout.
+Selecting stdin without `-i` leaves guest stdin closed.
+
+Run `python3 -B src/wick/harness/run_attach_test.py zig-out/bin/wick` for
+wire parity with the pinned Docker CLI, or supply `--live` for a disposable
+engine check of output, stdin, inspect, logs, exit status and removal.

@@ -223,7 +223,7 @@ pub fn selectStreams(self: *Detached, path: []const u8) !void {
     while (fields.next()) |field| {
         if (!stream and std.mem.eql(u8, field, "stream=1")) {
             stream = true;
-        } else if (self.open_stdin and !input and std.mem.eql(u8, field, "stdin=1")) {
+        } else if (!input and std.mem.eql(u8, field, "stdin=1")) {
             input = true;
         } else if (!out and std.mem.eql(u8, field, "stdout=1")) {
             out = true;
@@ -237,8 +237,9 @@ pub fn selectStreams(self: *Detached, path: []const u8) !void {
             keys_seen = true;
         } else return error.UnsupportedQuery;
     }
-    if (!stream or (!out and !err)) return error.MissingStream;
-    self.attach_stdin = input;
+    if (!stream or (!input and !out and !err)) return error.MissingStream;
+    // A subscription cannot open guest stdin after container creation.
+    self.attach_stdin = input and self.open_stdin;
     self.attach_stdout = out;
     self.attach_stderr = err;
 }
@@ -852,7 +853,19 @@ test "pooled attach rejects unsupported streams and distinguishes log truncation
     const t = std.testing;
     var service: Detached = .{};
     try t.expectError(error.MissingStream, service.selectStreams("/attach?stdout=1"));
-    try t.expectError(error.UnsupportedQuery, service.selectStreams("/attach?stream=1&stdout=1&stdin=1"));
+    try service.selectStreams("/attach?stream=1&stdin=1");
+    try t.expect(!service.attach_stdin);
+    try t.expect(!service.attach_stdout and !service.attach_stderr);
+    service.open_stdin = true;
+    try service.selectStreams("/attach?stream=1&stdin=1");
+    try t.expect(service.attach_stdin);
+    try t.expectEqual(.duplex, service.streamMode(true));
+    try t.expectError(error.MissingStream, service.selectStreams("/attach?stream=1"));
+    try t.expectError(error.UnsupportedQuery, service.selectStreams(
+        "/attach?stream=1&stdin=1&stdin=1",
+    ));
+    service.open_stdin = false;
+    try service.selectStreams("/attach?stream=1&stdin=1");
     try t.expectError(error.UnsupportedQuery, service.selectStreams("/attach?stream=1&stdout=1&stdout=1"));
     try t.expect(!service.attach_stdout and !service.attach_stderr);
     try t.expectError(error.BadGuestFrame, service.exitStatus("0!", true));

@@ -107,10 +107,9 @@ pub fn exchange(self: *Attach, server: *Server, transfer: *Transfer) !?usize {
     d.logs.append(frame.kind, data);
     if (!self.mode.attached()) return 1;
     if (self.truncated) return 1;
-    if (!self.mode.terminal()) {
-        if (frame.kind == 'O' and !d.attach_stdout) return 1;
-        if (frame.kind == 'E' and !d.attach_stderr) return 1;
-    }
+    // The guest sends merged terminal output as stdout.
+    if (frame.kind == 'O' and !d.attach_stdout) return 1;
+    if (frame.kind == 'E' and !d.attach_stderr) return 1;
     return self.output(&server.attached, transfer, frame.kind == 'O');
 }
 
@@ -194,4 +193,31 @@ test "TTY input survives a closed attachment and accepts a replacement" {
     try t.expectEqual(1, (try attach.retry(&server.attached, false)).?);
     try t.expectEqual(pair[0], server.attached);
     try t.expectEqual(0, attach.pending.len);
+}
+
+test "terminal attachment only sends selected output" {
+    const t = std.testing;
+    var server = Server{ .listener = -1, .state = .running };
+    server.detached.tty = true;
+    const attach = &server.detached.attach;
+    attach.mode = .tty;
+    defer server.detached.logs.clear();
+    defer attach.clear();
+    var pair: [2]i32 = undefined;
+    try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    server.attached = pair[0];
+    defer Server.close(server.attached);
+    defer Server.close(pair[1]);
+
+    var transfer: Transfer = .{ .frame = try wire.Frame.decode("O1") };
+    transfer.packet[8] = 'x';
+    try server.detached.selectStreams("/attach?stream=1&stderr=1");
+    try t.expectEqual(1, (try attach.exchange(&server, &transfer)).?);
+    var byte: u8 = 0;
+    try t.expectEqual(-1, c.recv(pair[1], &byte, 1, c.MSG_DONTWAIT));
+    try t.expectEqual(c.EAGAIN, std.c._errno().*);
+    try server.detached.selectStreams("/attach?stream=1&stdout=1");
+    try t.expectEqual(1, (try attach.exchange(&server, &transfer)).?);
+    try t.expectEqual(1, c.recv(pair[1], &byte, 1, c.MSG_DONTWAIT));
+    try t.expectEqual('x', byte);
 }

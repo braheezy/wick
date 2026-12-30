@@ -83,7 +83,7 @@ def socket_fixture(wick, home):
                         assert result.returncode != 0 and not result.stdout, result
                         assert len(requests) == before, requests
             before = len(requests)
-            for command in (("create", "--attach"), ("run", "-a", "stdout", "alpine")):
+            for command in (("create", "--attach"), ("run", "--attach")):
                 result = subprocess.run([wick, *command], env=env, capture_output=True, timeout=10)
                 assert result.returncode != 0 and len(requests) == before, result
         finally:

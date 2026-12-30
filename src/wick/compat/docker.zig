@@ -105,6 +105,7 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
     var restart_text: Str = "no";
     var auto_remove = false;
     var tty = false;
+    var detached = false;
     while (try scanner.next()) |token| {
         if (token.id) |id| {
             if (try collectKeyValue(arena, target, id, token.value, &environment, &labels)) continue;
@@ -112,7 +113,8 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
                 try Annotations.append(arena, &annotations, token.value);
                 continue;
             }
-            if (try collectCreateStream(target, id, token.value, &create_streams)) continue;
+            if (try collectCreateStream(target, id, token.value, &create_streams, &detached))
+                continue;
             if (id == .@"add-host") {
                 try appendHost(arena, &extra_hosts, token.value);
                 continue;
@@ -163,7 +165,7 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
             }
         }
     }
-    try validateCreateOptions(annotations, pull_index, argv.items);
+    try validateCreateOptions(annotations, pull_index, argv.items, .{ .detached = detached, .streams = create_streams });
     const restart_policy = try parseRestartPolicy(restart_text, .{
         .auto_remove = auto_remove,
         .tty = tty,
@@ -213,14 +215,22 @@ fn collectCreateStream(
     id: schema.Flag,
     value: Str,
     streams: *?CreateStreams,
+    detached: *bool,
 ) !bool {
-    if (target != .create or id != .attach) return false;
+    if (target == .run and id == .detach) detached.* = !std.mem.eql(u8, value, "false");
+    if ((target != .create and target != .run) or id != .attach) return false;
     if (streams.* == null) streams.* = .{};
     try streams.*.?.add(value);
     return true;
 }
 
-fn validateCreateOptions(annotations: std.json.ObjectMap, pull_index: ?usize, argv: Args) !void {
+fn validateCreateOptions(
+    annotations: std.json.ObjectMap,
+    pull_index: ?usize,
+    argv: Args,
+    attachment: struct { detached: bool, streams: ?CreateStreams },
+) !void {
+    if (attachment.detached and attachment.streams != null) return error.ConflictingAttachAndDetach;
     try Annotations.validate(annotations);
     if (pull_index) |index| {
         _ = try @import("../runtime/pull_policy.zig").Policy.parse(argv[index]);
@@ -685,7 +695,19 @@ test "Docker create collects explicit streams before the image" {
             "create", "--attach", invalid, "alpine",
         }));
     }
-    try t.expectError(error.NotYetSupported, parse(a, &.{ "run", "-a", "stdout", "alpine" }));
+    const run = try parse(a, &.{ "container", "run", "-a", "stdout", "alpine", "-a" });
+    try t.expectEqual(CreateStreams{ .stdout = true }, run.create_streams.?);
+    try t.expectEqualStrings("-a", run.args[2]);
+    try t.expectError(error.ConflictingAttachAndDetach, parse(a, &.{
+        "run", "-d", "-a", "stdin", "alpine",
+    }));
+    try t.expectError(error.ConflictingAttachAndDetach, parse(a, &.{
+        "run", "-a", "stderr", "--detach", "alpine",
+    }));
+    const foreground = try parse(a, &.{
+        "run", "-d", "--detach=false", "-a", "stderr", "alpine",
+    });
+    try t.expectEqual(CreateStreams{ .stderr = true }, foreground.create_streams.?);
 }
 
 test "container inspect size accepts the pinned boolean spellings" {
