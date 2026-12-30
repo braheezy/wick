@@ -1225,8 +1225,10 @@ With Docker Compose 5.8.1's `start --wait`
 (`cmd/compose/start.go`, `pkg/compose/start.go`), Wick waits for running
 or healthy status of selected existing containers, including already running
 replicas. It preserves IDs and leaves containers available on readiness
-failure. The default readiness watchdog applies. The separate
-`start --wait-timeout` flag remains unsupported.
+failure. A positive `start --wait --wait-timeout SECONDS` limits the final
+readiness phase across the selected replicas after existing containers have
+started. Zero and negative values retain Wick's default readiness watchdog.
+The timeout has no effect without `--wait`.
 Run `python3 -B src/wick/harness/compose_start_wait_test.py PATH_TO_WICK`
 to check the native CLI through a disposable engine socket. Append
 `--live` for a guest-backed health and retention check using a signed runtime.

@@ -1458,6 +1458,39 @@ test "compose start wait selects existing containers without foreground startup"
     try t.expectError(error.Usage, cmd.parse(storage.allocator(), &.{ "start", "--wait=bad" }));
 }
 
+test "compose start wait timeout uses signed seconds and requires wait for readiness" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    for ([_]Args{
+        &.{ "start", "api", "--wait", "--wait-timeout", "12" },
+        &.{ "start", "--wait", "--wait-timeout=12", "api" },
+    }) |args| {
+        var cmd: Invocation = .{};
+        try cmd.parse(arena, args);
+        try t.expect(cmd.wait_ready);
+        try t.expectEqual(12, cmd.wait_timeout_s);
+        try t.expect(!cmd.foreground);
+        try t.expect(cmd.selection.targets.contains("api"));
+    }
+    var cmd: Invocation = .{};
+    try cmd.parse(arena, &.{ "start", "--wait-timeout=1" });
+    try t.expect(!cmd.wait_ready);
+    try t.expectEqual(1, cmd.wait_timeout_s);
+    cmd = .{};
+    try cmd.parse(arena, &.{ "start", "--wait", "--wait-timeout=-1" });
+    try t.expectEqual(-1, cmd.wait_timeout_s);
+    for ([_]Args{
+        &.{ "start", "--wait-timeout" },
+        &.{ "start", "--wait-timeout=1s" },
+        &.{ "start", "--wait-timeout=9223372036854775808" },
+    }) |args| {
+        cmd = .{};
+        try t.expectError(error.Usage, cmd.parse(arena, args));
+    }
+}
+
 test "down image removal retains selected image metadata and composes with volumes" {
     const t = std.testing;
     var storage = std.heap.ArenaAllocator.init(t.allocator);

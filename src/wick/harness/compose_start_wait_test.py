@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def container(service, number, digit, state, project="trial"):
@@ -38,7 +39,7 @@ def exercise(binary, home, listener):
                         container("api", 1, "d", "running", "foreign"),
                     ])
 
-    def request(method, route, status, body=b"", waiting=False):
+    def request(method, route, status, body=b"", waiting=False, delay=0):
         assert select.select([listener], [], [], 5)[0], (method, route)
         conn, _ = listener.accept()
         conn.settimeout(5)
@@ -57,6 +58,11 @@ def exercise(binary, home, listener):
                 assert child.poll() is None
                 assert not select.select([listener], [], [], 0.1)[0]
                 assert child.poll() is None
+            if status is None:
+                # A readiness timeout closes the request without an engine reply.
+                assert conn.recv(1) == b""
+                return
+            time.sleep(delay)
             conn.sendall(b"HTTP/1.1 " + status + b"\r\nConnection: close\r\n\r\n" + body)
 
     def route(digit, action):
@@ -64,8 +70,22 @@ def exercise(binary, home, listener):
 
     cases = [
         (("start", "api"), [("a", "start", b"204 No Content")], True),
+        (("start", "--wait-timeout=1", "api"), [("a", "start", b"204 No Content")], True),
+        (("start", "--wait-timeout=1", "--wait=false", "api"), [
+            ("a", "start", b"204 No Content"),
+        ], True),
         (("start", "--wait=false", "api"), [("a", "start", b"204 No Content")], True),
         (("start", "api", "--wait"), [
+            ("a", "start", b"204 No Content"),
+            ("a", "wick-ready", b"204 No Content"),
+            ("b", "wick-ready", b"204 No Content"),
+        ], True),
+        (("start", "--wait", "--wait-timeout=0", "api"), [
+            ("a", "start", b"204 No Content"),
+            ("a", "wick-ready", b"204 No Content"),
+            ("b", "wick-ready", b"204 No Content"),
+        ], True),
+        (("start", "--wait", "--wait-timeout=-1", "api"), [
             ("a", "start", b"204 No Content"),
             ("a", "wick-ready", b"204 No Content"),
             ("b", "wick-ready", b"204 No Content"),
@@ -82,7 +102,7 @@ def exercise(binary, home, listener):
             ("b", "wick-ready", b"409 Conflict"),
         ], False),
         (("start", "--wait", "missing"), [], True),
-        (("start", "--dry-run", "--wait", "api"), [], True),
+        (("start", "--dry-run", "--wait", "--wait-timeout=1", "api"), [], True),
     ]
     for args, requests, success in cases:
         with subprocess.Popen([binary, "compose", "-p", "trial", *args],
@@ -104,9 +124,33 @@ def exercise(binary, home, listener):
                     child.kill()
                     child.wait()
 
+    # One deadline spans a resumed replica and an already-running replica.
+    # A stalled second request must close without any rollback or other mutations.
+    with subprocess.Popen([binary, "compose", "-p", "trial", "start", "--wait",
+                           "--wait-timeout=2", "api"], cwd=home, env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        try:
+            request("GET", "/v1.52/wick/compose/v1", b"200 OK",
+                    json.dumps(snapshot).encode())
+            # Starting the container is outside the final readiness budget.
+            request("POST", route("a", "start"), b"204 No Content", delay=2.1)
+            start = time.monotonic()
+            request("POST", route("a", "wick-ready"), b"204 No Content", delay=1.4)
+            request("POST", route("b", "wick-ready"), None)
+            elapsed = time.monotonic() - start
+            stdout, stderr = child.communicate(timeout=5)
+            assert child.returncode != 0, (stdout, stderr)
+            assert b"readiness timeout" in (stdout + stderr).lower(), (stdout, stderr)
+            assert 1.8 <= elapsed < 3, elapsed
+            assert not select.select([listener], [], [], 0)[0]
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
     # Repeating start --wait on running containers still performs readiness checks.
     snapshot["containers"][0]["state"] = "running"
-    with subprocess.Popen([binary, "compose", "-p", "trial", "start", "--wait", "api"],
+    with subprocess.Popen([binary, "compose", "-p", "trial", "start", "--wait", "--wait-timeout=10", "api"],
                           cwd=home, env=env, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE) as child:
         try:
@@ -129,7 +173,7 @@ def exercise_live(binary, home):
     (home / "compose.yaml").write_text("""services:
   api:
     image: alpine
-    command: ["sh", "-c", "sleep 2; touch /tmp/ready; exec sleep 300"]
+    command: ["sh", "-c", "if [ ! -f /tmp/hold-ready ]; then sleep 2; touch /tmp/ready; fi; exec sleep 300"]
     stop_grace_period: 1s
     healthcheck:
       test: ["CMD", "test", "-f", "/tmp/ready"]
@@ -162,9 +206,17 @@ def exercise_live(binary, home):
         stack("start", "--wait", "api")
         assert run("inspect", "-f", "{{.State.Health.Status}}",
                    ids["api"]).stdout.strip() == "healthy"
+        stack("exec", "-T", "api", "touch", "/tmp/hold-ready")
         stack("exec", "-T", "api", "rm", "-f", "/tmp/ready")
         stack("stop", "api")
-        stack("start", "--wait", "api")
+        failed = stack("start", "--wait", "--wait-timeout=1", "api", check=False)
+        assert failed.returncode != 0, failed
+        assert "readiness timeout" in (failed.stdout + failed.stderr).lower(), failed
+        assert stack("ps", "-q", "api").stdout.strip() == ids["api"]
+        assert run("inspect", "-f", "{{.State.Running}}",
+                   ids["api"]).stdout.strip() == "true"
+        stack("exec", "-T", "api", "touch", "/tmp/ready")
+        stack("start", "--wait", "--wait-timeout=10", "api")
         assert run("inspect", "-f", "{{.State.Health.Status}}",
                    ids["api"]).stdout.strip() == "healthy"
         stack("start", "--wait", "api")

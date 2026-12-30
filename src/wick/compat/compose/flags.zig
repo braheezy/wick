@@ -783,7 +783,7 @@ pub const tables = [_]Table{
             .{ .id = .@"dry-run", .kind = .boolean, .handled = true },
             .{ .id = .progress, .handled = true },
             .{ .id = .wait, .kind = .boolean, .handled = true, .allow_false = true },
-            .{ .id = .@"wait-timeout", .kind = .signed },
+            .{ .id = .@"wait-timeout", .kind = .signed, .handled = true },
         },
     },
     .{

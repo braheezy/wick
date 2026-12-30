@@ -229,15 +229,15 @@ None
 </details>
 
 <details>
-<summary>start — 2 of 3 flags accepted</summary>
+<summary>start — 3 of 3 flags accepted</summary>
 
 **Accepted**
 
-`--dry-run`, `--wait`
+`--dry-run`, `--wait`, `--wait-timeout`
 
 **Unsupported**
 
-`--wait-timeout`
+None
 
 </details>
 

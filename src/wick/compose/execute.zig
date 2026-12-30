@@ -170,7 +170,7 @@ fn detached(
     const active = try apply(steps, engine, limits, options.waitTimeout(), entries);
     if (options.command == .start and options.wait_ready) {
         // Readiness failure leaves existing services available for inspection.
-        try waitReady(engine, active);
+        try waitReady(engine, active, options.wait_timeout_s);
     }
     if (options.command == .up) try endpoints(arena, engine, active);
 }
@@ -828,23 +828,23 @@ fn apply(steps: []const plan.Step, engine: *Engine, limits: Limits, wait_timeout
         index += n * 2;
     }
     if (wait_timeout_s) |seconds| {
-        const c = @import("c");
-        const deadline_ns: ?u64 = if (seconds > 0)
-            c.clock_gettime_nsec_np(c.CLOCK_UPTIME_RAW) +| (seconds *| std.time.ns_per_s)
-        else
-            null;
-        engine.response.deadline_ns = deadline_ns;
-        defer engine.response.deadline_ns = null;
-        waitReady(engine, started[0..count]) catch |err| {
+        waitReady(engine, started[0..count], seconds) catch |err| {
             // Compose leaves the started project running when its wait deadline expires.
-            if (deadline_ns != null and err == error.ReadinessTimeout) rollback = false;
+            if (seconds > 0 and err == error.ReadinessTimeout) rollback = false;
             return err;
         };
     }
     return started[0..count];
 }
 
-fn waitReady(engine: *Engine, active: []Entry) !void {
+fn waitReady(engine: *Engine, active: []Entry, seconds: u64) !void {
+    const c = @import("c");
+    engine.response.deadline_ns = if (seconds > 0)
+        c.clock_gettime_nsec_np(c.CLOCK_UPTIME_RAW) +| (seconds *| std.time.ns_per_s)
+    else
+        null;
+    defer engine.response.deadline_ns = null;
+
     for (active) |*entry| {
         if (entry.completed) continue;
         const ready = readiness(entry, "ready", true);
