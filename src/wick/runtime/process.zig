@@ -276,6 +276,7 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
             .RestartPolicy = metadata.restart_policy.wire(),
             .CapAdd = o.added,
             .CapDrop = o.drops.items,
+            .Annotations = std.json.Value{ .object = metadata.annotations },
             .AutoRemove = o.remove,
             .Binds = o.binds.items,
             .Mounts = o.mounts.items,

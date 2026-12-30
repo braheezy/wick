@@ -56,6 +56,7 @@ identity: @import("../compose/wire.zig").Identity = .{},
 command: @import("../container/Command.zig") = .{},
 environment: @import("../container/Environment.zig") = .{},
 labels: @import("../container/labels.zig").Stored = .{},
+annotations: @import("../container/Annotations.zig") = .{},
 user: @import("../container/identity.zig").Stored = .{},
 extra_hosts: @import("../network/extra_hosts.zig").Stored = .{},
 limits: @import("../container/Limits.zig") = .{},
@@ -285,6 +286,7 @@ pub fn matches(self: *const Detached, path: []const u8) ?[]const u8 {
 
 pub fn clearMetadata(self: *Detached) void {
     self.labels.clear();
+    self.annotations.clear();
     self.extra_hosts.clear();
     self.command.clear();
     self.environment.clear();
@@ -293,7 +295,7 @@ pub fn clearMetadata(self: *Detached) void {
 pub fn entryExtra(self: *const Detached) usize {
     // A control byte in Command may expand to a six-byte JSON escape.
     const endpoint: usize = if (self.private) 320 * @as(usize, @popCount(self.identity.membership)) else 0;
-    return self.labels.json.len + 6 * self.command.text.len + endpoint;
+    return self.annotations.json.len + self.labels.json.len + 6 * self.command.text.len + endpoint;
 }
 
 // Engine v1.52 ContainerList. Emit a single snapshot of all occupied slots.
@@ -376,6 +378,7 @@ pub fn writeEntry(self: *const Detached, server: *const Server, writer: *std.Io.
         .Command = self.command.text,
         .Created = self.created_s,
         .Labels = self.labels.view(self.identity),
+        .HostConfig = .{ .Annotations = self.annotations },
         .Ports = ports[0..if (server.state == .running) server.bindings.len else 0],
         .State = self.listState(server),
         .Status = switch (server.state) {
@@ -478,6 +481,7 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
     // argv twice and the pre-encoded environment and directory once.
     var buffer: [
         24576 + @import("../container/labels.zig").bytes_max + 5120 +
+            @import("../container/Annotations.zig").bytes_max +
             2 * @import("../container/launch.zig").settings_max
     ]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
@@ -529,6 +533,7 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
         },
         .RestartCount = self.restart_count,
         .HostConfig = .{
+            .Annotations = self.annotations,
             .RestartPolicy = self.policy.wire(),
             .AutoRemove = server.automatic,
             .PortBindings = @import("../network/publish.zig").Ports{ .bindings = server.requested_bindings.slice() },

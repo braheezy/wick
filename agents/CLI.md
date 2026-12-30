@@ -478,3 +478,18 @@ are represented in the reference topics, and runs the offline site checks. Revie
 the parser and behavior sources listed in the report. The reference covers
 Wick extensions and differences. Standard Docker and Compose commands link
 to upstream documentation.
+
+## Container create annotations
+
+`wick container create` and `wick create` accept repeated `--annotation KEY=VALUE`.
+Docker CLI 29.10.2 `cli/command/container/opts.go` and `opts/opts.go`
+define the map syntax, including bare keys with empty values, embedded
+equals signs and last-value precedence. Engine API v1.52
+`HostConfig.Annotations` retains up to 128 entries and 4096 encoded JSON bytes
+per Wick container. Inspect and the Engine container list expose this metadata
+throughout the slot lifecycle. Wick uses a native guest launcher, so
+annotations have no runtime-specific side effects.
+
+Run `python3 -B src/wick/harness/create_annotation_test.py zig-out/bin/wick`
+for stock Docker and native CLI wire parity. Supply `--live` with a signed
+runtime to verify creation, start, inspect, exit and removal on a disposable engine.

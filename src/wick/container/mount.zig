@@ -43,6 +43,7 @@ pub const HostConfig = struct {
     PidsLimit: ?i64 = null,
     CgroupParent: []const u8 = "",
     OomKillDisable: ?bool = null,
+    Annotations: ?std.json.Value = null,
     AutoRemove: bool = false,
     PortBindings: ?std.json.Value = null,
     PublishAllPorts: bool = false,

@@ -320,6 +320,7 @@ fn metadata(ctx: *Create, path: []const u8) !Progress {
     }
     if (!image_run and extra_hosts.len != 0) return error.UnsupportedFixture;
     detached.extra_hosts = try @import("../network/extra_hosts.zig").Stored.init(extra_hosts, private);
+    try detached.annotations.save(host.Annotations);
     detached.labels = try @import("../container/labels.zig").Stored.create(detached.identity, value.Labels, container_name);
     return .proceed;
 }
@@ -560,10 +561,12 @@ fn commit(ctx: *Create, next: u8) !void {
     self.execution = .{};
     self.detached.logs.clear();
     std.debug.assert(self.detached.labels.json.len == 0);
+    std.debug.assert(self.detached.annotations.json.len == 0);
     std.debug.assert(self.detached.environment.json.len == 0);
     self.detached = detached.*;
     detached.extra_hosts = .{};
     detached.labels = .{};
+    detached.annotations = .{};
     detached.command = .{};
     detached.environment = .{};
     self.online = ctx.online;

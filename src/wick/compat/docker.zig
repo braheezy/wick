@@ -8,6 +8,7 @@ const Text = [:0]const u8;
 const hosts = @import("../network/extra_hosts.zig");
 const kv = @import("../runtime/kv_file.zig");
 const RestartPolicy = @import("../container/restart.zig");
+const Annotations = @import("../container/Annotations.zig");
 const Args = []const Text;
 const Invocation = @This();
 
@@ -16,6 +17,7 @@ target: schema.Command,
 args: Args,
 environment: kv.Input = .{},
 labels: kv.Input = .{},
+annotations: std.json.ObjectMap = .empty,
 extra_hosts: []const Str = &.{},
 restart_policy: RestartPolicy = .{},
 start_attachment: ?StartAttachment = null,
@@ -36,6 +38,7 @@ pub const StartAttachment = struct {
 pub const ProcessMetadata = struct {
     environment: std.ArrayList(Str),
     labels: std.json.ObjectMap,
+    annotations: std.json.ObjectMap,
     extra_hosts: []const Str,
     restart_policy: RestartPolicy,
     cidfile: Str,
@@ -45,6 +48,7 @@ pub fn resolveMetadata(self: Invocation, arena: std.mem.Allocator, env: std.proc
     return .{
         .environment = try kv.resolve(arena, env, self.environment),
         .labels = try kv.resolveLabels(arena, self.labels),
+        .annotations = self.annotations,
         .extra_hosts = self.extra_hosts,
         .restart_policy = self.restart_policy,
         .cidfile = self.cidfile,
@@ -73,6 +77,7 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
     var cidfile: Str = "";
     var environment: kv.Input = .{};
     var labels: kv.Input = .{};
+    var annotations: std.json.ObjectMap = .empty;
     var extra_hosts: std.ArrayList(Str) = .empty;
     var restart_text: Str = "no";
     var auto_remove = false;
@@ -80,6 +85,10 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
     while (try scanner.next()) |token| {
         if (token.id) |id| {
             if (try collectKeyValue(arena, target, id, token.value, &environment, &labels)) continue;
+            if (id == .annotation) {
+                try Annotations.append(arena, &annotations, token.value);
+                continue;
+            }
             if (id == .@"add-host") {
                 try appendHost(arena, &extra_hosts, token.value);
                 continue;
@@ -122,9 +131,7 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
             }
         }
     }
-    if (pull_index) |index| {
-        _ = try @import("../runtime/pull_policy.zig").Policy.parse(argv.items[index]);
-    }
+    try validateCreateOptions(annotations, pull_index, argv.items);
     const restart_policy = try RestartPolicy.parseDocker(restart_text);
     if (restart_policy.mode != .no and (auto_remove or tty))
         return error.RestartRequiresPersistentContainer;
@@ -139,12 +146,20 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
         .args = argv.items,
         .environment = environment,
         .labels = labels,
+        .annotations = annotations,
         .extra_hosts = extra_hosts.items,
         .restart_policy = restart_policy,
         .cidfile = cidfile,
         .start_attachment = try startAttachment(arena, target, argv.items[1..]),
         .attachment = try attachmentOptions(arena, target, argv.items[1..]),
     };
+}
+
+fn validateCreateOptions(annotations: std.json.ObjectMap, pull_index: ?usize, argv: Args) !void {
+    try Annotations.validate(annotations);
+    if (pull_index) |index| {
+        _ = try @import("../runtime/pull_policy.zig").Policy.parse(argv[index]);
+    }
 }
 
 fn attachmentOptions(arena: std.mem.Allocator, target: schema.Command, args: Args) !?Attachment {
@@ -433,4 +448,34 @@ test "Docker container exec normalizes detach and preserves guest flags" {
     const expected: Args = &.{ "exec", "--detach", "--detach=false", "app", "echo", "--detach" };
     try t.expectEqual(expected.len, result.args.len);
     for (expected, result.args) |left, right| try t.expectEqualStrings(left, right);
+}
+
+test "Docker create parses annotations as a last-value-wins map before the image" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const result = try parse(a, &.{
+        "container",                "create",             "--annotation", "a=first",
+        "--annotation=a=last=part", "--annotation",       "bare",         "--annotation",
+        "empty=",                   "--annotation",       "comma=a,b",    "alpine",
+        "echo",                     "--annotation=guest",
+    });
+    try t.expectEqual(.create, result.target);
+    try t.expectEqual(4, result.annotations.count());
+    try t.expectEqualStrings("last=part", result.annotations.get("a").?.string);
+    try t.expectEqualStrings("", result.annotations.get("bare").?.string);
+    try t.expectEqualStrings("", result.annotations.get("empty").?.string);
+    try t.expectEqualStrings("a,b", result.annotations.get("comma").?.string);
+    try t.expectEqualStrings("--annotation=guest", result.args[3]);
+    const alias = try parse(a, &.{ "create", "--annotation", "=value", "alpine" });
+    try t.expectEqualStrings("value", alias.annotations.get("").?.string);
+    try t.expectError(error.Usage, parse(a, &.{ "create", "--annotation" }));
+    try t.expectError(error.NotYetSupported, parse(a, &.{
+        "run", "--annotation", "a=b", "alpine",
+    }));
+    const large: [Annotations.bytes_max + 1:0]u8 = @splat('x');
+    try t.expectError(error.AnnotationsTooLarge, parse(a, &.{
+        "create", "--annotation", &large, "alpine",
+    }));
 }

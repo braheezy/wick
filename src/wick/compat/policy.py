@@ -73,7 +73,7 @@ CREATE = {
     },
     "HostConfig": {
         "partial": """NetworkMode RestartPolicy ExtraHosts Binds Mounts CapAdd CapDrop SecurityOpt
-            ReadonlyRootfs AutoRemove PortBindings PidMode Tmpfs Memory NanoCpus PidsLimit""",
+            ReadonlyRootfs AutoRemove PortBindings PidMode Tmpfs Memory NanoCpus PidsLimit Annotations""",
         "excluded": """CpuCount CpuPercent IOMaximumBandwidth IOMaximumIOps Runtime
             BlkioWeightDevice BlkioDeviceReadBps BlkioDeviceReadIOps BlkioDeviceWriteBps BlkioDeviceWriteIOps""",
         "unsupported": """Privileged GroupAdd Devices DeviceRequests DeviceCgroupRules

@@ -2366,3 +2366,54 @@ test "image create accepts a single registry auth header" {
     const duplicate = head ++ "X-Registry-Auth: e30=\r\n\r\n";
     try std.testing.expectError(error.BadRequest, Request.parse(duplicate, duplicate.len));
 }
+
+test "create annotations survive inspect and list then clear on slot reuse" {
+    const t = std.testing;
+    var server = Server{ .listener = -1 };
+    defer server.detached.clearMetadata();
+    const prefix =
+        \\{"Image":"wick-fixture:latest","HostConfig":{"NetworkMode":"none"
+    ;
+    var pair: [2]i32 = undefined;
+    try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    defer close(pair[0]);
+    defer close(pair[1]);
+    const path = "/containers/create";
+    try t.expectError(error.InvalidAnnotations, server.handle(pair[0], .{
+        .method = "POST",
+        .path = path,
+        .body = prefix ++ ",\"Annotations\":{\"bad\":1}}}",
+    }));
+    try t.expectEqual(.empty, server.state);
+    try t.expectError(error.InvalidLabels, server.handle(pair[0], .{
+        .method = "POST",
+        .path = path,
+        .body = prefix ++ ",\"Annotations\":{\"discard\":\"me\"}},\"Labels\":[]}",
+    }));
+    try t.expectEqual(.empty, server.state);
+    try server.handle(pair[0], .{
+        .method = "POST",
+        .path = path,
+        .body = prefix ++ ",\"Annotations\":{\"org.example\":\"a=b\",\"bare\":\"\"}}}",
+    });
+    try t.expectEqual(.created, server.state);
+    server.detached.enabled = true;
+    var bytes: [8192]u8 = undefined;
+    try t.expect(c.recv(pair[1], &bytes, bytes.len, c.MSG_DONTWAIT) > 0);
+    const inspect_path = try std.fmt.bufPrint(&bytes, "/containers/{s}/json", .{&server.identity});
+    try server.handle(pair[0], .{ .method = "GET", .path = inspect_path, .body = "" });
+    const count = c.recv(pair[1], &bytes, bytes.len, c.MSG_DONTWAIT);
+    try t.expect(count > 0);
+    const expected = "\"Annotations\":{\"org.example\":\"a=b\",\"bare\":\"\"}";
+    try t.expect(std.mem.find(u8, bytes[0..@intCast(count)], expected) != null);
+    var writer = std.Io.Writer.fixed(&bytes);
+    try server.detached.writeEntry(&server, &writer);
+    try t.expect(std.mem.find(u8, writer.buffered(), expected) != null);
+
+    try server.removeStopped();
+    try t.expectEqual(.empty, server.state);
+    try server.handle(pair[0], .{ .method = "POST", .path = path, .body = prefix ++ "}}" });
+    writer = std.Io.Writer.fixed(&bytes);
+    try server.detached.writeEntry(&server, &writer);
+    try t.expect(std.mem.find(u8, writer.buffered(), "\"Annotations\":{}") != null);
+}
