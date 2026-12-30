@@ -8,6 +8,7 @@ const preview = @import("preview.zig");
 const plan = @import("plan.zig");
 const wire = @import("wire.zig");
 const anonymous = @import("anonymous.zig");
+const remove_images = @import("remove_images.zig");
 const report = @import("../progress/report.zig");
 const Eager = @import("eager.zig");
 const pulls = @import("pulls.zig");
@@ -27,6 +28,7 @@ pub const Options = struct {
     dry: bool,
     preview: preview.Options = .{},
     remove_volumes: bool = false,
+    remove_images: remove_images.Mode = .none,
     policy: plan.Recreate = .{},
     wait_ready: bool = false,
     wait_timeout_s: u64 = 0,
@@ -126,10 +128,7 @@ pub fn run(
         for (steps) |*step| step.grace_s = seconds;
     }
     if (options.command == .up) cached(snapshot);
-    const removals = if (options.command == .down and options.remove_volumes)
-        try anonymous.collect(arena, &engine, project, steps)
-    else
-        &.{};
+    const cleanup = try Cleanup.collect(arena, &engine, project, steps, options);
     if (temporary == null and options.dry) try describe(steps, out);
     if (!options.dry) {
         const limits = options.limits(snapshot.parallelism);
@@ -162,7 +161,7 @@ pub fn run(
             try detached(arena, steps, &engine, limits, options, &entries);
         }
     }
-    try anonymous.removeVolumes(&engine, removals, options.dry, out);
+    try cleanup.apply(&engine, options.dry, out);
 }
 
 fn detached(
@@ -180,6 +179,35 @@ fn detached(
     }
     if (options.command == .up) try endpoints(arena, engine, active);
 }
+
+const Cleanup = struct {
+    volumes: []const Str = &.{},
+    images: []const Str = &.{},
+
+    fn collect(
+        arena: std.mem.Allocator,
+        engine: *Engine,
+        project: std.json.ObjectMap,
+        steps: []const plan.Step,
+        options: Options,
+    ) !Cleanup {
+        if (options.command != .down) return .{};
+        return .{
+            .images = try remove_images.collect(arena, project, options.remove_images),
+            .volumes = if (options.remove_volumes)
+                try anonymous.collect(arena, engine, project, steps)
+            else
+                &.{},
+        };
+    }
+
+    fn apply(self: Cleanup, engine: *Engine, dry: bool, out: *std.Io.Writer) !void {
+        const volumes = anonymous.removeVolumes(engine, self.volumes, dry, out);
+        const images = remove_images.apply(engine, self.images, dry, out);
+        try volumes;
+        try images;
+    }
+};
 
 const Startup = struct {
     project: std.json.ObjectMap,

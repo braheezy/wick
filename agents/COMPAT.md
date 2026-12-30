@@ -138,15 +138,15 @@ even when the group itself has no direct handler.
 </details>
 
 <details>
-<summary>down — 4 of 5 flags accepted</summary>
+<summary>down — 5 of 5 flags accepted</summary>
 
 **Accepted**
 
-`--dry-run`, `--remove-orphans`, `--timeout`, `--volumes`
+`--dry-run`, `--remove-orphans`, `--rmi`, `--timeout`, `--volumes`
 
 **Unsupported**
 
-`--rmi`
+None
 
 </details>
 

@@ -521,7 +521,7 @@ pub const tables = [_]Table{
             .{ .id = .@"dry-run", .kind = .boolean, .handled = true },
             .{ .id = .progress, .handled = true },
             .{ .id = .@"remove-orphans", .kind = .boolean, .handled = true },
-            .{ .id = .rmi },
+            .{ .id = .rmi, .handled = true },
             .{ .id = .timeout, .kind = .signed, .handled = true, .short = 't' },
             .{ .id = .volumes, .kind = .boolean, .handled = true, .short = 'v' },
         },

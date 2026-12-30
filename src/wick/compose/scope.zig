@@ -11,6 +11,8 @@ pub const Scope = enum {
     inspect,
     lifecycle,
     remove_volumes,
+    remove_images,
+    remove_images_volumes,
     build,
     pull,
     images,
@@ -24,10 +26,18 @@ pub const Scope = enum {
         };
     }
 
+    fn removesImages(self: Scope) bool {
+        return self == .remove_images or self == .remove_images_volumes;
+    }
+
+    fn removesVolumes(self: Scope) bool {
+        return self == .remove_volumes or self == .remove_images_volumes;
+    }
+
     fn projectField(self: Scope, field: fields.Project) bool {
         return switch (field) {
             .name, .services, .version => true,
-            .volumes => self == .remove_volumes or self == .volumes,
+            .volumes => self.removesVolumes() or self == .volumes,
             .networks => self == .networks,
             .secrets => self == .build,
             else => false,
@@ -39,8 +49,9 @@ pub const Scope = enum {
         return switch (self) {
             .launch, .config => unreachable,
             .inspect => false,
-            .lifecycle, .remove_volumes => field == .depends_on or field == .stop_grace_period or
-                field == .pid or (self == .remove_volumes and field == .volumes),
+            .lifecycle, .remove_volumes, .remove_images, .remove_images_volumes => field == .depends_on or field == .stop_grace_period or field == .pid or
+                (self.removesVolumes() and field == .volumes) or
+                (self.removesImages() and field == .image),
             .build, .pull, .images => field == .image or field == .build or
                 (self != .images and field == .platform) or
                 (self == .pull and field == .pull_policy) or
@@ -72,6 +83,11 @@ pub const Scope = enum {
     }
 
     fn service(self: Scope, map: *Map, dependencies: bool, diagnostic: *Diagnostic) !void {
+        if (self.removesImages() and !map.contains("image")) {
+            const build = map.get("build") orelse return error.MissingImage;
+            // Only the presence of a build definition is needed for its default tag.
+            if (build != .string and build != .object) return error.ExpectedBuild;
+        }
         var i = map.count();
         while (i > 0) {
             i -= 1;

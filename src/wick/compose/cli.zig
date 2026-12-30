@@ -55,6 +55,7 @@ const Invocation = struct {
     preserve: bool = false,
     remove_orphans: bool = false,
     remove_volumes: bool = false,
+    remove_images: @import("remove_images.zig").Mode = .none,
     wait_ready: bool = false,
     wait_timeout_s: i64 = 0,
     foreground: bool = false,
@@ -151,7 +152,7 @@ const Invocation = struct {
         if (self.command) |op| return switch (op) {
             .ps, .logs, .exec => .inspect,
             .start, .stop, .restart => .lifecycle,
-            .down => if (self.remove_volumes) .remove_volumes else .lifecycle,
+            .down => self.downScope(),
             .build => .build,
             .up, .run, .plan => .launch,
         };
@@ -162,6 +163,13 @@ const Invocation = struct {
             .networks => .networks,
             .json, .quiet => .config,
         };
+    }
+
+    fn downScope(self: *const Invocation) @import("scope.zig").Scope {
+        if (self.remove_images != .none) {
+            return if (self.remove_volumes) .remove_images_volumes else .remove_images;
+        }
+        return if (self.remove_volumes) .remove_volumes else .lifecycle;
     }
 
     fn operation(self: *Invocation, arena: Allocator, op: plan.Command, flags: Args) !void {
@@ -292,6 +300,7 @@ const Invocation = struct {
                 else if (eq(u8, token.value, "false")) false else return error.Usage,
                 .timeout => try self.setStopTimeout(op, token.value),
                 .volumes => self.remove_volumes = true,
+                .rmi => self.remove_images = try @import("remove_images.zig").Mode.parse(token.value),
                 .@"remove-orphans" => {
                     if (!startup and op != .down) return error.Usage;
                     self.remove_orphans = true;
@@ -303,14 +312,7 @@ const Invocation = struct {
                 .scale => try self.scales.add(arena, token.value),
                 .pull => self.commands.pull_policy = try @import("startup_pull.zig").Policy.parse(token.value),
                 .@"renew-anon-volumes" => self.commands.renew_anonymous = true,
-                .@"force-recreate" => {
-                    if (self.preserve) return error.Usage;
-                    self.force = true;
-                },
-                .@"no-recreate" => {
-                    if (self.force) return error.Usage;
-                    self.preserve = true;
-                },
+                .@"force-recreate", .@"no-recreate" => try self.setRecreate(flag == .@"force-recreate"),
                 .wait, .watch => try self.setWaitWatch(op, flag == .wait, token.value),
                 .@"wait-timeout" => self.wait_timeout_s =
                     std.fmt.parseInt(i64, token.value, 10) catch return error.Usage,
@@ -323,6 +325,16 @@ const Invocation = struct {
             }
         }
         try self.finishLifecycle(op, detached);
+    }
+
+    fn setRecreate(self: *Invocation, force: bool) !void {
+        if (force) {
+            if (self.preserve) return error.Usage;
+            self.force = true;
+        } else {
+            if (self.force) return error.Usage;
+            self.preserve = true;
+        }
     }
 
     fn setStopTimeout(self: *Invocation, op: plan.Command, value: Str) !void {
@@ -428,6 +440,7 @@ pub fn run(
             .diagnostic = diagnostic,
             .commands = options.commands,
             .remove_volumes = options.remove_volumes,
+            .remove_images = options.remove_images,
             .code = code,
             .host = if (environ.getPosix("DOCKER_HOST") == null and !options.offline())
                 try @import("../runtime/local.zig").manage(arena, environ, .start)
@@ -756,6 +769,7 @@ fn checkFlag(command: @import("../compat/compose/flags.zig").Command, spec: @imp
         .status => "running",
         .filter => "status=running",
         .policy, .pull => "missing",
+        .rmi => "all",
         .workdir => "/tmp",
         .@"env-from-file" => "vars.env",
         .publish => "18080:80",
@@ -1313,4 +1327,65 @@ test "compose start wait selects existing containers without foreground startup"
     try t.expect(!cmd.wait_ready);
     cmd = .{};
     try t.expectError(error.Usage, cmd.parse(storage.allocator(), &.{ "start", "--wait=bad" }));
+}
+
+test "down image removal retains selected image metadata and composes with volumes" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const yaml =
+        \\services:
+        \\  built: {build: missing, volumes: ['data:/data']}
+        \\  remote: {image: docker.io/library/alpine}
+        \\  alias: {image: 'alpine:latest'}
+        \\  tagged: {image: 'custom/app:dev', build: missing}
+        \\  hidden: {image: busybox, profiles: [debug]}
+        \\volumes: {data: {}}
+    ;
+    const removal = @import("remove_images.zig");
+    var local = Invocation{};
+    try local.parse(arena, &.{ "down", "--rmi", "local", "-v" });
+    const project = try model.normalize(arena, yaml, .{
+        .fallback = "test",
+        .selection = &local.selection,
+        .scope = local.scope(),
+    });
+    const local_images = try removal.collect(arena, project.object, local.remove_images);
+    try t.expectEqual(1, local_images.len);
+    try t.expectEqualStrings("test-built:latest", local_images[0]);
+    try t.expect(project.object.get("volumes").?.object.contains("data"));
+
+    var all = Invocation{};
+    try all.parse(arena, &.{ "down", "--rmi=all", "--dry-run" });
+    const selected = try model.normalize(arena, yaml, .{
+        .fallback = "test",
+        .selection = &all.selection,
+        .scope = all.scope(),
+    });
+    const all_images = try removal.collect(arena, selected.object, all.remove_images);
+    try t.expectEqual(3, all_images.len);
+    try t.expectEqualStrings("test-built:latest", all_images[0]);
+    try t.expectEqualStrings("alpine:latest", all_images[1]);
+    try t.expectEqualStrings("custom/app:dev", all_images[2]);
+    try t.expect(all.dry);
+
+    var targeted = Invocation{};
+    try targeted.parse(arena, &.{ "down", "hidden", "--rmi=all" });
+    const subset = try model.normalize(arena, yaml, .{
+        .fallback = "test",
+        .selection = &targeted.selection,
+        .scope = targeted.scope(),
+    });
+    const images = try removal.collect(arena, subset.object, targeted.remove_images);
+    try t.expectEqual(1, images.len);
+    try t.expectEqualStrings("busybox:latest", images[0]);
+
+    var bad = Invocation{};
+    try t.expectError(error.InvalidImageRemovalMode, bad.parse(arena, &.{ "down", "--rmi=bad" }));
+    var missing = Invocation{};
+    try t.expectError(error.Usage, missing.parse(arena, &.{ "down", "--rmi" }));
+    var empty = Invocation{};
+    try empty.parse(arena, &.{ "down", "--rmi=" });
+    try t.expectEqual(removal.Mode.none, empty.remove_images);
 }

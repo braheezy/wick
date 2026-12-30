@@ -149,10 +149,7 @@ const Page = struct {
         if (eq(u8, item.name, "cat")) return self.catOptions();
         if (eq(u8, item.name, "exec"))
             try self.option("-T, --no-TTY", "Disable automatic terminal allocation");
-        if (eq(u8, item.name, "down")) {
-            try self.option("-v, --volumes", "Remove selected named volumes and attached anonymous volumes");
-            try self.option("-t, --timeout SECONDS", "Set the shutdown timeout");
-        }
+        if (eq(u8, item.name, "down")) try self.downOptions();
         if (eq(u8, item.name, "plan")) try self.planOptions();
         if (eq(u8, item.name, "up") or eq(u8, item.name, "down") or eq(u8, item.name, "plan"))
             try self.option("    --remove-orphans", "Remove project containers for services absent from all files");
@@ -183,6 +180,12 @@ const Page = struct {
         try self.option("    --progress MODE", "Progress output (auto, plain, json, quiet)");
         try self.option("    --parallel N", "Limit concurrent pulls, builds and container preparations");
         try self.option("    --dry-run", "Preview the plan");
+    }
+
+    fn downOptions(self: Page) !void {
+        try self.option("    --rmi local|all", "Remove selected service images");
+        try self.option("-v, --volumes", "Remove selected named volumes and attached anonymous volumes");
+        try self.option("-t, --timeout SECONDS", "Set the shutdown timeout");
     }
 
     fn heading(self: Page, title: Str) !void {

@@ -159,11 +159,11 @@ shorthand used in an invocation-local [diagnostic](../src/wick/compat/Diagnostic
 The CLI writes the diagnostic to stderr and exits with status 1. Parser
 errors stop before project discovery or engine startup. Known unsupported flags, unknown
 spellings and missing values have distinct messages. For example,
-`wick compose down --rmi all` prints
+`wick compose up --no-start` prints
 
 ```text
-error  wick compose down does not yet support --rmi.
-       See wick compose down --help
+error  wick compose up does not yet support --no-start.
+       See wick compose up --help
 ```
 
 Use shared message templates by error kind. Keep command and flag names

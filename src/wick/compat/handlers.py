@@ -5,7 +5,7 @@ COMPOSE = {
     "global": "dry-run env-file file parallel profile progress project-name",
     "build": "build-arg builder check dry-run no-cache print progress pull with-dependencies",
     "config": "dry-run format images networks no-env-resolution output profiles quiet services volumes",
-    "down": "dry-run remove-orphans timeout volumes",
+    "down": "dry-run remove-orphans rmi timeout volumes",
     "exec": "env index no-tty user workdir",
     "logs": "follow index no-color no-log-prefix since tail timestamps",
     "ps": "all filter format quiet services status",

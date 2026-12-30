@@ -968,6 +968,25 @@ in use. Bind mounts and detached anonymous volumes from earlier runs are
 left alone. After plain `down`, a later `down -v` can still resolve named
 volumes from the Compose file.
 
+Use `down --rmi local` to remove implicitly named build images and
+`down --rmi all` to also remove explicit service image references. The
+selected services and enabled profiles determine the image names. Cleanup
+runs after container removal, including when no project containers remain.
+Combine with `-v`, or preview with `--dry-run`. Image references are
+normalized and deduplicated. Missing images are tolerated and images
+reported in use by the engine are retained.
+
+The implementation follows the named and implicit-image paths in
+[Compose v5.8.1 internal/images/prune.go](https://github.com/docker/compose/blob/v5.8.1/internal/images/prune.go).
+Wick does not yet track Compose image ownership labels in its catalog, so
+`local` does not identify explicitly tagged local builds. Label-based
+orphan and dangling image reclamation are also outside this path. Use
+`down --rmi all` for explicit service tags.
+
+Run `python3 -B src/wick/harness/compose_rmi_test.py PATH_TO_WICK` for the
+disposable socket regression and `python3 -B src/wick/harness/compose_rmi_live_test.py
+PATH_TO_WICK` with a signed runtime for image retention and removal.
+
 Run `python3 src/wick/compose/anonymous_test.py` with a built client and
 an installed Wick engine to exercise this lifecycle in a temporary home.
 

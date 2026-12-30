@@ -60,7 +60,7 @@ pub const compose = [_]Row{
     .{ .name = "start", .summary = "Start existing containers", .syntax = "[SERVICE...]" },
     .{ .name = "stop", .summary = "Stop services", .syntax = "[-t SECONDS] [SERVICE...]" },
     .{ .name = "restart", .summary = "Restart services", .syntax = "[-t SECONDS] [SERVICE...]" },
-    .{ .name = "down", .summary = "Stop and remove services", .syntax = "[-v] [--remove-orphans] [-t SECONDS] [SERVICE...]" },
+    .{ .name = "down", .summary = "Stop and remove services", .syntax = "[-v] [--rmi local|all] [--remove-orphans] [-t SECONDS] [SERVICE...]" },
     .{ .name = "Inspect and run", .summary = "" },
     .{ .name = "ps", .summary = "List service containers", .syntax = "[-a] [-q | --services | --format json] [--status STATE] [--filter status=STATE] [SERVICE...]" },
     .{ .name = "logs", .summary = "Read service output", .syntax = "[-f] [-t] [--tail N] [--since TIME] [--index N] [--no-log-prefix] [SERVICE...]" },
