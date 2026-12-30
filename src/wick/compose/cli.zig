@@ -28,6 +28,7 @@ test "parallel flag clamps to the preparation budget" {
 
 const Diagnostic = @import("../compat/Diagnostic.zig");
 const Scanner = @import("../compat/parser.zig").Compose;
+const ComposeFlag = @import("../compat/compose/flags.zig").Flag;
 const Args = []const [:0]const u8;
 const Allocator = std.mem.Allocator;
 const report = @import("../progress/report.zig");
@@ -52,6 +53,7 @@ const Invocation = struct {
     timeout_s: ?u8 = null,
     dry: bool = false,
     force: bool = false,
+    force_dependencies: bool = false,
     preserve: bool = false,
     remove_orphans: bool = false,
     remove_volumes: bool = false,
@@ -344,7 +346,9 @@ const Invocation = struct {
                 .scale => try self.scales.add(arena, token.value),
                 .pull => self.commands.pull_policy = try @import("startup_pull.zig").Policy.parse(token.value),
                 .@"renew-anon-volumes" => self.commands.renew_anonymous = true,
-                .@"force-recreate", .@"no-recreate" => try self.setRecreate(flag == .@"force-recreate"),
+                .@"force-recreate", .@"no-recreate", .@"always-recreate-deps" => {
+                    try self.setRecreate(flag, token.value);
+                },
                 .wait, .watch => try self.setWaitWatch(op, flag == .wait, token.value),
                 .@"wait-timeout" => self.wait_timeout_s =
                     std.fmt.parseInt(i64, token.value, 10) catch return error.Usage,
@@ -368,11 +372,14 @@ const Invocation = struct {
         }
     }
 
-    fn setRecreate(self: *Invocation, force: bool) !void {
-        if (force) {
+    fn setRecreate(self: *Invocation, flag: ComposeFlag, value: Str) !void {
+        if (flag == .@"always-recreate-deps") {
+            self.force_dependencies = eq(u8, value, "true");
+        } else if (flag == .@"force-recreate") {
             if (self.preserve) return error.Usage;
             self.force = true;
         } else {
+            std.debug.assert(flag == .@"no-recreate");
             if (self.force) return error.Usage;
             self.preserve = true;
         }
@@ -393,6 +400,7 @@ const Invocation = struct {
     }
 
     fn finishLifecycle(self: *Invocation, op: plan.Command, detached: bool) !void {
+        if (self.force_dependencies and self.preserve) return error.Usage;
         if (self.abort_on_exit and self.abort_on_failure) return error.Usage;
         if (self.abort_on_exit or self.abort_on_failure) {
             if (detached or self.wait_ready) return error.Usage;
@@ -498,6 +506,7 @@ pub fn run(
             .builds = builds.*,
             .policy = .{
                 .force = if (options.force) selection.targets else null,
+                .force_dependencies = if (options.force_dependencies) selection.targets else null,
                 .preserve = options.preserve,
                 .wait_existing = options.wait_ready,
                 .declared = if (options.remove_orphans) selection.all_services else null,
@@ -1673,4 +1682,32 @@ test "up abort on failure accepts booleans and rejects incompatible modes" {
     try t.expectError(error.NotYetSupported, cmd.parse(arena, &.{
         "up", "--abort-on-container-failure", "--watch",
     }));
+}
+
+test "Compose up always-recreate-deps accepts explicit booleans and rejects preservation" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var cmd: Invocation = .{};
+    try cmd.parse(arena, &.{ "up", "-d", "app", "--always-recreate-deps", "--force-recreate" });
+    try t.expect(cmd.force_dependencies and cmd.force);
+    try t.expect(cmd.selection.targets.contains("app"));
+
+    var disabled: Invocation = .{};
+    try disabled.parse(arena, &.{
+        "up", "--always-recreate-deps", "--always-recreate-deps=false", "--no-recreate",
+    });
+    try t.expect(!disabled.force_dependencies and disabled.preserve);
+    for ([_]Args{
+        &.{ "up", "--no-recreate", "--always-recreate-deps=true" },
+        &.{ "up", "--always-recreate-deps", "--no-recreate" },
+        &.{ "plan", "--always-recreate-deps", "--no-recreate" },
+    }) |args| {
+        var invalid: Invocation = .{};
+        try t.expectError(error.Usage, invalid.parse(arena, args));
+    }
+    var preview: Invocation = .{};
+    try preview.parse(arena, &.{ "plan", "--offline", "--always-recreate-deps=true", "app" });
+    try t.expect(preview.force_dependencies and preview.preview.offline);
 }

@@ -802,6 +802,19 @@ Naming services on `up` or `plan` activates their profiles and selects only
 those services and their transitive dependencies. Enable any separate
 dependency profiles explicitly. Use `--no-deps` to omit dependency startup
 and readiness waits. Targeted `--force-recreate` forces only named services.
+`up --always-recreate-deps` forces replacement of implicit direct and transitive
+dependencies, including all their replicas. Named services still reconcile
+normally unless `--force-recreate` is also set. With no service arguments all
+active services are targets, so the flag alone does not force replacement.
+`--no-deps` omits implicit dependencies, and `--no-recreate` is incompatible
+with an enabled `--always-recreate-deps`. The flag also works with dry-run
+and `wick compose plan`; `--always-recreate-deps=false` restores normal
+reconciliation. This follows Compose 5.8.1 `cmd/compose/up.go`,
+`cmd/compose/create.go` and `pkg/compose/create.go`.
+
+Run `python3 -B src/wick/harness/compose_always_recreate_deps_test.py PATH_TO_WICK`
+with a signed runtime to check container identity, replica replacement, dry-run
+and cleanup on a disposable engine.
 Build links still participate in Bake without using extra container slots.
 Explicit `build` includes runtime dependencies only with `--with-dependencies`.
 

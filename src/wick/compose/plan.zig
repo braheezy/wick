@@ -283,10 +283,23 @@ fn validatePid(services: Map, service: Map, supported: bool, host_allowed: bool)
 
 pub const Recreate = struct {
     force: ?Map = null,
+    force_dependencies: ?Map = null,
     preserve: bool = false,
     wait_existing: bool = false,
     declared: ?Map = null,
     remove_one_off: bool = true,
+
+    // Compose v5.8.1 cmd/compose/create.go and pkg/compose/create.go:
+    // no explicit services means all active services are direct targets.
+    fn forced(self: Recreate, key: Str) bool {
+        if (self.force) |targets| {
+            if (targets.count() == 0 or targets.contains(key)) return true;
+        }
+        if (self.force_dependencies) |targets| {
+            return targets.count() != 0 and !targets.contains(key);
+        }
+        return false;
+    }
 };
 
 // Engine names are case insensitive. Check the complete desired set before
@@ -381,10 +394,9 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
                 .auto_remove = one_off and policy.remove_one_off,
                 .desired = desired,
                 .digest = local,
-                // An empty target set means the entire active project.
                 .preserve = policy.preserve,
                 .peer_changed = replace_peer,
-                .force = replace_peer or (if (policy.force) |targets| targets.count() == 0 or targets.contains(key) else false),
+                .force = replace_peer or policy.forced(key),
                 .grace_s = grace_s,
             });
             for (startup.items[first..]) |step| {
@@ -1519,4 +1531,81 @@ test "multi-bridge planning requires engine support and retains per-service memb
         found += 1;
     }
     try t.expectEqual(3, found);
+}
+
+test "always-recreate-deps replaces implicit replicas within the selected closure" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const input =
+        \\services:
+        \\  app: {image: alpine, depends_on: [dep]}
+        \\  dep: {image: alpine, scale: 2, depends_on: [db]}
+        \\  db: {image: alpine}
+        \\  unrelated: {image: alpine}
+    ;
+    const all = try model.normalize(arena, input, .{ .fallback = "test" });
+    const digest = &@as([64]u8, @splat('a'));
+    var snapshot = wire.Snapshot{
+        .capacity = 5,
+        .containers = &.{},
+        .images = &.{.{ .name = "alpine", .digest = digest }},
+        .volumes = false,
+        .publish = false,
+        .export_path = null,
+        .writable = false,
+    };
+    const initial = try build(arena, all.object, snapshot, .up);
+    var containers: std.ArrayList(wire.Container) = .empty;
+    for (initial) |step| {
+        if (step.action != .create) continue;
+        const owner = step.request.?.owner;
+        const name = step.request.?.route["/create?name=".len..];
+        const id = try arena.alloc(u8, 64);
+        @memset(id, 'b' + @as(u8, @intCast(containers.items.len)));
+        try containers.append(arena, .{
+            .id = id,
+            .name = name,
+            .owner = owner,
+            .state = .running,
+            .digest = digest,
+            .private = true,
+            .published = false,
+            .bound = false,
+        });
+    }
+    try t.expectEqual(5, containers.items.len);
+    snapshot.containers = containers.items;
+    const cases = [_]struct { targets: []const Str, force: bool, count: usize, deps: bool = true }{
+        .{ .targets = &.{}, .force = false, .count = 0 },
+        .{ .targets = &.{"app"}, .force = false, .count = 3 },
+        .{ .targets = &.{"app"}, .force = true, .count = 4 },
+        .{ .targets = &.{ "app", "dep" }, .force = false, .count = 1 },
+        .{ .targets = &.{"app"}, .force = false, .count = 0, .deps = false },
+    };
+    for (cases) |case| {
+        var selection: @import("profiles.zig").Selection = .{
+            .mode = .startup,
+            .dependencies = case.deps,
+        };
+        for (case.targets) |key| try selection.targets.put(arena, key, .null);
+        const selected = try model.normalize(arena, input, .{
+            .fallback = "test",
+            .selection = &selection,
+        });
+        const steps = try reconcile(arena, selected.object, snapshot, .up, .{
+            .force = if (case.force) selection.targets else null,
+            .force_dependencies = selection.targets,
+        }, null);
+        var count: usize = 0;
+        for (steps) |step| {
+            if (step.action != .create) continue;
+            try t.expectEqual(Replacement.forced, step.replacement.?);
+            try t.expect(!eq(u8, step.service, "unrelated"));
+            try t.expect(case.force or !selection.targets.contains(step.service));
+            count += 1;
+        }
+        try t.expectEqual(case.count, count);
+    }
 }
