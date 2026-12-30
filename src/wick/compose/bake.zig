@@ -49,9 +49,9 @@ pub const Options = struct {
                 // Compose v5.8.1 build --print ignores this legacy flag.
                 // BuildKit owns context transfer.
                 .compress => {},
-                // Compose v5.8.1 build --force-rm is a legacy builder option.
+                // Compose v5.8.1 cmd/compose/build.go registers legacy cleanup flags.
                 // BuildKit manages build execution and cleanup for both values.
-                .@"force-rm" => {},
+                .@"force-rm", .@"no-rm" => {},
                 // Compose v5.8.1 accepts this classic-builder limit, but Bake ignores it.
                 .memory => try validateMemory(arena, arg),
                 .@"dry-run" => self.dry = true,

@@ -1081,6 +1081,13 @@ services:
             actual = json.loads(invoke(cli, ["build", "--print", flag, "app"], cwd))
             assert actual == baseline, (cli, flag, actual)
         invoke(cli, ["build", "--print", "--force-rm=invalid", "app"], cwd, invalid=True)
+    # Legacy no-rm leaves the Bake plan unchanged for either boolean value.
+    for cli in (docker, wick):
+        baseline = json.loads(invoke(cli, ["build", "--print", "app"], cwd))
+        for flag in ("--no-rm", "--no-rm=true", "--no-rm=false"):
+            actual = json.loads(invoke(cli, ["build", "--print", "app", flag], cwd))
+            assert actual == baseline, (cli, flag, actual)
+        invoke(cli, ["build", "--print", "--no-rm=invalid", "app"], cwd, invalid=True)
     # Classic-builder memory is validated but has no effect on the Bake document.
     for cli in (docker, wick):
         baseline = json.loads(invoke(cli, ["build", "--print", "app"], cwd))
