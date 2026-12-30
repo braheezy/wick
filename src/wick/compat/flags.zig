@@ -1347,12 +1347,12 @@ pub const tables = [_]Table{
         .interspersed = true,
         .children = &.{},
         .flags = &.{
-            .{ .id = .attach, .kind = .boolean, .short = 'a' },
+            .{ .id = .attach, .kind = .boolean, .handled = true, .short = 'a' },
             .{ .id = .checkpoint },
             .{ .id = .@"checkpoint-dir" },
             .{ .id = .@"detach-keys" },
             .{ .id = .help, .kind = .boolean, .short = 'h' },
-            .{ .id = .interactive, .kind = .boolean, .short = 'i' },
+            .{ .id = .interactive, .kind = .boolean, .handled = true, .short = 'i' },
         },
     },
     .{
@@ -3156,12 +3156,12 @@ pub const tables = [_]Table{
         .interspersed = true,
         .children = &.{},
         .flags = &.{
-            .{ .id = .attach, .kind = .boolean, .short = 'a' },
+            .{ .id = .attach, .kind = .boolean, .handled = true, .short = 'a' },
             .{ .id = .checkpoint },
             .{ .id = .@"checkpoint-dir" },
             .{ .id = .@"detach-keys" },
             .{ .id = .help, .kind = .boolean, .short = 'h' },
-            .{ .id = .interactive, .kind = .boolean, .short = 'i' },
+            .{ .id = .interactive, .kind = .boolean, .handled = true, .short = 'i' },
         },
     },
     .{

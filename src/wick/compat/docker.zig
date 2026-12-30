@@ -18,6 +18,12 @@ environment: kv.Input = .{},
 labels: kv.Input = .{},
 extra_hosts: []const Str = &.{},
 restart_policy: RestartPolicy = .{},
+start_attachment: ?StartAttachment = null,
+
+pub const StartAttachment = struct {
+    target: Str,
+    interactive: bool,
+};
 
 pub const ProcessMetadata = struct {
     environment: std.ArrayList(Str),
@@ -115,7 +121,21 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
         .labels = labels,
         .extra_hosts = extra_hosts.items,
         .restart_policy = restart_policy,
+        .start_attachment = try startAttachment(arena, target, argv.items[1..]),
     };
+}
+
+// Docker CLI v29.10.2 cli/command/container/start.go RunStart.
+// Either attachment flag requires exactly one target, and -i also
+// attaches stdout and stderr.
+fn startAttachment(arena: std.mem.Allocator, target: schema.Command, args: Args) !?StartAttachment {
+    if (target != .start) return null;
+    var names: std.ArrayList(Text) = .empty;
+    const options = try Scanner.parse(.start, arena, args, &names);
+    const interactive = options.interactive orelse false;
+    if (!interactive and !(options.attach orelse false)) return null;
+    if (names.items.len != 1) return error.ExpectedContainer;
+    return .{ .target = names.items[0], .interactive = interactive };
 }
 
 fn collectKeyValue(
@@ -308,4 +328,21 @@ test "Docker restart policy uses the final flag and validates before engine star
     try t.expectError(error.InvalidRestartPolicy, parse(a, &.{ "run", "--restart=always:2", "alpine" }));
     try t.expectError(error.RestartRequiresPersistentContainer, parse(a, &.{ "run", "--rm", "--restart=always", "alpine" }));
     try t.expectError(error.RestartRequiresPersistentContainer, parse(a, &.{ "create", "-t", "--restart=unless-stopped", "alpine" }));
+}
+
+test "Docker start attachment flags require one target across aliases" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const attached = try parse(a, &.{ "container", "start", "demo", "-ai" });
+    try t.expectEqualStrings("demo", attached.start_attachment.?.target);
+    try t.expect(attached.start_attachment.?.interactive);
+    const output = try parse(a, &.{ "start", "--attach", "demo" });
+    try t.expect(!output.start_attachment.?.interactive);
+    const input = try parse(a, &.{ "start", "-i", "demo" });
+    try t.expect(input.start_attachment.?.interactive);
+    try t.expect((try parse(a, &.{ "start", "first", "second" })).start_attachment == null);
+    try t.expectError(error.ExpectedContainer, parse(a, &.{ "start", "-a", "first", "second" }));
+    try t.expectError(error.ExpectedContainer, parse(a, &.{ "start", "-i" }));
 }

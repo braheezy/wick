@@ -455,8 +455,10 @@ pub fn removeStopped(self: *Server) !void {
     std.debug.assert(self.state == .created or self.state == .exited);
     if (self.state == .created) {
         self.markExited(125);
-        try self.finishClients();
+    } else {
+        self.endOutput();
     }
+    try self.finishClients();
     self.detached.logs.clear();
     self.releaseSlot();
 }
@@ -1020,7 +1022,7 @@ fn handleContainer(self: *Server, fd: i32, request: Request, action: []const u8,
     if (post and std.mem.eql(u8, action, "/attach") and self.canAttach()) {
         return self.attachClient(fd, request);
     }
-    if (post and std.mem.eql(u8, action, "/wait")) return self.registerWait(fd);
+    if (post and std.mem.eql(u8, action, "/wait")) return self.registerWait(fd, request.path);
     if ((starting and self.state == .created) or resume_root)
         return self.startContainer(fd, resume_root, request.extract);
     if (std.mem.eql(u8, request.method, "DELETE") and action.len == 0 and
@@ -1052,7 +1054,21 @@ fn unknownEndpoint(fd: i32) !void {
     try respond(fd, "404 Not Found", "{\"message\":\"unknown fixture or endpoint\"}");
 }
 
-fn canAttach(self: *const Server) bool {
+// A failed pre-start attachment can leave its socket behind until the client
+// closes it. Do not mistake a stdin half-close for a disconnected reader.
+fn reapClosedPeer(fd: *i32) void {
+    if (fd.* < 0) return;
+    // Darwin poll(2) reports a hangup for a read-side EOF as well.
+    // Request write readiness to distinguish a fully closed peer.
+    var poll_fd = std.c.pollfd{ .fd = fd.*, .events = std.c.POLL.OUT };
+    if (std.c.poll(@ptrCast(&poll_fd), 1, 0) != 1) return;
+    if (poll_fd.revents & (std.c.POLL.HUP | std.c.POLL.ERR | std.c.POLL.NVAL) == 0) return;
+    close(fd.*);
+    fd.* = -1;
+}
+
+fn canAttach(self: *Server) bool {
+    if (self.state == .created or self.state == .exited) reapClosedPeer(&self.attached);
     if (self.attached >= 0) return false;
     return switch (self.state) {
         .created => true,
@@ -1085,15 +1101,20 @@ fn attachClient(self: *Server, fd: i32, request: Request) !void {
     self.attached = fd;
 }
 
-fn registerWait(self: *Server, fd: i32) !void {
+// Engine API v1.52 ContainerWait condition=next-exit is used before a
+// container is started, including when restarting a stopped root.
+fn registerWait(self: *Server, fd: i32, path: []const u8) !void {
+    const query = if (std.mem.indexOfScalar(u8, path, '?')) |at| path[at + 1 ..] else "";
+    const next_exit = std.mem.eql(u8, query, "condition=next-exit");
     var buffer: [128]u8 = undefined;
-    if (self.detached.enabled and self.state == .exited) {
+    if (self.detached.enabled and self.state == .exited and !next_exit) {
         const body = try std.fmt.bufPrint(&buffer, "{{\"StatusCode\":{d}}}\n", .{self.exit_code});
         return respond(fd, "200 OK", body);
     }
     // CLI 29.10 registers a next-exit waiter even for run -d.
     // Reserve one more connection for a concurrent docker wait.
     const slot = if (self.detached.enabled) &self.detached.wait_fd else &self.waiting;
+    reapClosedPeer(slot);
     if (slot.* >= 0)
         return respond(fd, "409 Conflict", "{\"message\":\"already waiting\"}");
     try send(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" ++
@@ -1103,6 +1124,43 @@ fn registerWait(self: *Server, fd: i32) !void {
 
 fn reportExtraction(self: *Server, requested: bool, resume_root: bool) bool {
     return requested and !resume_root and self.pool != null and self.primary().guest_progress;
+}
+
+test "next-exit waiter on a stopped container observes the next code" {
+    const t = std.testing;
+    var server = Server{ .listener = -1, .state = .exited, .exit_code = 17 };
+    server.detached.enabled = true;
+    var pair: [2]i32 = undefined;
+    try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    defer close(pair[1]);
+    defer close(server.detached.wait_fd);
+    try server.registerWait(pair[0], "/containers/demo/wait?condition=next-exit");
+    try t.expectEqual(pair[0], server.detached.wait_fd);
+    server.exit_code = 23;
+    try server.finishClients();
+    try t.expectEqual(-1, server.detached.wait_fd);
+    var bytes: [256]u8 = undefined;
+    var len: usize = 0;
+    while (len < bytes.len) {
+        const n = c.read(pair[1], bytes[len..].ptr, bytes.len - len);
+        try t.expect(n >= 0);
+        if (n == 0) break;
+        len += @intCast(n);
+    }
+    try t.expect(std.mem.endsWith(u8, bytes[0..len], "{\"StatusCode\":23}\n"));
+}
+
+test "pre-start peer cleanup preserves a socket with stdin half-closed" {
+    const t = std.testing;
+    var pair: [2]i32 = undefined;
+    try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    defer close(pair[0]);
+    try t.expectEqual(0, c.shutdown(pair[1], c.SHUT_WR));
+    reapClosedPeer(&pair[0]);
+    try t.expect(pair[0] >= 0);
+    close(pair[1]);
+    reapClosedPeer(&pair[0]);
+    try t.expectEqual(-1, pair[0]);
 }
 
 pub const Sharing = struct {

@@ -313,6 +313,22 @@ container state lasts for the current VM session.
 Run `python3 -B src/wick/harness/docker_restart_policy_test.py zig-out/bin/wick`
 with a signed runtime to compare native and stock Docker CLI behavior.
 
+### Docker attached start
+
+`wick start -a CONTAINER` or `wick container start --attach CONTAINER`
+subscribes to stdout and stderr before starting a created or stopped
+container and returns the new process exit code. Add `-i` to forward
+stdin when the container was created with open stdin. Either attachment
+flag requires one container. Detached starts still accept multiple
+container names. Attached starts use the existing foreground stream
+handling, including TTY resizing. Attaching new clients to running managed
+containers, custom detach keys and non-TTY host signal forwarding remain
+unsupported.
+
+Run `python3 -B src/wick/harness/docker_start_attach_test.py zig-out/bin/wick`
+with a signed runtime to compare both Docker clients and verify failed
+start recovery.
+
 ## Compose resource listings and one-off runs
 
 `wick compose config --volumes` and `--networks` print the logical keys

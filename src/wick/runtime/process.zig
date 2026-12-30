@@ -163,14 +163,32 @@ fn parseMount(a: A, spec: Str) !@import("../container/mount.zig").Mount {
 pub fn attach(a: A, path: Str, args: []const Str, r: *client.Response) !u8 {
     const no_input = args.len == 2 and eq(u8, args[0], "--no-stdin");
     if (!no_input and args.len != 1) return error.ExpectedContainer;
-    const id = args[args.len - 1];
-    try @import("docker.zig").validateName(id);
-    const route = try fmt(a, "/containers/{s}/json", .{id});
+    return attachContainer(a, path, args[args.len - 1], r, !no_input, false);
+}
+
+pub fn startAttached(a: A, path: Str, attachment: @import("../compat/docker.zig").StartAttachment, r: *client.Response) !u8 {
+    return attachContainer(a, path, attachment.target, r, attachment.interactive, true);
+}
+
+fn attachContainer(a: A, path: Str, name: Str, r: *client.Response, input: bool, start: bool) !u8 {
+    try @import("docker.zig").validateName(name);
+    const route = try fmt(a, "/containers/{s}/json", .{name});
     const Config = struct { Tty: bool, OpenStdin: bool };
+    const HostConfig = struct { AutoRemove: bool };
     const data = try r.request(path, "GET", route, 200);
-    const obj = try std.json.parseFromSliceLeaky(struct { Config: Config }, a, data, .{ .ignore_unknown_fields = true });
-    const options = Options{ .tty = obj.Config.Tty, .stdin = obj.Config.OpenStdin and !no_input };
-    return options.foreground(a, path, id, r, false);
+    const obj = try std.json.parseFromSliceLeaky(struct {
+        Id: Str,
+        Config: Config,
+        HostConfig: HostConfig,
+    }, a, data, .{ .ignore_unknown_fields = true });
+    try @import("docker.zig").validateName(obj.Id);
+    const id = try a.dupe(u8, obj.Id);
+    const options = Options{
+        .tty = obj.Config.Tty,
+        .stdin = obj.Config.OpenStdin and input,
+        .remove = obj.HostConfig.AutoRemove,
+    };
+    return options.foreground(a, path, id, r, start);
 }
 
 pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *client.Response, metadata: @import("../compat/docker.zig").ProcessMetadata) !u8 {
@@ -267,10 +285,25 @@ pub fn foreground(o: Options, a: A, path: Str, id: Str, r: *client.Response, sta
     try decoder.feed(r.data[0..r.len]);
     const wait = try a.create(client.Response);
     wait.* = .{};
-    const waiter = try wait.post(path, id, if (o.remove) "/wait?condition=removed" else "/wait?condition=not-running", "", 200);
+    const condition = if (o.remove)
+        "/wait?condition=removed"
+    else if (start)
+        "/wait?condition=next-exit"
+    else
+        "/wait?condition=not-running";
+    const waiter = try wait.post(path, id, condition, "", 200);
     defer _ = c.close(waiter);
-    if (start) _ = c.close(try r.post(path, id, "/start", "", 204));
-    if (term) |t| try t.resize(r);
+    if (start) {
+        if (r.post(path, id, "/start", "", 204)) |started| {
+            _ = c.close(started);
+        } else |err| {
+            // Another client may have started the slot after attachment.
+            if (r.status != 304) return err;
+        }
+    }
+    if (term) |t| t.resize(r) catch |err| {
+        if (err != error.RequestRejected) return err;
+    };
     try stream.duplex(fd, &decoder, term, o.stdin, r);
     try wait.finish(waiter);
     return (try std.json.parseFromSliceLeaky(struct { StatusCode: u8 }, a, wait.data[0..wait.len], .{ .ignore_unknown_fields = true })).StatusCode;

@@ -511,15 +511,15 @@ None
 </details>
 
 <details>
-<summary>container start — 0 of 5 flags accepted</summary>
+<summary>container start — 2 of 5 flags accepted</summary>
 
 **Accepted**
 
-None
+`--attach`, `--interactive`
 
 **Unsupported**
 
-`--attach`, `--checkpoint`, `--checkpoint-dir`, `--detach-keys`, `--interactive`
+`--checkpoint`, `--checkpoint-dir`, `--detach-keys`
 
 </details>
 
@@ -1051,15 +1051,15 @@ None
 </details>
 
 <details>
-<summary>start — 0 of 5 flags accepted</summary>
+<summary>start — 2 of 5 flags accepted</summary>
 
 **Accepted**
 
-None
+`--attach`, `--interactive`
 
 **Unsupported**
 
-`--attach`, `--checkpoint`, `--checkpoint-dir`, `--detach-keys`, `--interactive`
+`--checkpoint`, `--checkpoint-dir`, `--detach-keys`
 
 </details>
 

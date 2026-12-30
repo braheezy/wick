@@ -92,7 +92,12 @@ pub fn run(a: A, env: std.process.Environ, invocation: @import("../compat/docker
         },
         inline .ps, .images => |cmd| try status(cmd, a, path, invocation.args[1..]),
         .logs => try logs(a, path, list[1..], r),
-        .start, .stop, .restart, .pause, .unpause, .kill, .rm => try lifecycle(a, path, list, r),
+        .start => {
+            if (invocation.start_attachment) |attachment|
+                std.process.exit(try @import("process.zig").startAttached(a, path, attachment, r));
+            try lifecycle(a, path, list, r);
+        },
+        .stop, .restart, .pause, .unpause, .kill, .rm => try lifecycle(a, path, list, r),
         else => try @import("resources.zig").run(a, env, path, list, r),
     }
 }

@@ -59,7 +59,7 @@ DOCKER = {
     "rmi": "force",
     "run": CREATE + " detach",
     "save": "output",
-    "start": "",
+    "start": "attach interactive",
     "stats": "format no-stream",
     "stop": "signal time timeout",
     "tag": "",
