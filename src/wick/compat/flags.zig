@@ -1851,7 +1851,7 @@ pub const tables = [_]Table{
         .children = &.{},
         .flags = &.{
             .{ .id = .all, .kind = .boolean, .handled = true, .short = 'a' },
-            .{ .id = .digests, .kind = .boolean },
+            .{ .id = .digests, .kind = .boolean, .handled = true },
             .{ .id = .filter, .kind = .many, .handled = true, .short = 'f' },
             .{ .id = .format, .handled = true },
             .{ .id = .help, .kind = .boolean, .short = 'h' },
@@ -1937,7 +1937,7 @@ pub const tables = [_]Table{
         .children = &.{},
         .flags = &.{
             .{ .id = .all, .kind = .boolean, .handled = true, .short = 'a' },
-            .{ .id = .digests, .kind = .boolean },
+            .{ .id = .digests, .kind = .boolean, .handled = true },
             .{ .id = .filter, .kind = .many, .handled = true, .short = 'f' },
             .{ .id = .format, .handled = true },
             .{ .id = .help, .kind = .boolean, .short = 'h' },

@@ -41,7 +41,7 @@ DOCKER = {
     "exec": PROCESS,
     "export": "output",
     "history": "format",
-    "images": LIST,
+    "images": LIST + " digests",
     "info": "format",
     "inspect": "format type",
     "kill": "signal",

@@ -175,7 +175,101 @@ fn status(comptime command: schema.Command, a: A, path: Str, args: []const [:0]c
         route = out.written();
     }
     const data = try r.request(path, "GET", route, 200);
+    const show_digests = if (images) options.digests orelse false else false;
+    if (images and (show_digests or
+        std.mem.indexOf(u8, template orelse "", "{{.Digest}}") != null))
+    {
+        return imageDigests(a, data, quiet, full, template, show_digests);
+    }
     return renderRows(a, data, images, quiet, full, template);
+}
+
+// Docker CLI v29.10.2 cli/command/formatter/image.go, imageFormatTaggedAndDigest.
+// A tag and a digest pair only within a repository. The config ID is independent.
+const DigestRow = struct {
+    id: Str,
+    repository: Str = "<none>",
+    tag: Str = "<none>",
+    digest: Str = "<none>",
+
+    fn write(row: DigestRow, out: *std.Io.Writer, pattern: Str) !void {
+        var rest = pattern;
+        while (std.mem.indexOf(u8, rest, "{{")) |start| {
+            try out.writeAll(rest[0..start]);
+            rest = rest[start..];
+            const fields = [_]Str{ "{{.Repository}}", "{{.Tag}}", "{{.Digest}}", "{{.ID}}" };
+            for (fields, [_]Str{ row.repository, row.tag, row.digest, row.id }) |field, value| {
+                if (std.mem.cutPrefix(u8, rest, field)) |tail| {
+                    try out.writeAll(value);
+                    rest = tail;
+                    break;
+                }
+            } else return error.UnsupportedFormat;
+        }
+        try out.writeAll(rest);
+        try out.writeByte('\n');
+    }
+};
+
+fn imageDigests(
+    a: A,
+    data: Str,
+    quiet: bool,
+    full: bool,
+    template: ?Str,
+    show_digests: bool,
+) !void {
+    const Summary = struct {
+        Id: Str,
+        RepoTags: ?[]const Str = null,
+        RepoDigests: ?[]const Str = null,
+    };
+    const rows = try std.json.parseFromSliceLeaky([]Summary, a, data, .{
+        .ignore_unknown_fields = true,
+    });
+    const pattern = template orelse if (quiet)
+        "{{.ID}}"
+    else
+        "{{.Repository}}  {{.Tag}}  {{.Digest}}  {{.ID}}";
+    var out = std.Io.Writer.fixed(try a.alloc(u8, 1024 * 1024));
+    if (!quiet and template == null) try out.writeAll("REPOSITORY  TAG  DIGEST  IMAGE ID\n");
+    for (rows) |row| {
+        const raw = std.mem.cutPrefix(u8, row.Id, "sha256:") orelse row.Id;
+        const id = if (full) row.Id else raw[0..@min(raw.len, 12)];
+        const tags = row.RepoTags orelse &.{};
+        const digests = row.RepoDigests orelse &.{};
+        if (tags.len > 512 or digests.len > 512) return error.TooManyImages;
+        var matched: [512]bool = @splat(false);
+        var line = DigestRow{ .id = id };
+        if (tags.len + digests.len == 0) try line.write(&out, pattern);
+        for (tags) |tag| {
+            const colon = std.mem.lastIndexOfScalar(u8, tag, ':') orelse
+                return error.InvalidReference;
+            line = .{ .id = id, .repository = tag[0..colon], .tag = tag[colon + 1 ..] };
+            var found = false;
+            for (digests, 0..) |digest, i| {
+                const repo = std.mem.sliceTo(digest, '@');
+                if (!eq(u8, repo, line.repository) or repo.len == digest.len) continue;
+                line.digest = digest[repo.len + 1 ..];
+                try line.write(&out, pattern);
+                matched[i] = true;
+                found = true;
+            }
+            if (!found) try line.write(&out, pattern);
+        }
+        for (digests, matched[0..digests.len]) |digest, used| {
+            if (used) continue;
+            const repo = std.mem.sliceTo(digest, '@');
+            if (repo.len == digest.len) return error.InvalidReference;
+            line = .{
+                .id = id,
+                .repository = repo,
+                .digest = if (show_digests) digest[repo.len + 1 ..] else "",
+            };
+            try line.write(&out, pattern);
+        }
+    }
+    try client.writeAll(1, out.buffered());
 }
 
 const ListPort = @import("../network/publish.zig").ListPort;

@@ -730,15 +730,15 @@ None
 </details>
 
 <details>
-<summary>image ls — 5 of 7 flags accepted</summary>
+<summary>image ls — 6 of 7 flags accepted</summary>
 
 **Accepted**
 
-`--all`, `--filter`, `--format`, `--no-trunc`, `--quiet`
+`--all`, `--digests`, `--filter`, `--format`, `--no-trunc`, `--quiet`
 
 **Unsupported**
 
-`--digests`, `--tree`
+`--tree`
 
 </details>
 
@@ -796,15 +796,15 @@ None
 
 - image tag — no local flags
 <details>
-<summary>images — 5 of 7 flags accepted</summary>
+<summary>images — 6 of 7 flags accepted</summary>
 
 **Accepted**
 
-`--all`, `--filter`, `--format`, `--no-trunc`, `--quiet`
+`--all`, `--digests`, `--filter`, `--format`, `--no-trunc`, `--quiet`
 
 **Unsupported**
 
-`--digests`, `--tree`
+`--tree`
 
 </details>
 

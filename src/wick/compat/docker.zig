@@ -86,8 +86,13 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
                 }
                 pull_index = argv.items.len + 1;
             }
-            if (id == .@"read-only" and std.mem.eql(u8, token.value, "false")) {
-                try argv.append(arena, "--read-only=false");
+            if (token.boolean and std.mem.eql(u8, token.value, "false")) {
+                try argv.append(arena, try std.fmt.allocPrintSentinel(
+                    arena,
+                    "--{s}=false",
+                    .{@tagName(id)},
+                    0,
+                ));
                 continue;
             }
             try argv.append(arena, try std.fmt.allocPrintSentinel(arena, "--{s}", .{@tagName(id)}, 0));

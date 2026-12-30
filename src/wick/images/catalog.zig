@@ -218,6 +218,20 @@ pub fn created(raw: ?Str) i64 {
     return @import("../engine/timestamp.zig").utcSeconds(date) orelse 0;
 }
 
+// ImageList and ImageInspect expose one manifest digest per repository,
+// even when several tags and an explicit pin resolve to the same manifest.
+fn appendRepoDigest(
+    arena: Allocator,
+    digests: *std.ArrayList(Str),
+    name: Str,
+    digest: image.Digest,
+) !void {
+    const repo = try std.fmt.allocPrint(arena, "{s}@sha256:{s}", .{ name, &digest });
+    for (digests.items) |prior| {
+        if (std.mem.eql(u8, prior, repo)) break;
+    } else try digests.append(arena, repo);
+}
+
 fn list(store: Store, arena: Allocator, response: Response, query: Str) !void {
     const wanted = try filter(query, arena);
     const Summary = struct {
@@ -248,9 +262,8 @@ fn list(store: Store, arena: Allocator, response: Response, query: Str) !void {
                 if (!std.mem.eql(u8, name, other.label) and
                     !std.mem.eql(u8, name, ref.name)) continue;
             }
-            if (ref.pinned()) {
-                try digests.append(arena, other.label);
-            } else try tags.append(arena, other.label);
+            if (!ref.pinned()) try tags.append(arena, other.label);
+            try appendRepoDigest(arena, &digests, ref.name, entry.digest);
         }
         if (tags.items.len + digests.items.len == 0) continue;
         const bytes = try metadata(store, arena, try image.key(m.config.digest));
@@ -283,10 +296,7 @@ fn inspect(store: Store, arena: Allocator, response: Response, digest: image.Dig
         if (!std.mem.eql(u8, &entry.digest, &digest)) continue;
         const ref = try image.Ref.parseName(entry.label);
         if (!ref.pinned()) try tags.append(arena, entry.label);
-        const repo = try std.fmt.allocPrint(arena, "{s}@sha256:{s}", .{ ref.name, &digest });
-        for (digests.items) |prior| {
-            if (std.mem.eql(u8, prior, repo)) break;
-        } else try digests.append(arena, repo);
+        try appendRepoDigest(arena, &digests, ref.name, digest);
     }
     var size: u64 = m.config.size;
     for (m.layers) |layer| size = try std.math.add(u64, size, layer.size);
