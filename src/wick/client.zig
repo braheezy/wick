@@ -198,6 +198,9 @@ fn createRun(host: Str, argv: []const [:0]const u8, environ: std.process.Environ
             .AutoRemove = true,
             .PublishAllPorts = metadata.publish_all,
             .ExtraHosts = metadata.extra_hosts,
+            .Dns = metadata.dns.nameservers,
+            .DnsSearch = metadata.dns.search,
+            .DnsOptions = metadata.dns.options,
             .RestartPolicy = metadata.restart_policy.wire(),
         },
     }, .{}, &body);

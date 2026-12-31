@@ -10,6 +10,8 @@ const kv = @import("../runtime/kv_file.zig");
 const RestartPolicy = @import("../container/restart.zig");
 const Annotations = @import("../container/Annotations.zig");
 const HealthOptions = @import("health_options.zig");
+const DNSOptions = @import("dns_options.zig");
+const DNSConfig = @import("../network/dns_config.zig").Config;
 const HealthConfig = @import("../container/health.zig").Config;
 const Exposed = @import("../network/exposed.zig").Set;
 const Args = []const Text;
@@ -28,6 +30,7 @@ stop_timeout_s: ?u8 = null,
 healthcheck: ?HealthConfig = null,
 exposed: Exposed = .{},
 publish_all: bool = false,
+dns: DNSConfig = .{},
 start_attachment: ?StartAttachment = null,
 attachment: ?Attachment = null,
 cidfile: Str = "",
@@ -78,6 +81,7 @@ pub const ProcessMetadata = struct {
     healthcheck: ?HealthConfig = null,
     exposed: Exposed = .{},
     publish_all: bool = false,
+    dns: DNSConfig = .{},
     cidfile: Str,
     quiet_pull: bool = false,
     detach_keys: Str,
@@ -96,6 +100,7 @@ pub fn resolveMetadata(self: Invocation, arena: std.mem.Allocator, env: std.proc
         .healthcheck = self.healthcheck,
         .exposed = self.exposed,
         .publish_all = self.publish_all,
+        .dns = self.dns,
         .cidfile = self.cidfile,
         .quiet_pull = self.quiet_pull,
         .detach_keys = self.detach_keys,
@@ -111,6 +116,7 @@ const MetadataOptions = struct {
     environment: kv.Input = .{},
     labels: kv.Input = .{},
     health: HealthOptions = .{},
+    dns: DNSOptions = .{},
     exposed: Exposed = .{},
     publish_all: bool = false,
 };
@@ -221,6 +227,7 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
         .healthcheck = try metadata.health.config(arena),
         .exposed = metadata.exposed,
         .publish_all = metadata.publish_all,
+        .dns = try metadata.dns.config(),
         .cidfile = cidfile,
         .quiet_pull = quiet_pull,
         .run_sig_proxy = run_sig_proxy,
@@ -377,6 +384,7 @@ fn collectMetadata(
         options.publish_all = std.mem.eql(u8, value, "true");
         return true;
     }
+    if (try options.dns.collect(arena, id, value)) return true;
     return options.health.collect(id, value);
 }
 
@@ -966,4 +974,29 @@ test "Docker exposure and publish-all aliases preserve guest arguments" {
     try t.expect(!create.publish_all);
     try t.expectEqual(1, create.exposed.len);
     try t.expectError(error.TooManyExposedPorts, parse(a, &.{ "run", "--expose=1-65535", "alpine" }));
+}
+
+test "Docker DNS flags preserve order and route both option spellings" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const invocation = try parse(a, &.{
+        "container",             "run",          "--rm", "--dns",             " 127.0.0.1 ",  "--dns=192.0.2.1",
+        "--dns-search=lab.test", "--dns-search", ".",    "--dns-opt=ndots:1", "--dns-option", "timeout:2",
+        "alpine",                "--dns=guest",
+    });
+    try t.expectEqual(2, invocation.dns.nameservers.len);
+    try t.expectEqualStrings("127.0.0.1", invocation.dns.nameservers[0]);
+    try t.expectEqualStrings("192.0.2.1", invocation.dns.nameservers[1]);
+    try t.expectEqualStrings(".", invocation.dns.search[1]);
+    try t.expectEqualStrings("ndots:1", invocation.dns.options[0]);
+    try t.expectEqualStrings("timeout:2", invocation.dns.options[1]);
+    try t.expectEqualStrings("--dns=guest", invocation.args[3]);
+    const created = try parse(a, &.{ "container", "create", "--dns-option=rotate", "alpine" });
+    try t.expectEqualStrings("rotate", created.dns.options[0]);
+    try t.expectError(error.InvalidDNSOption, parse(a, &.{
+        "create", "--dns-opt", "rotate\nnameserver 192.0.2.1", "alpine",
+    }));
+    try t.expectError(error.InvalidDNSServer, parse(a, &.{ "create", "--dns=::1", "alpine" }));
 }

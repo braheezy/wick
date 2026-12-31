@@ -72,6 +72,7 @@ pub fn handle(self: *Server, fd: i32, request: Server.Request) !void {
     );
     defer config.deinit();
     const value = &config.value;
+    try value.HostConfig.dnsConfig().validate();
     _ = try @import("../container/health.zig").Config.effective(null, value.Healthcheck);
     const streaming = self.primary().streams;
     if (!streaming and self.pool != null and value.OpenStdin)
@@ -201,6 +202,7 @@ fn network(ctx: *Create) !Progress {
     if (managed and std.mem.eql(u8, net, "wick"))
         return reject(ctx.fd, "409 Conflict", "{\"message\":\"a named bridge is already reserved\"}");
     const private = external or (self.pool != null and image_run and std.mem.eql(u8, net, "wick"));
+    try value.HostConfig.dnsConfig().validateNetwork(private, image_run);
     if ((!standard and !ctx.connected and !private) or has_volumes or (value.Tty and !self.primary().streams) or
         (!image_run and args.len != 0 and ctx.fixture == null))
     {
@@ -301,6 +303,8 @@ fn mountsPlan(ctx: *Create) !void {
         }
         if (extra_hosts.len != 0 and @import("../network/extra_hosts.zig").conflicts(v.target))
             return error.ExtraHostsMountConflict;
+        if (host.dnsConfig().configured() and @import("../network/dns_config.zig").conflicts(v.target))
+            return error.DNSMountConflict;
         if (private_tmp and (std.mem.eql(u8, v.target, "/tmp") or std.mem.startsWith(u8, v.target, "/tmp/")))
             return error.ConflictingMounts;
         if (@import("../container/runtime_secrets.zig").conflicts(v.target)) secret_conflict = v.target;
@@ -382,6 +386,7 @@ fn metadata(ctx: *Create, path: []const u8) !Progress {
     }
     if (!image_run and extra_hosts.len != 0) return error.UnsupportedFixture;
     detached.extra_hosts = try @import("../network/extra_hosts.zig").Stored.init(extra_hosts, private);
+    detached.dns = try @import("../network/dns_config.zig").Stored.init(host.dnsConfig());
     try detached.annotations.save(host.Annotations);
     detached.labels = try @import("../container/labels.zig").Stored.create(detached.identity, value.Labels, container_name);
     return .proceed;
@@ -618,6 +623,7 @@ fn stage(ctx: *Create, a: std.mem.Allocator) !Progress {
             .stored_command = &detached.command,
             .stored_environment = &detached.environment,
             .extra_hosts = host.ExtraHosts orelse &.{},
+            .dns = host.dnsConfig(),
             .vip_port = value.WickVIP,
             .bindings = routes.slice(),
             .exposed = &detached.exposed,
@@ -666,6 +672,7 @@ fn commit(ctx: *Create, next: u8) !void {
     std.debug.assert(self.detached.environment.json.len == 0);
     self.detached = detached.*;
     detached.extra_hosts = .{};
+    detached.dns = .{};
     detached.labels = .{};
     detached.annotations = .{};
     detached.command = .{};

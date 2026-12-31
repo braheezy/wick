@@ -16,6 +16,9 @@ pub const HostConfig = struct {
     NetworkMode: []const u8,
     RestartPolicy: ?@import("restart.zig").Wire = null,
     ExtraHosts: ?[]const []const u8 = null,
+    Dns: ?[]const []const u8 = null,
+    DnsSearch: ?[]const []const u8 = null,
+    DnsOptions: ?[]const []const u8 = null,
     Privileged: bool = false,
     CapAdd: ?[]const []const u8 = null,
     CapDrop: ?[]const []const u8 = null,
@@ -52,6 +55,14 @@ pub const HostConfig = struct {
     Mounts: ?[]const Mount = null,
     VolumesFrom: ?[]const []const u8 = null,
     Tmpfs: ?std.json.Value = null,
+
+    pub fn dnsConfig(self: HostConfig) @import("../network/dns_config.zig").Config {
+        return .{
+            .nameservers = self.Dns orelse &.{},
+            .search = self.DnsSearch orelse &.{},
+            .options = self.DnsOptions orelse &.{},
+        };
+    }
 };
 
 // Engine v1.52 HostConfig.Tmpfs maps absolute destinations to option

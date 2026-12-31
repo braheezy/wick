@@ -97,7 +97,7 @@ CREATE = {
         "unsupported": "Volumes",
     },
     "HostConfig": {
-        "partial": """NetworkMode RestartPolicy ExtraHosts Binds Mounts CapAdd CapDrop SecurityOpt
+        "partial": """NetworkMode RestartPolicy ExtraHosts Dns DnsSearch DnsOptions Binds Mounts CapAdd CapDrop SecurityOpt
             ReadonlyRootfs AutoRemove PortBindings PublishAllPorts PidMode Tmpfs Memory NanoCpus PidsLimit Annotations BlkioWeight CgroupParent""",
         "excluded": """CpuCount CpuPercent IOMaximumBandwidth IOMaximumIOps Runtime
             BlkioWeightDevice BlkioDeviceReadBps BlkioDeviceReadIOps BlkioDeviceWriteBps BlkioDeviceWriteIOps""",

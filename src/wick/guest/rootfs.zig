@@ -824,15 +824,18 @@ fn replaceFile(io: Io, dir: Io.Dir, path: Str, bytes: Str) !void {
 fn networkFiles(io: Io, root: Io.Dir, settings: launch.Settings, nat: bool, index: u16) !void {
     const private = settings.service_name.len != 0;
     const name = settings.hostname;
-    if (!nat and !settings.egress and !private and settings.extra_hosts.len == 0 and name.len == 0) return;
+    const resolver = settings.dns.configured() or nat or settings.egress or private;
+    if (!resolver and settings.extra_hosts.len == 0 and name.len == 0) return;
     root.createDir(io, "etc", .default_dir) catch |err| {
         if (err != error.PathAlreadyExists) return err;
     };
     const etc = try root.openDir(io, "etc", .{ .follow_symlinks = false });
     defer etc.close(io);
-    if (nat or settings.egress or private) {
-        const resolver = if (private) "nameserver 10.74.0.1\noptions attempts:2 timeout:3\n" else "nameserver 10.73.0.3\n";
-        try replaceFile(io, etc, "resolv.conf", resolver);
+    if (resolver) {
+        const dns = @import("../network/dns_config.zig");
+        const mode: dns.Mode = if (private) .private else if (nat or settings.egress) .default else .isolated;
+        var buffer: [dns.file_bytes_max]u8 = undefined;
+        try replaceFile(io, etc, "resolv.conf", try dns.render(settings.dns, mode, &buffer));
     }
     if (name.len == 0 and settings.extra_hosts.len == 0) return;
     const hosts = @import("../network/extra_hosts.zig");

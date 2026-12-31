@@ -50,7 +50,7 @@ native Wick have verified the intended behavior.
 | --- | --- |
 | Container startup and shutdown | [Stop timeout policy](#container-startup-and-shutdown) covers creation, inspection and lifecycle deadlines. Remaining work includes indefinite/extended grace, restart during attachment or exec, and broader start failure recovery. |
 | Health monitoring | [Health configuration](#container-health-monitoring) covers run/create, image inheritance, inspect and bounded probe execution. Remaining work includes Docker-compatible probe result history, output, elapsed timestamps and custom image shells. |
-| Container networking | [Port exposure and automatic publishing](#container-port-exposure-and-publishing) covers declarations, image defaults and dynamic listeners. Remaining work includes DNS options, network connect/disconnect, aliases and address allocation. Verify discovery, isolation and reconnect. |
+| Container networking | [Port exposure and automatic publishing](#container-port-exposure-and-publishing) covers declarations, image defaults and dynamic listeners. [DNS configuration](#container-dns-configuration) covers resolver flags and inspection. Remaining work includes private bridge custom DNS forwarding, network connect/disconnect, aliases and address allocation. Verify discovery, isolation and reconnect. |
 | Image transfer and distribution | Implement push, platform-aware pull/save/load/inspect/remove, multi-image archives, import and commit. Verify tags, digests, platform mismatch and round trips. |
 | Resource configuration | Extend CPU, memory, PID and I/O budgets and container update. Verify effective guest limits and inspection before and after update. |
 | Process and mount configuration | Cover supplementary groups, init, shared memory, tmpfs options, ulimits, security and namespace options within the managed isolation policy. Verify effective process and filesystem behavior. |
@@ -157,7 +157,7 @@ target number and reports missing public bindings. The runtime continues
 to release dynamic listeners when a container stops.
 
 Remaining networking work includes published-port range syntax,
-IPv6, DNS settings and network attachment changes.
+IPv6, private bridge custom DNS forwarding and network attachment changes.
 
 Verified with Docker CLI 29.10.2 and Wick on a signed ReleaseSafe
 runtime using the pinned stream kernel, two vCPUs, 2 GiB and the Linux
@@ -168,6 +168,47 @@ listener release. The native attached auto-remove path also passed.
 
 ```sh
 python3 -B src/wick/harness/docker_exposure_test.py zig-out/bin/wick
+```
+
+An optional second argument supplies a Docker archive tagged
+`python:3-alpine` instead of pulling from Docker Hub.
+
+### Container DNS configuration
+
+Docker CLI 29.10.2 `cli/command/container/opts.go` and `opts/opts.go`
+map repeatable `--dns`, `--dns-search`, `--dns-opt` and `--dns-option`
+to Engine API v1.52 `HostConfig.Dns`, `DnsSearch` and `DnsOptions`.
+Wick accepts these options on `run` and `create`, including container
+aliases, and retains the requested lists in inspect across restart.
+Resolver rendering follows the search and option overrides in Moby
+v28.5.1 `libnetwork/internal/resolvconf/resolvconf.go`.
+
+The managed guest writes `/etc/resolv.conf` before the container starts,
+including read-only containers. The budget is three nonzero IPv4
+nameservers, six search domains with 256 aggregate bytes, and 16 options
+of at most 64 bytes each. A single dot suppresses a search suffix.
+Invalid values, resolver directive injection, and mounts covering
+`/etc` or `/etc/resolv.conf` with DNS settings are rejected before
+container admission.
+
+Default networking uses the existing virtual resolver unless custom
+nameservers are specified. Isolated networking can use a loopback resolver
+without gaining an outbound route. Private bridges retain the scoped
+service resolver, support search and option overrides, and add `ndots:0`
+when DNS settings are present and no explicit `ndots` is supplied.
+Custom upstream servers on private bridges require namespace-aware
+forwarding and remain unsupported. IPv6 nameservers and the broader
+managed DNS protocol limitations are tracked in [NETWORK.md](NETWORK.md#managed-dns-and-outbound-traffic).
+
+Verified with Docker CLI 29.10.2 and Wick on a signed ReleaseSafe engine
+using the pinned stream kernel, two vCPUs, 2 GiB and the Linux ARM64
+`python:3-alpine` image. Both clients passed inspection, restart,
+read-only root filesystems, real UDP lookup via libc search suffixes,
+default and isolated networking, scoped service discovery, invalid input
+and mount conflict rollback. Native foreground auto-remove also passed.
+
+```sh
+python3 -B src/wick/harness/docker_dns_options_test.py zig-out/bin/wick
 ```
 
 An optional second argument supplies a Docker archive tagged

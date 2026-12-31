@@ -68,6 +68,7 @@ labels: @import("../container/labels.zig").Stored = .{},
 annotations: @import("../container/Annotations.zig") = .{},
 user: @import("../container/identity.zig").Stored = .{},
 extra_hosts: @import("../network/extra_hosts.zig").Stored = .{},
+dns: @import("../network/dns_config.zig").Stored = .{},
 limits: @import("../container/Limits.zig") = .{},
 blkio_weight_discarded: bool = false,
 mounts: [mounts_api.limit]StoredMount = undefined,
@@ -303,6 +304,7 @@ pub fn clearMetadata(self: *Detached) void {
     self.labels.clear();
     self.annotations.clear();
     self.extra_hosts.clear();
+    self.dns.clear();
     self.command.clear();
     self.environment.clear();
 }
@@ -562,6 +564,39 @@ fn configuredBindings(
     return bindings[0..self.explicit_binding_count];
 }
 
+const InspectMount = struct {
+    Type: []const u8 = "volume",
+    Driver: []const u8 = "local",
+    Name: []const u8,
+    Source: []const u8,
+    Destination: []const u8,
+    RW: bool,
+};
+
+fn inspectMounts(
+    self: *const Detached,
+    server: *const Server,
+    paths: *[mounts_api.limit][1281]u8,
+    mounts: *[mounts_api.limit]InspectMount,
+) !void {
+    for (self.mounts[0..self.mount_count], 0..) |*item, i| {
+        const src = if (!item.bind or std.mem.startsWith(u8, item.name(), "/"))
+            item.name()
+        else if (item.source_len == 0)
+            server.project.?.path
+        else
+            try std.fmt.bufPrint(&paths[i], "{s}/{s}", .{ server.project.?.path, item.name() });
+        mounts[i] = .{
+            .Type = if (item.bind) "bind" else "volume",
+            .Driver = if (item.bind) "" else "local",
+            .Source = src,
+            .Name = if (item.bind) "" else item.name(),
+            .Destination = item.target[0..item.target_len],
+            .RW = !item.read_only,
+        };
+    }
+}
+
 pub fn inspect(
     self: *const Detached,
     server: *const Server,
@@ -591,30 +626,9 @@ pub fn inspect(
     var writer = std.Io.Writer.fixed(&buffer);
     const name = if (self.name_len == 0) id else self.name[0..self.name_len];
     var full: [65]u8 = undefined;
-    const Mount = struct {
-        Type: []const u8 = "volume",
-        Driver: []const u8 = "local",
-        Name: []const u8,
-        Source: []const u8,
-        Destination: []const u8,
-        RW: bool,
-    };
     var paths: [mounts_api.limit][1281]u8 = undefined;
-    var mounts: [mounts_api.limit]Mount = undefined;
-    for (self.mounts[0..self.mount_count], 0..) |*item, i| {
-        const src = if (!item.bind or std.mem.startsWith(u8, item.name(), "/")) item.name() else if (item.source_len == 0)
-            server.project.?.path
-        else
-            try std.fmt.bufPrint(&paths[i], "{s}/{s}", .{ server.project.?.path, item.name() });
-        mounts[i] = .{
-            .Type = if (item.bind) "bind" else "volume",
-            .Driver = if (item.bind) "" else "local",
-            .Source = src,
-            .Name = if (item.bind) "" else item.name(),
-            .Destination = item.target[0..item.target_len],
-            .RW = !item.read_only,
-        };
-    }
+    var mounts: [mounts_api.limit]InspectMount = undefined;
+    try self.inspectMounts(server, &paths, &mounts);
     try std.json.Stringify.value(.{
         .Mounts = mounts[0..self.mount_count],
         .Id = id,
@@ -648,6 +662,9 @@ pub fn inspect(
             .PublishAllPorts = self.publish_all,
             .PortBindings = @import("../network/publish.zig").Ports{ .bindings = self.configuredBindings(server) },
             .ExtraHosts = self.extra_hosts,
+            .Dns = self.dns.nameservers,
+            .DnsSearch = self.dns.search,
+            .DnsOptions = self.dns.options,
             .NetworkMode = if (self.host_network) "host" else if (self.private) endpoints.name else if (server.online) "default" else "none",
             .PidMode = pid_mode,
             .Privileged = false,
