@@ -28,7 +28,7 @@ Median latency on a warm VM, lower is better.
 | CLI | Commands | Flags |
 | --- | ---: | ---: |
 | Docker | 55% (89/163) | 32% (368/1138) |
-| Compose | 35% (14/40) | 56% (142/254) |
+| Compose | 35% (14/40) | 57% (145/254) |
 | Buildx (including Bake) | 32% (10/31) | 17% (47/282) |
 
 | File format | Fields |

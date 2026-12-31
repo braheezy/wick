@@ -98,6 +98,8 @@ def extensions(rows, compose):
                     "remove-orphans", "scale", "timeout"):
             rows["watch"]["flags"][key] = rows["up"]["flags"][key]
             rows["watch"]["handled"].add(key)
+            if key in rows["up"]["allow_false"]:
+                rows["watch"]["allow_false"].add(key)
         # Wick-only preview shares startup options without exposing preview flags on up.
         up = rows["up"]
         flags = dict(up["flags"], offline=dict(type="bool", short="", implicit="true"),

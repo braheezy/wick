@@ -123,6 +123,7 @@ pub fn run(
     if (options.command == .plan) return preview.run(arena, build_project, project, snapshot, options, out);
     // Preflight capacity, mounts and conflicts before touching any image.
     var steps = try plan.reconcile(arena, project, snapshot, options.command, options.policy, temporary);
+    warnOrphans(project.get("name").?.string, snapshot, options.policy);
     var eager = Eager{ .path = engine.path, .steps = steps, .width = 0 };
     defer eager.finish();
     if (startup) {
@@ -170,6 +171,21 @@ pub fn run(
         }
     }
     try cleanup.apply(&engine, options.dry, out);
+}
+
+// The snapshot has passed reconciliation validation. Warnings never
+// influence which validated owners the planner is allowed to remove.
+fn warnOrphans(project: Str, snapshot: wire.Snapshot, policy: plan.Recreate) void {
+    const declared = policy.warn_orphans orelse return;
+    for (snapshot.containers) |container| {
+        const owner = container.owner orelse continue;
+        if (!std.mem.eql(u8, owner.project, project)) continue;
+        if (plan.isOrphan(container, declared)) {
+            std.log.warn("Found orphan container {s}; use --remove-orphans to clean it up", .{
+                container.name,
+            });
+        }
+    }
 }
 
 fn detached(
@@ -781,6 +797,17 @@ fn launchBatch(jobs: []Launch, engine: *Engine, later: []const plan.Step) void {
     if (local) |job| job.run(path);
 }
 
+// An orphan may exit or auto-remove after the snapshot. Absence of this
+// exact ID satisfies cleanup; other lifecycle failures still abort.
+fn mutateStep(engine: *Engine, step: plan.Step) !void {
+    engine.mutate(step.action, step.id.?, step.grace_s) catch |err| {
+        if (!step.orphan_cleanup or err != error.RequestRejected) return err;
+        if (engine.response.status == 404) return;
+        if (step.action == .stop and engine.response.status == 304) return;
+        return err;
+    };
+}
+
 // Roll back only IDs returned by this invocation. A failed start can leave
 // a running container. Stop it but preserve the failing ID and logs.
 fn apply(steps: []const plan.Step, engine: *Engine, limits: Limits, wait_timeout_s: ?u64, started: *[wire.slots]Entry) ![]Entry {
@@ -831,7 +858,7 @@ fn apply(steps: []const plan.Step, engine: *Engine, limits: Limits, wait_timeout
                     count += 1;
                 },
                 .wait, .healthy => unreachable,
-                .stop, .restart, .remove => try engine.mutate(step.action, step.id.?, step.grace_s),
+                .stop, .restart, .remove => try mutateStep(engine, step),
                 .create => unreachable,
             }
             task.done();

@@ -38,6 +38,12 @@ const ComposeFlag = @import("../compat/compose/flags.zig").Flag;
 const Args = []const [:0]const u8;
 const Allocator = std.mem.Allocator;
 const report = @import("../progress/report.zig");
+fn composeBool(value: Str) bool {
+    const trimmed = std.mem.trim(u8, value, " \t\r\n");
+    return eq(u8, trimmed, "1") or std.ascii.eqlIgnoreCase(trimmed, "true") or
+        std.ascii.eqlIgnoreCase(trimmed, "t") or std.ascii.eqlIgnoreCase(trimmed, "y");
+}
+
 const Output = enum {
     json,
     profiles,
@@ -72,7 +78,8 @@ const Invocation = struct {
     force: bool = false,
     force_dependencies: bool = false,
     preserve: bool = false,
-    remove_orphans: bool = false,
+    remove_orphans: ?bool = null,
+    warn_orphans: bool = false,
     remove_volumes: bool = false,
     remove_images: @import("remove_images.zig").Mode = .none,
     wait_ready: bool = false,
@@ -159,6 +166,34 @@ const Invocation = struct {
         self.cat = page;
     }
 
+    // Compose v5.8.1 cmd/compose/compose.go removeOrphansFromEnv and
+    // resolveIgnoreOrphans. Resolve destructive defaults before model loading
+    // so nested include environments cannot authorize removals.
+    fn resolveOrphans(self: *Invocation, vars: *const @import("Variables.zig")) !void {
+        const op = self.command orelse return;
+        if (op != .up and op != .run and op != .down and op != .plan) return;
+        const remove = self.remove_orphans orelse composeBool(
+            vars.lookup("COMPOSE_REMOVE_ORPHANS") orelse "",
+        );
+        self.remove_orphans = remove;
+        if (op == .down) return;
+        const ignore = composeBool(vars.lookup("COMPOSE_IGNORE_ORPHANS") orelse "");
+        if (remove and ignore) return error.ConflictingOrphanOptions;
+        self.warn_orphans = !remove and !ignore and op != .plan;
+    }
+
+    fn recreatePolicy(self: *const Invocation) plan.Recreate {
+        return .{
+            .force = if (self.force) self.selection.targets else null,
+            .force_dependencies = if (self.force_dependencies) self.selection.targets else null,
+            .preserve = self.preserve,
+            .wait_existing = self.wait_ready,
+            .declared = if (self.remove_orphans orelse false) self.selection.all_services else null,
+            .warn_orphans = if (self.warn_orphans) self.selection.all_services else null,
+            .remove_one_off = self.commands.remove,
+        };
+    }
+
     fn offline(self: *const Invocation) bool {
         return self.preview.offline or self.watch.enabled or
             (self.command == .build and (self.dry or self.builds.print));
@@ -226,6 +261,7 @@ const Invocation = struct {
                 // only dependencies participate in recreation. The planner
                 // always excludes the temporary service from reuse.
                 if (self.commands.preserve_dependencies) self.preserve = true;
+                self.remove_orphans = self.commands.remove_orphans;
             },
             .build => {
                 try self.builds.parseReporting(arena, flags, self.diagnostic);
@@ -431,7 +467,7 @@ const Invocation = struct {
                 .rmi => self.remove_images = try @import("remove_images.zig").Mode.parse(token.value),
                 .@"remove-orphans" => {
                     if (!startup and op != .down) return error.Usage;
-                    self.remove_orphans = true;
+                    self.remove_orphans = eq(u8, token.value, "true");
                 },
                 .@"abort-on-container-exit", .@"abort-on-container-failure", .@"exit-code-from" => self.setAbort(flag, token.value),
                 .attach => try self.attach.put(arena, token.value, .null),
@@ -604,6 +640,7 @@ pub fn run(
     else
         wire.parallel_default;
     try selection.environment(arena, vars.lookup("COMPOSE_PROFILES") orelse "");
+    try options.resolveOrphans(&vars);
     var result = try model.normalizeFiles(arena, inputs, .{
         .scope = options.scope(),
         .selection = selection,
@@ -649,14 +686,7 @@ pub fn run(
                 host,
             .environ = environ,
             .builds = builds.*,
-            .policy = .{
-                .force = if (options.force) selection.targets else null,
-                .force_dependencies = if (options.force_dependencies) selection.targets else null,
-                .preserve = options.preserve,
-                .wait_existing = options.wait_ready,
-                .declared = if (options.remove_orphans) selection.all_services else null,
-                .remove_one_off = options.commands.remove,
-            },
+            .policy = options.recreatePolicy(),
             .wait_ready = options.wait_ready,
             .wait_timeout_s = @intCast(@max(0, options.wait_timeout_s)),
             .foreground = options.foreground,
@@ -954,7 +984,7 @@ test "generated Compose flags preserve service and guest boundaries" {
     try t.expect(!cmd.foreground and cmd.timeout_s == 3);
     cmd = .{};
     try cmd.parse(storage.allocator(), &.{ "down", "--timeout=4", "api", "--remove-orphans" });
-    try t.expect(cmd.remove_orphans and cmd.timeout_s == 4);
+    try t.expect(cmd.remove_orphans.? and cmd.timeout_s == 4);
     try t.expect(!cmd.remove_volumes);
     for ([_][:0]const u8{ "-v", "--volumes" }) |flag| {
         cmd = .{};
@@ -1944,4 +1974,56 @@ test "up exit-code-from implies exit cascade unless failure-only is selected" {
         cmd = .{};
         try t.expectError(error.Usage, cmd.parse(arena, args));
     }
+}
+
+test "orphan removal precedence for lifecycle and one-off commands" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var vars = @import("Variables.zig"){ .arena = arena };
+    for ([_]Args{
+        &.{ "up", "-d" },
+        &.{"down"},
+        &.{ "run", "--rm", "app" },
+    }) |args| {
+        var cmd: Invocation = .{};
+        try cmd.parse(arena, args);
+        try cmd.resolveOrphans(&vars);
+        try t.expectEqual(false, cmd.remove_orphans.?);
+    }
+    try vars.project.put(arena, "COMPOSE_REMOVE_ORPHANS", .{ .string = " y " });
+    for ([_]Args{
+        &.{ "up", "-d" },
+        &.{"down"},
+        &.{ "run", "--rm", "--no-deps", "app", "--remove-orphans=false" },
+    }) |args| {
+        var cmd: Invocation = .{};
+        try cmd.parse(arena, args);
+        try cmd.resolveOrphans(&vars);
+        try t.expectEqual(true, cmd.remove_orphans.?);
+    }
+    for ([_]Args{
+        &.{ "up", "-d", "--remove-orphans", "--remove-orphans=false" },
+        &.{ "down", "--remove-orphans=false" },
+        &.{ "run", "--rm", "--remove-orphans=false", "app", "--remove-orphans" },
+    }) |args| {
+        var cmd: Invocation = .{};
+        try cmd.parse(arena, args);
+        try cmd.resolveOrphans(&vars);
+        try t.expectEqual(false, cmd.remove_orphans.?);
+    }
+    try vars.project.put(arena, "COMPOSE_IGNORE_ORPHANS", .{ .string = "true" });
+    for ([_]Args{
+        &.{ "up", "-d", "--remove-orphans" },
+        &.{ "run", "--rm", "--remove-orphans", "app" },
+    }) |args| {
+        var cmd: Invocation = .{};
+        try cmd.parse(arena, args);
+        try t.expectError(error.ConflictingOrphanOptions, cmd.resolveOrphans(&vars));
+    }
+    var down: Invocation = .{};
+    try down.parse(arena, &.{ "down", "--remove-orphans=false", "--remove-orphans=true" });
+    try down.resolveOrphans(&vars);
+    try t.expectEqual(true, down.remove_orphans.?);
 }

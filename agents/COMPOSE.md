@@ -120,11 +120,36 @@ Native foreground startup uses the host clock for the ContainerLogs
 `since` filter. The Wick extension `wick_retries=1` keeps the same follower
 through policy restarts. Docker Compose 5.8.1 reconnects on each start.
 
-Use `wick compose up -d --remove-orphans` or `wick compose down --remove-orphans`
-to remove containers owned by the current project whose service has disappeared
-from the merged files. Service targets and inactive profiles never narrow the
-set of declared names used for this check. Preview with `wick compose plan
---remove-orphans`. Without this flag Wick leaves orphans in place.
+Use `wick compose up -d --remove-orphans`, `wick compose run --rm
+--remove-orphans SERVICE` or `wick compose down --remove-orphans` to
+remove containers owned by the current project whose service has disappeared
+from the merged files. Service targets and inactive profiles never narrow
+the declared names used for this check. Exited one-off runs are also
+reclaimed. Up and run preserve active one-off sessions. Down with removal
+enabled also removes one-offs of selected services. The original service is
+recorded separately from the generated one-off DNS alias. For earlier
+containers without this metadata, startup conservatively preserves live
+generated aliases and down retains the prior project-wide cleanup behavior.
+
+Docker Compose v5.8.1 `cmd/compose/compose.go` resolves
+`COMPOSE_REMOVE_ORPHANS` as a default. Wick reads the process environment
+and local project environment files. Explicit `--remove-orphans=false`
+overrides it, and the last explicit flag wins. Up and run warn about remaining
+orphans unless `COMPOSE_IGNORE_ORPHANS` is true. Combining ignore and remove
+is rejected for startup but accepted by down, which does not warn.
+Preview the cleanup with `--dry-run` or `wick compose plan --remove-orphans`.
+Wick's watch startup extension shares the up policy when it starts services.
+
+See Compose v5.8.1 `pkg/compose/containers.go` (isOrphaned),
+`pkg/compose/run.go` (startDependencies), and `pkg/compose/down.go`
+(down). Compose create and kill remain unrouted. Kill's corresponding option
+broadens the signal targets without deleting their containers.
+Down's image removal remains limited to selected service references because
+Wick does not track Compose image ownership labels. A stop or delete that
+finds the specific orphan already stopped or removed is safe to retry. Disposable socket
+regressions cover planned and executed orphan cleanup in
+`compose_run_dry_run_test.py` and `compose_run_detach_wire_test.py` under
+`src/wick/harness/`.
 
 `wick compose version` reports the Wick release offline. Use `--short`
 for the number or `--format json` for structured output. Development
@@ -1008,8 +1033,8 @@ ExecInspect, ContainerAttach and ContainerWait.
   inspect, logs, wait and rm. `--rm` removes the container on exit.
   Detached auto-removal leaves generated anonymous volumes for volume prune.
   One-off containers use Wick’s generated service alias and are excluded
-  from ordinary service reconciliation. Remove retained jobs explicitly
-  by ID or with `compose down --remove-orphans`.
+  from ordinary service reconciliation. Remove retained jobs explicitly by
+  ID or with orphan cleanup. Up and run preserve active jobs.
   Attached runs still require `--rm`. Both modes omit the service restart
   policy and health check. Run `python3 -B
   src/wick/harness/compose_run_detach_test.py zig-out/bin/wick` for the

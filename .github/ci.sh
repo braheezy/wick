@@ -33,6 +33,7 @@ python3 -B src/wick/harness/compose_ps_dry_run_test.py zig-out/bin/wick
 python3 -B src/wick/harness/compose_exec_dry_run_test.py zig-out/bin/wick
 python3 -B src/wick/harness/compose_logs_until_test.py zig-out/bin/wick
 python3 -B src/wick/harness/compose_run_dry_run_test.py zig-out/bin/wick
+python3 -B src/wick/harness/compose_run_detach_wire_test.py zig-out/bin/wick
 python3 -B src/wick/harness/compose_run_interactive_test.py zig-out/bin/wick
 python3 -B src/wick/harness/log_details_test.py zig-out/bin/wick
 python3 -B src/wick/harness/registry_test.py zig-out/bin/wick

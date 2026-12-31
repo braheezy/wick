@@ -8,8 +8,10 @@ import tempfile
 from pathlib import Path
 
 
-def preview(wick, root, listener, args, images, cached=False, containers=()):
+def preview(wick, root, listener, args, images, cached=False, containers=(),
+            extra_env=None, warning=False):
     env = dict(HOME=str(root), DOCKER_HOST=f"unix://{root}/sock")
+    env.update(extra_env or {})
     with subprocess.Popen([wick, "compose", "-p", "demo", *args], cwd=root,
                           env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         try:
@@ -22,8 +24,11 @@ def preview(wick, root, listener, args, images, cached=False, containers=()):
                     request += packet
                 line = request.split(b"\r\n", 1)[0]
                 prefix = b"GET /v1.52/wick/compose/v1?images="
-                assert line.startswith(prefix) and line.endswith(b" HTTP/1.1"), line
-                names = line[len(prefix):-len(b" HTTP/1.1")].decode().split(",")
+                if line == b"GET /v1.52/wick/compose/v1 HTTP/1.1":
+                    names = []
+                else:
+                    assert line.startswith(prefix) and line.endswith(b" HTTP/1.1"), line
+                    names = line[len(prefix):-len(b" HTTP/1.1")].decode().split(",")
                 assert sorted(names) == sorted(images), (args, names)
                 digest = "sha256:" + "a" * 64 if cached else None
                 snapshot = dict(capacity=32, containers=containers, volumes=True, publish=True,
@@ -32,7 +37,10 @@ def preview(wick, root, listener, args, images, cached=False, containers=()):
                 conn.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" +
                              json.dumps(snapshot).encode())
             stdout, stderr = proc.communicate(timeout=5)
-            assert proc.returncode == 0 and not stderr, (args, stdout, stderr)
+            assert proc.returncode == 0, (args, stdout, stderr)
+            assert (b"Found orphan container" in stderr) == warning, (args, stderr)
+            if not warning:
+                assert not stderr, (args, stderr)
             assert not select.select([listener], [], [], 0)[0], args
             return stdout.decode().splitlines()
         finally:
@@ -66,6 +74,8 @@ def exercise(wick, root, listener):
                    ["alpine", "busybox"], cached=True,
                    containers=running) == ["keep db", "create app", "start app"]
 
+    exercise_orphans(wick, root, listener)
+
     env = dict(HOME=str(root), DOCKER_HOST=f"unix://{root}/sock")
     for args in (["run", "--dry-run=invalid", "app"], ["run", "--dry-run"],
                  ["--dry-run", "run", "--dry-run=false", "app"],
@@ -76,6 +86,79 @@ def exercise(wick, root, listener):
         assert not select.select([listener], [], [], 0)[0], args
 
 
+def exercise_orphans(wick, root, listener):
+    def container(service, identity, state="running", project="demo", one_off=None):
+        owner = dict(project=project, service=service, number=1, hash="c" * 64)
+        if one_off:
+            owner["one_off_service"] = one_off
+        return dict(id=identity * 64, name=f"{project}-{service}-1", state=state,
+                    owner=owner, digest="sha256:" + "a" * 64, private=False,
+                    published=False, bound=False)
+
+    containers = [
+        container("removed", "a"), container("finished", "b", "exited"),
+        container("db", "c"), container("builder", "d"),
+        container("removed", "e", project="other"),
+        container("run-live", "f", one_off="app"),
+        container("run-done", "1", "exited", one_off="app"),
+        container("run-other", "2", one_off="builder"),
+        container("run-0123456789abcdef", "3"),
+        container("debug", "4"),
+    ]
+    cleanup = ["stop removed", "remove removed", "remove finished", "remove run-done"]
+
+    def check(args, expected, images=("alpine",), **kwargs):
+        result = preview(wick, root, listener, args, images, cached=True,
+                         containers=containers, **kwargs)
+        assert result == expected, (args, result, expected)
+
+    run = ["run", "--dry-run", "--no-deps", "--rm"]
+    launch = ["create app", "start app"]
+    check([*run, "--remove-orphans", "app"], cleanup + launch)
+    check([*run, "--remove-orphans=false", "app"], launch, warning=True)
+    check([*run, "app", "--remove-orphans"], launch, warning=True)
+    check([*run, "app"], cleanup + launch, extra_env={"COMPOSE_REMOVE_ORPHANS": "true"})
+    check([*run, "app"], launch, extra_env={"COMPOSE_IGNORE_ORPHANS": "true"})
+    (root / ".env").write_text("COMPOSE_REMOVE_ORPHANS=true\n")
+    try:
+        check([*run, "app"], cleanup + launch)
+        check([*run, "--remove-orphans=false", "app"], launch, warning=True)
+    finally:
+        (root / ".env").unlink()
+    up = ["up", "--dry-run", "-d", "--no-deps", "--scale", "app=1"]
+    check([*up, "--remove-orphans", "app"], cleanup + launch)
+    check([*up, "--remove-orphans=false", "app"], launch, warning=True)
+    check(["run", "--dry-run", "--rm", "--no-recreate", "--remove-orphans", "app"],
+          cleanup + ["keep db", *launch], images=("alpine", "busybox"))
+    for flag, expected in (("--remove-orphans", cleanup), ("--remove-orphans=false", [])):
+        lines = preview(wick, root, listener,
+                        ["plan", "--format=json", "--no-deps", "--scale", "app=1", flag, "app"],
+                        ("alpine",), cached=True, containers=containers)
+        steps = json.loads("\n".join(lines))["steps"]
+        assert [f"{step['action']} {step['service']}" for step in steps] == expected + launch
+
+    down = ["down", "--dry-run"]
+    check([*down, "--remove-orphans", "app"],
+          cleanup[:-1] + ["stop run-live", "remove run-live", cleanup[-1],
+                          "stop run-0123456789abcdef", "remove run-0123456789abcdef"], images=())
+    check([*down, "--remove-orphans=false", "app"], [], images=())
+    check([*down, "app"], cleanup[:-1] + ["stop run-live", "remove run-live", cleanup[-1],
+                          "stop run-0123456789abcdef", "remove run-0123456789abcdef"], images=(),
+          extra_env={"COMPOSE_REMOVE_ORPHANS": "1", "COMPOSE_IGNORE_ORPHANS": "true"})
+
+    for args in ([*run, "--remove-orphans", "app"],
+                 [*up, "--remove-orphans", "app"],
+                 [*run, "--remove-orphans=invalid", "app"],
+                 [*up, "--remove-orphans=invalid", "app"],
+                 [*down, "--remove-orphans=invalid", "app"]):
+        env = dict(HOME=str(root), DOCKER_HOST=f"unix://{root}/sock",
+                   COMPOSE_IGNORE_ORPHANS="true")
+        result = subprocess.run([wick, "compose", "-p", "demo", *args],
+                                cwd=root, env=env, capture_output=True, timeout=5)
+        assert result.returncode != 0 and not result.stdout, (args, result)
+        assert not select.select([listener], [], [], 0)[0], args
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir="/private/tmp") as directory, socket.socket(socket.AF_UNIX) as listener:
         root = Path(directory)
@@ -83,6 +166,7 @@ if __name__ == "__main__":
   app: {image: alpine, depends_on: [db], scale: 3}
   db: {image: busybox}
   builder: {build: .}
+  debug: {image: alpine, profiles: [debug]}
 """)
         (root / "Dockerfile").write_text("FROM alpine\n")
         listener.bind(str(root / "sock"))

@@ -19,6 +19,7 @@ pub const Action = enum { pull, keep, wait, healthy, restart, stop, remove, crea
 pub const Replacement = enum { forced, pid_peer, image, configuration, unavailable_root };
 pub const Step = struct {
     replacement: ?Replacement = null,
+    orphan_cleanup: bool = false,
     previous_id: ?Str = null,
     consumers: std.ArrayList(Str) = .empty,
     action: Action,
@@ -78,21 +79,35 @@ const Budget = struct {
 // reusable, number-indexed table. Holes stay vacant until explicitly filled.
 const Inventory = struct {
     declared: ?Map = null,
+    command: Command,
     orphans: std.ArrayList(Step) = .empty,
     heads: [model.services_max]?u16 = @splat(null),
     next: [wire.slots]?u16 = undefined,
     by_number: [wire.slots]?*const wire.Container = @splat(null),
     highest: usize = 0,
 
-    // Docker Compose v5.8.1 pkg/compose/containers.go isOrphan.
-    // Only validated, same-project owners can reach this path. Exclude their
-    // slots and bindings from the budget only when teardown is scheduled.
-    fn orphan(self: *Inventory, arena: Allocator, container: wire.Container) !bool {
+    // Only validated same-project owners can reach this path. Do not
+    // release slots or bindings from the budget without scheduling removal.
+    fn orphan(self: *Inventory, arena: Allocator, container: wire.Container, services: Map) !bool {
         const declared = self.declared orelse return false;
         const owner = container.owner.?;
-        if (declared.contains(owner.service)) return false;
-        var step = Step{ .action = .stop, .service = owner.service, .number = owner.number, .id = container.id };
-        if (container.state == .running) try self.orphans.append(arena, step);
+        const selected_one_off = if (owner.one_off_service) |service|
+            self.command == .down and services.contains(service)
+        else
+            false;
+        const legacy_down = self.command == .down and owner.one_off_service == null and
+            legacyRunAlias(owner.service) and !declared.contains(owner.service);
+        if (!selected_one_off and !legacy_down and !isOrphan(container, declared)) return false;
+        var step = Step{
+            .action = .stop,
+            .orphan_cleanup = true,
+            .service = owner.service,
+            .number = owner.number,
+            .id = container.id,
+        };
+        if (container.state == .running or container.restarting) {
+            try self.orphans.append(arena, step);
+        }
         step.action = .remove;
         try self.orphans.append(arena, step);
         return true;
@@ -110,8 +125,10 @@ const Inventory = struct {
         var budget = Budget{};
         for (snapshot.containers, 0..) |container, i| {
             const own = if (container.owner) |o| eq(u8, o.project, project) else false;
-            if (own and try self.orphan(arena, container)) continue;
-            if (own and (temporary == null or !eq(u8, temporary.?, container.owner.?.service))) {
+            if (own and try self.orphan(arena, container, services)) continue;
+            if (own and container.owner.?.one_off_service == null and
+                (temporary == null or !eq(u8, temporary.?, container.owner.?.service)))
+            {
                 const key = container.owner.?.service;
                 if (services.getIndex(key)) |idx| {
                     self.next[i] = self.heads[idx];
@@ -194,6 +211,29 @@ const Inventory = struct {
         }
     }
 };
+
+// Compose v5.8.1 pkg/compose/containers.go isOrphaned. One-off runs
+// carry the original service separately from the unique Wick DNS alias.
+pub fn isOrphan(container: wire.Container, declared: Map) bool {
+    const owner = container.owner.?;
+    if (owner.one_off_service != null) {
+        return container.state == .exited and !container.restarting;
+    }
+    if (declared.contains(owner.service)) return false;
+    // Older clients recorded only the generated alias. Preserve ambiguous
+    // live aliases during startup to avoid killing an existing run session.
+    if (legacyRunAlias(owner.service)) return container.state == .exited and !container.restarting;
+    return true;
+}
+
+fn legacyRunAlias(service: Str) bool {
+    const random = std.mem.cutPrefix(u8, service, "run-") orelse return false;
+    if (random.len != 16) return false;
+    for (random) |digit| {
+        if (!std.ascii.isDigit(digit) and (digit < 'a' or digit > 'f')) return false;
+    }
+    return true;
+}
 
 pub fn validate(arena: Allocator, snapshot: wire.Snapshot) !void {
     if (snapshot.capacity == 0 or snapshot.capacity > wire.slots) return error.InvalidCapacity;
@@ -287,6 +327,7 @@ pub const Recreate = struct {
     preserve: bool = false,
     wait_existing: bool = false,
     declared: ?Map = null,
+    warn_orphans: ?Map = null,
     remove_one_off: bool = true,
 
     // Compose v5.8.1 cmd/compose/create.go and pkg/compose/create.go:
@@ -328,7 +369,7 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
     const services = project.get("services").?.object;
     const indices = try model.order(services);
     const order = indices[0..services.count()];
-    var inventory = Inventory{ .declared = policy.declared };
+    var inventory = Inventory{ .declared = policy.declared, .command = command };
     var budget = try inventory.index(arena, snapshot, name, network.projectName(project), services, temporary);
     var replacing: [model.services_max]bool = @splat(false);
     const starting = command == .up or command == .plan or command == .run;
@@ -663,7 +704,10 @@ const Template = struct {
             if (req.ip != 0 and (number != 1 or alias != null)) return error.DuplicateIPAddress;
         }
         owner.number = number;
-        if (alias) |key| owner.service = key;
+        if (alias) |key| {
+            owner.one_off_service = owner.service;
+            owner.service = key;
+        }
         var result = self.request;
         var config = self.config;
         config.WickCompose = owner;
@@ -1464,6 +1508,10 @@ test "one-off alias is independent of the auto-remove policy" {
         );
         const req = steps[1].request.?;
         try t.expect(std.mem.startsWith(u8, req.owner.service, "run-"));
+        try t.expectEqualStrings("app", req.owner.one_off_service.?);
+        var name: [64]u8 = undefined;
+        const identity = try wire.Identity.init(req.owner, try req.owner.name(&name));
+        try t.expectEqualStrings("app", identity.get().?.one_off_service.?);
         const decoded = try std.json.parseFromSliceLeaky(Value, arena, req.body, .{});
         const host = decoded.object.get("HostConfig").?.object;
         try t.expectEqual(remove, if (host.get("AutoRemove")) |value| value.bool else false);

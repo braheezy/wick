@@ -82,12 +82,31 @@ services:
         preview = run(*stack, "--dry-run", "up", "-d", "--remove-orphans")
         assert "remove worker" in preview and "remove finished" in preview, preview
         assert "remove foo" not in preview and identity("worker") == worker
+        # A detached live run is part of the application and survives startup
+        # cleanup. Exited one-offs and removed services are reclaimed together.
+        live = run(*stack, "run", "-d", "--no-deps", "stable", "sleep", "180").strip()
+        done = run(*stack, "run", "-d", "--no-deps", "stable", "true").strip()
+        run("wait", done)
+        run(*stack, "run", "--rm", "--no-deps", "--remove-orphans=false", "stable", "true")
+        assert identity("worker") == worker
+        assert run("inspect", done)
+        run(*stack, "run", "--rm", "--no-deps", "--remove-orphans", "stable", "true")
+        run("inspect", done, fail=True)
+        assert run("inspect", "-f", "{{.State.Running}}", live).strip() == "true"
+        for service in ("worker", "finished"):
+            run("inspect", "cleanup-" + service + "-1", fail=True)
+        run(*combined, "up", "-d", "worker")
         run(*stack, "up", "-d", "--remove-orphans")
+        assert run("inspect", "-f", "{{.State.Running}}", live).strip() == "true"
         for service in ("worker", "finished"):
             run("inspect", "cleanup-" + service + "-1", fail=True)
         assert identity("foo") == foo and identity("stable") == stable
         run(*combined, "up", "-d", "worker")
+        run(*stack, "down", "--remove-orphans=false", "stable")
+        assert run("inspect", "-f", "{{.State.Running}}", live).strip() == "true"
+        assert identity("worker")
         run(*stack, "down", "--remove-orphans")
+        run("inspect", live, fail=True)
         assert identity("foo") == foo
         run("inspect", "cleanup-worker-1", fail=True)
         run(*stack, "--profile", "foo", "down")

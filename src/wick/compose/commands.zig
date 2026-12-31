@@ -49,6 +49,7 @@ pub const Options = struct {
     detach_keys: Str = "",
     dry: bool = false,
     remove: bool = false,
+    remove_orphans: ?bool = null,
     build: bool = false,
     preserve_dependencies: bool = false,
     pull_policy: ?@import("startup_pull.zig").Policy = null,
@@ -164,6 +165,7 @@ pub const Options = struct {
             switch (flag) {
                 .index => try self.setIndex(value),
                 .rm => self.remove = true,
+                .@"remove-orphans" => self.remove_orphans = eq(value, "true"),
                 .build => self.build = true,
                 .pull => self.pull_policy = try @import("startup_pull.zig").Policy.parse(value),
                 .name => {

@@ -167,8 +167,12 @@ const Page = struct {
         if (eq(u8, item.name, "build"))
             try self.option("    --push", "Publish builds with an explicit service image");
         if (eq(u8, item.name, "plan")) try self.planOptions();
-        if (eq(u8, item.name, "up") or eq(u8, item.name, "down") or eq(u8, item.name, "plan"))
-            try self.option("    --remove-orphans", "Remove project containers for services absent from all files");
+        for ([_]Str{ "up", "down", "plan", "run", "watch" }) |command| {
+            if (eq(u8, item.name, command)) {
+                try self.option("    --remove-orphans", "Remove orphaned project containers");
+                break;
+            }
+        }
         if (eq(u8, item.name, "up") or eq(u8, item.name, "logs"))
             try self.option("    --log-filter", "Focus live logs with /SERVICE, / for all, /? for help (logs requires -f)");
         if (eq(u8, item.name, "watch")) {
@@ -200,6 +204,10 @@ const Page = struct {
             try self.option("    --policy POLICY", "Override service policy with missing or always");
             try self.option("-q, --quiet", "Suppress successful pull messages");
         }
+        try self.composeProjectOptions();
+    }
+
+    fn composeProjectOptions(self: Page) !void {
         try self.heading("Project options before the command");
         try self.option("-f, --file FILE", "Read a Compose file (repeatable)");
         try self.option("-p, --project-name NAME", "Set the project name");

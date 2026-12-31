@@ -87,6 +87,7 @@ pub const Owner = struct {
     membership: u8 = 1,
 
     container_name: ?Str = null,
+    one_off_service: ?Str = null,
     network: Str = "",
     project: Str,
     service: Str,
@@ -145,6 +146,10 @@ pub const Owner = struct {
             }
         }
         if (!@import("../network/discovery.zig").valid(self.service)) return error.InvalidService;
+        if (self.one_off_service) |service| {
+            if (!@import("../network/discovery.zig").valid(service)) return error.InvalidService;
+            if (self.number != 1) return error.InvalidReplicaNumber;
+        }
         if (self.hash.len != 64) return error.InvalidHash;
         for (self.hash) |ch| if (!std.ascii.isHex(ch)) return error.InvalidHash;
         if (self.number == 0 or self.number > slots) return error.InvalidReplicaNumber;
@@ -243,6 +248,8 @@ pub const Identity = struct {
     custom: [64]u8 = @splat(0),
     project_len: u8 = 0,
     service_len: u8 = 0,
+    one_off_service_len: u8 = 0,
+    one_off_service: [63]u8 = @splat(0),
     bytes: [64]u8 = undefined,
     hash: [64]u8 = undefined,
 
@@ -253,6 +260,11 @@ pub const Identity = struct {
         if (owner.container_name) |custom| {
             id.custom_len = @intCast(custom.len);
             @memcpy(id.custom[0..custom.len], custom);
+        }
+        if (owner.one_off_service) |service| {
+            std.debug.assert(service.len <= id.one_off_service.len);
+            id.one_off_service_len = @intCast(service.len);
+            @memcpy(id.one_off_service[0..service.len], service);
         }
         id.number = owner.number;
         id.membership = owner.membership;
@@ -268,8 +280,10 @@ pub const Identity = struct {
 
     pub fn get(self: *const Identity) ?Owner {
         if (self.project_len == 0) return null;
+        std.debug.assert(self.one_off_service_len <= self.one_off_service.len);
         return .{
             .number = self.number,
+            .one_off_service = if (self.one_off_service_len == 0) null else self.one_off_service[0..self.one_off_service_len],
             .layout = self.layout[0..self.layout_len],
             .membership = self.membership,
             .container_name = if (self.custom_len > 0) self.custom[0..self.custom_len] else null,
@@ -300,7 +314,14 @@ test "snapshot holds full-length image references and identities at capacity" {
     try std.testing.expect(images_query.len + (image.len + 1) * slots <= query_max);
 
     const hash: [64]u8 = @splat('a');
-    const owner = Owner{ .container_name = &@as([64]u8, @splat('z')), .network = &@as([network_max]u8, @splat('n')), .project = "p", .service = &@as([60]u8, @splat('s')), .hash = &hash };
+    const owner = Owner{
+        .container_name = &@as([64]u8, @splat('z')),
+        .one_off_service = &@as([63]u8, @splat('t')),
+        .network = &@as([network_max]u8, @splat('n')),
+        .project = "p",
+        .service = &@as([60]u8, @splat('s')),
+        .hash = &hash,
+    };
     var name: [64]u8 = undefined;
     const containers: [slots]Container = @splat(.{
         .id = &hash,
