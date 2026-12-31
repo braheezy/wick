@@ -11,6 +11,20 @@ from server import Queue, feature_prompt, git, session_id, task_key, work_key, w
 
 
 class WorkerCommandTest(unittest.TestCase):
+    def test_restore_resolved_reviews(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / ".repo-compat-queue"
+            home.mkdir()
+            review = dict(state="Review", conflict=False, unverified=True,
+                          session="existing", title="SSH", error="Conflicts in catalog")
+            jobs = dict(ssh=review, failed=dict(review, error="Worktree changed."))
+            (home / "queue.json").write_text(json.dumps(jobs))
+            queue = Queue(Path(tmp) / "repo")
+            self.addCleanup(queue.guard.close)
+            self.assertEqual(queue.jobs["ssh"]["error"], "")
+            self.assertTrue(queue.jobs["ssh"]["unverified"])
+            self.assertEqual(queue.jobs["failed"]["error"], "Worktree changed.")
+
     def test_resume_omits_fresh_only_switches(self):
         job = dict(model="gpt-6.2-sol", effort="medium")
         fresh = worker_command(job, "result")
@@ -242,6 +256,7 @@ test ! -f ../fail
     def test_conflict(self):
         b = self.pair("left\nright")
         self.assertFalse(b["conflict"])
+        self.assertFalse(b.get("error"))
         self.assertEqual((Path(b["path"]) / "shared").read_text(), "resolved\n")
         self.assertEqual((self.root / "shared").read_text(), "left\n")
         self.accept(b)

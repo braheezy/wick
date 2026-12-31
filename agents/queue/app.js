@@ -85,6 +85,9 @@ function displayStatus(job) {
   if (job.state === "Review" && job.unverified) return "Review · unverified";
   return job.state === "Working" && job.conflict ? "Resolving" : job.state;
 }
+function statusClass(job) {
+  return job.state === "Review" && job.unverified ? "Unverified" : displayStatus(job);
+}
 function rebaseProgress(job) {
   if (job.phase) return job.phase + " · " + job.target.slice(0,8);
   if (job.conflict && job.base) return "Against main " + job.base.slice(0,8);
@@ -138,7 +141,7 @@ function render() {
       const b = el("button",j.title);
       const status = displayStatus(j);
       const revision = j.resolution ? "staged resolution" : j.commit?.slice(0,8);
-      b.prepend(el("small", status + (revision ? " · "+revision : ""),j.unverified ? "Unverified" : status));
+      b.prepend(el("small", status + (revision ? " · "+revision : ""),statusClass(j)));
       const progress = rebaseProgress(j);
       if (progress) b.append(el("small",progress,j.phase ? "Rebasing" : ""));
       b.setAttribute("aria-current",j.id === selected);
@@ -159,8 +162,9 @@ function render() {
     lastSummary = summaryKey;
     const s = job.state;
     const status = displayStatus(job);
-    $("summary").replaceChildren(el("p",[status,job.title,job.model,job.effort].join(" · "),job.unverified ? "Unverified" : status),el("h2",job.subject || job.title));
-    if (job.unverified) $("summary").append(el("strong","Verification incomplete. Review the outstanding checks below.","Unverified"));
+    $("summary").replaceChildren(el("p",[status,job.title,job.model,job.effort].join(" · "),statusClass(job)),el("h2",job.subject || job.title));
+    if (job.error && !job.resolution) $("summary").append(el("p",job.error,"error"));
+    if (s === "Review" && job.unverified) $("summary").append(el("p","Verification incomplete. Review the outstanding checks below.","Unverified"));
     if (s === "Working" && job.resumed) $("summary").append(el("p","Continuing the previous Codex conversation."));
     if (!["Merged","Covered"].includes(s)) $("summary").append(el("code",job.path));
     if (job.scope?.length > 1) {
@@ -179,7 +183,7 @@ function render() {
         previous.append(el("summary","Previous attempt"),el("p",job.error));
         $("summary").append(previous);
       }
-    } else if (job.error) $("summary").append(el("p",job.error,"error"));
+    }
     $("actions").replaceChildren();
     function button(label, fn, cls) {
       const b = el("button",label,cls);

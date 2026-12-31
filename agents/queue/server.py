@@ -216,6 +216,24 @@ def git(cwd, *args):
     return p.stdout.rstrip("\n")
 
 
+def generation_error(path, fallback):
+    try:
+        with path.open("rb") as log:
+            log.seek(max(0, log.seek(0, 2) - 4096))
+            lines = log.read().decode(errors="replace").splitlines()
+    except OSError:
+        return fallback
+    if lines and "Failed to run task \"compat:generate\"" in lines[-1]:
+        for line in reversed(lines[:-1]):
+            if line.startswith("ValueError: Comparison suite changed."):
+                return ("Compatibility report generation failed. The combined Compose comparison "
+                        "suite needs fresh evidence. Run verify.py --record with a client built "
+                        "from this worktree before retrying. Conflict agents skip tests.")
+            if line.strip():
+                return "Compatibility report generation failed. " + line.strip()[:500]
+    return fallback
+
+
 def staged_resolution(job):
     """Only offer a complete, staged resolution on the expected detached base."""
     tree = Path(job["path"])
@@ -291,7 +309,13 @@ class Queue:
         self.check_log = self.home / "main-check.log"
         for job in self.jobs.values():
             job.setdefault("model", CONFIG["model"])
+            if job["state"] == "Failed" and "['task', 'compat:generate']" in (job.get("error") or ""):
+                job["error"] = generation_error(self.home / (job["id"] + ".log"), job["error"])
             job.setdefault("effort", CONFIG["effort"])
+            # Older resolvers left the conflict list in error, blocking refresh_reviews.
+            if (job["state"] == "Review" and job.get("conflict") is False
+                    and (job.get("error") or "").startswith("Conflicts in ")):
+                job["error"] = ""
             if job["state"] in ("Waiting", "Queued") and job.get("conflict"):
                 job.update(state="Conflict")
             if job["state"] == "Accepted":
@@ -646,14 +670,20 @@ in this turn for scope and reporting. Do not repeat completed work unnecessarily
                 raise ValueError("No changes. " + notes)
             args = ["--amend"] if head != job["base"] else []
             git(tree, "commit", *args, "-m", subject)
-            self.finish(job, "Review", commit=git(tree, "rev-parse", "HEAD"),
+            if job.get("conflict") and job.get("unverified") and job.get("notes"):
+                original = job["notes"].split("\n\nLatest conflict resolution\n", 1)[0]
+                notes = original + "\n\nLatest conflict resolution\n" + notes
+            self.finish(job, "Review", error="", commit=git(tree, "rev-parse", "HEAD"),
                         subject=subject, notes=notes.strip(), conflict=False,
                         unverified=unverified or (job.get("conflict") and job.get("unverified", False)))
         except Exception as e:
             self.finish(job, "Failed", error=str(e))
 
     def regenerate(self, tree, log):
-        subprocess.run(["task", "compat:generate"], cwd=tree, stdout=log, stderr=log, check=True)
+        try:
+            subprocess.run(["task", "compat:generate"], cwd=tree, stdout=log, stderr=log, check=True)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(generation_error(Path(log.name), str(exc))) from exc
 
     def phase(self, job, base, message):
         with self.lock:
