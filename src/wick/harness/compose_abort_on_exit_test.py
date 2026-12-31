@@ -138,7 +138,59 @@ def mock(binary, home, failure=False):
                         proc.wait()
 
 
-def runtime(binary, home, failure=False):
+def named_status(binary, home):
+    (home / "compose.yaml").write_text(definition())
+    env = dict(HOME=str(home), DOCKER_HOST=f"unix://{home}/named.sock", PATH=os.environ["PATH"])
+    records = [dict(id=letter * 64, name=f"demo-{service}-{number}",
+                    owner=dict(project="demo", service=service, number=number, hash="c" * 64),
+                    state="running", digest="sha256:" + "e" * 64, private=False,
+                    published=False, bound=False)
+               for letter, service, number in (("a", "job", 1), ("b", "peer", 1), ("c", "peer", 2))]
+    job, peer, replica = [record["id"] for record in records]
+    snapshot = dict(capacity=32, containers=records,
+                    images=[dict(name=IMAGE, digest="sha256:" + "e" * 64)] * 2,
+                    volumes=False, publish=False, export_path=None, writable=False)
+    base = [binary, "compose", "-p", "demo", "--progress=plain", "up", "--no-recreate"]
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(home / "named.sock"))
+        listener.settimeout(5)
+        listener.listen()
+        for args in (("--exit-code-from=missing",), ("--exit-code-from=job", "--detach"),
+                     ("--exit-code-from=job", "--wait")):
+            result = subprocess.run(base + list(args), env=env, cwd=home,
+                                    capture_output=True, timeout=5)
+            assert result.returncode != 0, result
+            assert not select.select([listener], [], [], 0)[0]
+        for source, trigger, source_code, extra in (
+            ("job", job, 7, []),
+            ("peer", job, 143, ["--attach", "job"]),
+            ("peer", job, 0, [FAILURE_FLAG]),
+        ):
+            command = base + ["--exit-code-from", source, "job", "peer"] + extra
+            with subprocess.Popen(command, env=env, cwd=home, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as proc, ExitStack() as connections:
+                try:
+                    with respond(listener, b"/wick/compose/v1?images=") as conn:
+                        conn.sendall(json.dumps(snapshot).encode())
+                    for identity in (job, peer, replica):
+                        conn = connections.enter_context(respond(listener, f"/containers/{identity}/logs?".encode()))
+                        conn.sendall(log_frame(1, b"ready\n"))
+                    events = connections.enter_context(respond(listener, b"/events?"))
+                    events.sendall(die(trigger, 7))
+                    for identity in (replica, peer, job):
+                        stop_reply(listener, identity, "304 Not Modified" if identity == trigger else "204 No Content")
+                    if source == "peer":
+                        events.sendall(die(replica, source_code) + die(peer, 99))
+                    stdout, stderr = proc.communicate(timeout=5)
+                    assert proc.returncode == source_code, (stdout, stderr, proc.returncode)
+                    assert stdout.count(b"ready") == (1 if extra and extra[0] == "--attach" else 3), stdout
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+
+
+def runtime(binary, home, failure=False, named=False):
     env = dict(HOME=str(home), PATH=os.environ["PATH"])
     config = home / "compose.yaml"
 
@@ -163,7 +215,7 @@ def runtime(binary, home, failure=False):
         original = None
         for code, restart in ((0, "no"), (0, "no"), (7, "always")):
             config.write_text(definition(peer_code=code) if failure else definition(code, restart))
-            flag = FAILURE_FLAG if failure else FLAG
+            flag = ("--exit-code-from=job" if named else FAILURE_FLAG if failure else FLAG)
             output = stack("up", flag, "job", "peer", code=code)
             assert "job-exit" in output, output
             current = ids("job", "peer")
@@ -192,7 +244,14 @@ if __name__ == "__main__":
     parser.add_argument("wick", type=Path)
     parser.add_argument("--runtime", action="store_true")
     parser.add_argument("--failure", action="store_true")
+    parser.add_argument("--named", action="store_true", help="exercise named status on the runtime")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir="/private/tmp") as directory:
-        (runtime if args.runtime else mock)(args.wick.resolve(), Path(directory), args.failure)
-    print(f"Compose {FAILURE_FLAG if args.failure else FLAG} passed")
+        if args.runtime:
+            assert not (args.failure and args.named)
+            runtime(args.wick.resolve(), Path(directory), args.failure, args.named)
+        else:
+            mock(args.wick.resolve(), Path(directory), args.failure)
+        if not args.runtime and not args.failure:
+            named_status(args.wick.resolve(), Path(directory))
+    print(f"Compose {'--exit-code-from' if args.named else FAILURE_FLAG if args.failure else FLAG} passed")

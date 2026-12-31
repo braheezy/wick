@@ -103,7 +103,8 @@ def extensions(rows, compose):
         flags = dict(up["flags"], offline=dict(type="bool", short="", implicit="true"),
                      format=dict(type="string", short="", implicit=""))
         handled = up["handled"] - {"detach", "wait", "watch", "log-filter",
-                                   "abort-on-container-exit", "abort-on-container-failure", "attach"}
+                                   "abort-on-container-exit", "abort-on-container-failure",
+                                   "exit-code-from", "attach"}
         rows["plan"] = dict(up, target="plan", flags=flags, handled=handled | {"offline", "format"},
                             allow_false=up["allow_false"] & handled)
     else:

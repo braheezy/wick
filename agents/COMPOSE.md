@@ -78,6 +78,21 @@ until a failure occurs or the followers finish. This flag also accepts
 above. Add `--failure` to the abort-on-exit harness to test failure-only
 cascades, successful jobs and replica selection.
 
+`up --exit-code-from SERVICE` enables the exit cascade unless
+`--abort-on-container-failure` is explicitly enabled. The selected service
+must be in the resolved startup project. A peer exit still triggers the
+cascade, and Wick continues reading the same Engine event subscription
+through shutdown to capture the first exit of the requested service,
+including a replica stopped during the cascade. The pinned Compose 5.8.1
+`cmd/compose/up.go` and `pkg/compose/up.go` define flag validation and the
+independent cascade and exit-status listeners. If the requested service is
+outside the monitored set or has no active replicas, the cascade status is
+returned. The same detach, wait, watch, replay and dependency-gate limits
+apply. The disposable socket abort harness also verifies this option,
+including a filtered log stream, peer-triggered shutdown and failure-only
+mode. Add `--runtime --named` to exercise startup, reuse, replacement and
+teardown against a signed engine.
+
 For interactive filtering, run `wick compose up --log-filter` or
 `wick compose logs -f --log-filter` in a terminal. Type `/?` to list services,
 `/db` to focus on db or `/` to show all services again. Press Enter after

@@ -121,7 +121,7 @@ pub const LogSource = struct {
     visible: bool = true,
     completed: bool = false,
 };
-const Live = struct { since: u64, cancel: i32, abort: ExitEvents.Mode = .none };
+const Live = struct { since: u64, cancel: i32, events: *ExitEvents };
 
 pub fn logs(arena: Allocator, path: Str, response: *client.Response, records: []const wire.Container, opts: Options) !void {
     const sources = try arena.alloc(LogSource, records.len);
@@ -146,7 +146,7 @@ pub fn follow(
     var filter = Filter{ .sources = sources };
     const input = if (opts.log_filter) &filter else null;
     if (sources.len == 0) return null;
-    const mode = if (live) |session| session.abort else .none;
+    const mode = if (live) |session| session.events.mode else .none;
     const abort = mode != .none;
     if (abort) {
         // An explicitly selected service with zero replicas has no exit to observe.
@@ -202,17 +202,17 @@ pub fn follow(
         }
         try decoder.feed(response.data[0..response.len]);
     }
-    var events = ExitEvents{ .sources = sources, .mode = mode };
-    const event_fd = if (abort)
-        try events.open(path, response, live.?.since)
-    else
-        -1;
-    defer if (event_fd >= 0) {
-        _ = c.close(event_fd);
-    };
-    if (event_fd >= 0) fds[sockets - 1] = .{ .fd = event_fd, .events = std.c.POLL.IN };
-    try drain(fds, decoders, input, if (event_fd >= 0) &events else null);
-    return events.code;
+    const events = if (abort) live.?.events else null;
+    if (events) |subscription| {
+        subscription.fd = try subscription.open(path, response, live.?.since);
+        fds[sockets - 1] = .{ .fd = subscription.fd, .events = std.c.POLL.IN };
+    }
+    try drain(fds, decoders, input, events);
+    if (events) |subscription| {
+        if (!subscription.awaitingSource()) subscription.close();
+        return subscription.code;
+    }
+    return null;
 }
 
 // Keep a single outstanding stdin chunk. A command can write more than the

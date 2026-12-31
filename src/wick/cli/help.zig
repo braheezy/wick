@@ -144,6 +144,9 @@ const Page = struct {
             try self.option("-w, --watch", "Watch files using each service’s develop rules");
             try self.option("-d, --detach", "Run in the background");
             try self.option("    --wait", "Wait for running or healthy services (implies -d)");
+            try self.option("    --abort-on-container-exit", "Stop services when a container exits");
+            try self.option("    --abort-on-container-failure", "Stop services when a container fails");
+            try self.option("    --exit-code-from SERVICE", "Return the selected service exit status");
             try self.option("-V, --renew-anon-volumes", "Use fresh anonymous volumes when recreating containers");
             try self.option("    --force-recreate", "Replace selected containers");
             try self.option("    --always-recreate-deps", "Replace implicit dependencies");
@@ -218,7 +221,7 @@ const Page = struct {
     }
 
     fn option(self: Page, key: Str, description: Str) !void {
-        try self.out.print("  {s:<28}{s}\n", .{ key, description });
+        try self.out.print("  {s:<27} {s}\n", .{ key, description });
     }
 
     fn footer(self: Page, path: Args, item: Row) !void {

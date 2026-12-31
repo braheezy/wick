@@ -35,6 +35,7 @@ pub const Options = struct {
     foreground: bool = false,
     attach: std.json.ObjectMap = .empty,
     abort: @import("ExitEvents.zig").Mode = .none,
+    exit_code_from: Str = "",
     timeout_s: ?u8 = null,
     selection: *const @import("profiles.zig").Selection,
     scales: @import("replicas.zig").Overrides,
@@ -400,10 +401,17 @@ fn foreground(
     try endpoints(arena, engine, active);
     report.finish();
     var abort_code: ?u8 = null;
+    var events = @import("ExitEvents.zig"){
+        .sources = &.{},
+        .mode = options.abort,
+        .exit_code_from = options.exit_code_from,
+    };
+    defer events.close();
     const targets = &options.selection.targets;
     if (!Signals.stopping.load(.acquire)) {
         const stream = @import("stream.zig");
         const sources = try logSources(arena, active, options);
+        events.sources = sources;
         abort_code = stream.follow(arena, engine.path, &engine.response, sources, .{
             .follow = true,
             .timestamps = logs.timestamps,
@@ -413,16 +421,15 @@ fn foreground(
         }, .{
             .since = since,
             .cancel = pipe[0],
-            .abort = options.abort,
+            .events = &events,
         }) catch |err| switch (err) {
             error.Cancelled => null,
             else => return err,
         };
     }
     const interrupted = Signals.stopping.load(.acquire);
-    if (abort_code) |code| {
-        options.code.* = code;
-    } else if (!interrupted) return;
+    if (abort_code == null and !interrupted) return;
+    options.code.* = events.result;
     // A closed terminal must not prevent service shutdown.
     report.restart();
     var i = active.len;
@@ -448,6 +455,8 @@ fn foreground(
         task.done();
     }
     if (failed) return error.StopFailed;
+    try events.finish();
+    options.code.* = events.result;
 }
 
 // Compose v5.8.1 pkg/compose/up.go monitors explicit service targets when

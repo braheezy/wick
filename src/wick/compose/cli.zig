@@ -81,6 +81,7 @@ const Invocation = struct {
     attach: std.json.ObjectMap = .empty,
     abort_on_exit: bool = false,
     abort_on_failure: bool = false,
+    exit_code_from: Str = "",
     progress: ?report.Mode = null,
     watch: @import("watch.zig").Options = .{},
     resolve_files: bool = true,
@@ -435,9 +436,7 @@ const Invocation = struct {
                     if (!startup and op != .down) return error.Usage;
                     self.remove_orphans = true;
                 },
-                .@"abort-on-container-exit", .@"abort-on-container-failure" => {
-                    self.setAbort(flag == .@"abort-on-container-failure", token.value);
-                },
+                .@"abort-on-container-exit", .@"abort-on-container-failure", .@"exit-code-from" => self.setAbort(flag, token.value),
                 .attach => try self.attach.put(arena, token.value, .null),
                 .detach => {
                     if (detached) return error.Usage;
@@ -483,12 +482,12 @@ const Invocation = struct {
         self.builds.mode = if (flag == .build) .force else .never;
     }
 
-    fn setAbort(self: *Invocation, failure_only: bool, value: Str) void {
-        const enabled = eq(u8, value, "true");
-        if (failure_only) {
-            self.abort_on_failure = enabled;
-        } else {
-            self.abort_on_exit = enabled;
+    fn setAbort(self: *Invocation, flag: ComposeFlag, value: Str) void {
+        switch (flag) {
+            .@"abort-on-container-exit" => self.abort_on_exit = eq(u8, value, "true"),
+            .@"abort-on-container-failure" => self.abort_on_failure = eq(u8, value, "true"),
+            .@"exit-code-from" => self.exit_code_from = value,
+            else => unreachable,
         }
     }
 
@@ -525,6 +524,7 @@ const Invocation = struct {
             if (self.watch.enabled) return error.NotYetSupported;
         }
         if (self.force_dependencies and self.preserve) return error.Usage;
+        if (self.exit_code_from.len != 0 and !self.abort_on_failure) self.abort_on_exit = true;
         if (self.abort_on_exit and self.abort_on_failure) return error.Usage;
         if (self.abort_on_exit or self.abort_on_failure) {
             if (detached or self.wait_ready) return error.Usage;
@@ -536,6 +536,17 @@ const Invocation = struct {
         } else self.foreground = op == .up and !detached and !self.wait_ready and !self.dry;
     }
 };
+
+fn validateForegroundServices(options: *const Invocation, selection: *const @import("profiles.zig").Selection) !void {
+    // Compose v5.8.1 cmd/compose/up.go attachedServices validates against
+    // the selected project, including runtime dependencies, before startup.
+    for (options.attach.keys()) |service| {
+        if (!selection.runtime.contains(service)) return error.UnknownService;
+    }
+    if (options.exit_code_from.len != 0) {
+        if (!selection.runtime.contains(options.exit_code_from)) return error.UnknownService;
+    }
+}
 
 fn validateFilter(options: *const Invocation) !void {
     if (!options.commands.log_filter) return;
@@ -615,11 +626,7 @@ pub fn run(
         .run_volumes = run_volumes,
     });
     if (options.output == .variables) return renderConfig(arena, &options, &vars, &result, out);
-    // Compose v5.8.1 cmd/compose/up.go attachedServices validates against
-    // the selected project, including runtime dependencies, before startup.
-    for (options.attach.keys()) |service| {
-        if (!selection.runtime.contains(service)) return error.UnknownService;
-    }
+    try validateForegroundServices(&options, selection);
     const live = beginProgress(&options, result.object.get("name").?.string, environ, colors);
     defer if (live) report.finish();
     if (options.pull) |pull| {
@@ -661,6 +668,7 @@ pub fn run(
                 .failure
             else
                 .none,
+            .exit_code_from = options.exit_code_from,
             .timeout_s = options.timeout_s,
             .selection = selection,
             .scales = options.scales,
@@ -1898,6 +1906,32 @@ test "Compose up attach accepts repeated service names without selecting startup
         &.{ "up", "--attach" },
         &.{ "up", "--attach=web", "-d" },
         &.{ "up", "--wait", "--attach=web" },
+    }) |args| {
+        cmd = .{};
+        try t.expectError(error.Usage, cmd.parse(arena, args));
+    }
+}
+
+test "up exit-code-from implies exit cascade unless failure-only is selected" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var cmd: Invocation = .{};
+    try cmd.parse(arena, &.{ "up", "--exit-code-from", "job", "--abort-on-container-exit=false" });
+    try t.expect(cmd.foreground and cmd.abort_on_exit);
+    try t.expectEqualStrings("job", cmd.exit_code_from);
+    cmd = .{};
+    try cmd.parse(arena, &.{ "up", "--exit-code-from=job", "--abort-on-container-failure" });
+    try t.expect(cmd.foreground and cmd.abort_on_failure and !cmd.abort_on_exit);
+    cmd = .{};
+    try cmd.parse(arena, &.{ "up", "--exit-code-from=", "-d" });
+    try t.expect(!cmd.foreground and !cmd.abort_on_exit);
+    for ([_]Args{
+        &.{ "up", "--exit-code-from=job", "-d" },
+        &.{ "up", "--exit-code-from=job", "--wait" },
+        &.{ "up", "--exit-code-from" },
+        &.{ "up", "--exit-code-from=job", "--abort-on-container-exit", "--abort-on-container-failure" },
     }) |args| {
         cmd = .{};
         try t.expectError(error.Usage, cmd.parse(arena, args));
