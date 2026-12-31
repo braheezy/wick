@@ -34,31 +34,72 @@ pub fn valid(name: Str) bool {
 
 // The first matching slot owns the cursor for its group. No names or
 // addresses survive a lookup, so slot reuse can only affect ordering.
-// The private setup datagram carries a service label and an optional
-// NUL-separated container label. Both point to the same slot address.
-pub const labels_max = 63 + 1 + 63;
+// The private setup datagram carries a service label, an optional container
+// label and explicit aliases, all NUL-separated and bound to the same slot.
+pub const aliases_max = 8;
+// A Compose one-off may add its service name alongside all user aliases.
+pub const extra_names_max = aliases_max + 1;
+pub const labels_max = 63 + 1 + 63 + extra_names_max * 64;
 
+// The first label is the primary service, the second a fallback container
+// name, and the remaining labels are explicit network aliases.
 pub fn validLabels(labels: Str) bool {
-    const service = std.mem.sliceTo(labels, 0);
-    if (!valid(service)) return false;
-    return service.len == labels.len or valid(labels[service.len + 1 ..]);
+    if (labels.len > labels_max) return false;
+    var names = std.mem.splitScalar(u8, labels, 0);
+    var count: usize = 0;
+    while (names.next()) |name| {
+        if (!valid(name)) return false;
+        count += 1;
+        if (count > extra_names_max + 2) return false;
+    }
+    return true;
 }
 
+pub const Aliases = struct {
+    bytes: [extra_names_max * 64]u8 = @splat(0),
+    len: usize = 0,
+    count: usize = 0,
+
+    pub fn append(self: *Aliases, alias: Str) !void {
+        if (!valid(alias)) return error.InvalidAlias;
+        var existing = std.mem.splitScalar(u8, self.slice(), 0);
+        while (existing.next()) |name| {
+            if (std.ascii.eqlIgnoreCase(name, alias)) return;
+        }
+        if (self.count == extra_names_max) return error.TooManyAliases;
+        if (self.len != 0) {
+            self.bytes[self.len] = 0;
+            self.len += 1;
+        }
+        @memcpy(self.bytes[self.len..][0..alias.len], alias);
+        self.len += alias.len;
+        self.count += 1;
+    }
+
+    pub fn slice(self: *const Aliases) Str {
+        return self.bytes[0..self.len];
+    }
+};
+
 fn matchingSlots(names: []const Str, query: Str, matches: *[addresses.len]u16) usize {
-    // A custom name must never divert traffic from an existing service.
     var count: usize = 0;
-    var alias: ?u16 = null;
+    var fallback: ?u16 = null;
     for (names, 0..) |labels, i| {
-        const service = std.mem.sliceTo(labels, 0);
-        if (std.ascii.eqlIgnoreCase(service, query)) {
+        var parts = std.mem.splitScalar(u8, labels, 0);
+        const service = parts.first();
+        const container = parts.next() orelse "";
+        if (std.ascii.eqlIgnoreCase(container, query)) fallback = @intCast(i);
+        var matched = std.ascii.eqlIgnoreCase(service, query);
+        while (parts.next()) |explicit| {
+            if (std.ascii.eqlIgnoreCase(explicit, query)) matched = true;
+        }
+        if (matched) {
             matches[count] = @intCast(i);
             count += 1;
-        } else if (service.len < labels.len and std.ascii.eqlIgnoreCase(labels[service.len + 1 ..], query)) {
-            alias = @intCast(i);
         }
     }
     if (count != 0) return count;
-    matches[0] = alias orelse return 0;
+    matches[0] = fallback orelse return 0;
     return 1;
 }
 
@@ -188,11 +229,27 @@ test "custom DNS labels follow slots and cannot shadow services" {
     const t = std.testing;
     var matches: [addresses.len]u16 = undefined;
     try t.expect(validLabels("search\x00es"));
-    for ([_]Str{ "\x00es", "search\x00", "search\x00bad.name", "search\x00es\x00more" }) |labels|
+    for ([_]Str{ "\x00es", "search\x00", "search\x00bad.name" }) |labels|
         try t.expect(!validLabels(labels));
     try t.expectEqual(1, matchingSlots(&.{ "search\x00es", "other" }, "ES", &matches));
     try t.expectEqual(0, matches[0]);
     try t.expectEqual(1, matchingSlots(&.{ "search\x00es", "es" }, "es", &matches));
     try t.expectEqual(1, matches[0]);
     try t.expectEqual(0, matchingSlots(&.{ "search", "other" }, "es", &matches));
+}
+
+test "explicit aliases share DNS records and retire with the container" {
+    const t = std.testing;
+    var aliases: Aliases = .{};
+    try aliases.append("web");
+    try aliases.append("WEB");
+    try aliases.append("api");
+    try t.expectEqualStrings("web\x00api", aliases.slice());
+    try t.expectError(error.InvalidAlias, aliases.append("bad.name"));
+    try t.expect(validLabels("one\x00one\x00web\x00api"));
+    var matches: [addresses.len]u16 = undefined;
+    try t.expectEqual(2, matchingSlots(&.{ "api", "one\x00one\x00web\x00api" }, "API", &matches));
+    try t.expectEqualSlices(u16, &.{ 0, 1 }, matches[0..2]);
+    try t.expectEqual(1, matchingSlots(&.{ "api", "" }, "API", &matches));
+    try t.expectEqual(0, matchingSlots(&.{ "api", "" }, "web", &matches));
 }

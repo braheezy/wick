@@ -122,14 +122,24 @@ pub fn service(self: *const Bridge, input: ?std.json.Value, config: ?std.json.Va
     const project = try label(value.object, prefix ++ "project");
     if (!self.shared() and !eql(u8, project, self.project[0..self.project_len])) return error.ForeignNetwork;
     const alias = try label(value.object, prefix ++ "service");
-    const endpoint = try single(self.name(), config);
+    const endpoint = try self.managedEndpoint(config);
     const aliases = endpoint.object.get("Aliases") orelse return error.MissingEndpoint;
-    if (aliases != .array or aliases.array.items.len != 2) return error.UnsupportedAlias;
-    for (aliases.array.items, [_]Str{ container, alias }) |item, expected| {
+    if (aliases != .array or aliases.array.items.len < 2) return error.UnsupportedAlias;
+    for (aliases.array.items[0..2], [_]Str{ container, alias }) |item, expected| {
         if (item != .string or !eql(u8, item.string, expected)) return error.UnsupportedAlias;
     }
     try checkFields(endpoint, true);
     return alias;
+}
+
+fn managedEndpoint(self: *const Bridge, config: ?std.json.Value) !std.json.Value {
+    const value = config orelse return error.MissingEndpoint;
+    if (value != .object) return error.InvalidEndpoint;
+    const endpoints = value.object.get("EndpointsConfig") orelse return error.MissingEndpoint;
+    if (endpoints != .object or endpoints.object.count() != 1) return error.InvalidEndpoint;
+    const key = endpoints.object.keys()[0];
+    if (!self.matches(key)) return error.MissingEndpoint;
+    return single(key, config);
 }
 
 fn single(key: Str, config: ?std.json.Value) !std.json.Value {
@@ -160,15 +170,31 @@ pub fn endpointAlias(self: *const Bridge, direct: bool, input: ?std.json.Value, 
     if (!direct) return self.service(input, config, container);
     if (!self.shared()) return error.UnsupportedEndpoint;
     if (!standalone(config)) {
-        const ep = try single(self.name(), config);
-        try checkFields(ep, false);
+        const ep = try self.managedEndpoint(config);
+        try checkFields(ep, true);
     }
     return container;
 }
 
+pub fn endpointAliases(self: *const Bridge, config: ?std.json.Value, service_labels: bool) !discovery.Aliases {
+    var result: discovery.Aliases = .{};
+    if (standalone(config)) return result;
+    const endpoint = try self.managedEndpoint(config);
+    const list = endpoint.object.get("Aliases") orelse return result;
+    if (list == .null) return result;
+    const skip: usize = if (service_labels) 2 else 0;
+    if (list != .array or list.array.items.len < skip or
+        list.array.items.len > discovery.aliases_max + skip) return error.UnsupportedAlias;
+    for (list.array.items[skip..]) |item| {
+        if (item != .string) return error.UnsupportedAlias;
+        try result.append(item.string);
+    }
+    return result;
+}
+
 pub fn requested(self: *const Bridge, config: ?std.json.Value) !u32 {
     if (standalone(config)) return 0;
-    const ep = try single(self.name(), config);
+    const ep = try self.managedEndpoint(config);
     const info = ep.object.get("IPAMConfig") orelse return 0;
     if (info == .null) return 0;
     if (info != .object or info.object.count() != 1) return error.UnsupportedIPAM;
@@ -409,6 +435,11 @@ test "endpoints must match the project, service and single managed network" {
         \\{"com.docker.compose.project":"other","com.docker.compose.service":"api"}
     , .{});
     try t.expectEqualStrings("api", try bridge.service(tags, endpoint, "trial-api-1"));
+    const declared = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"EndpointsConfig\":{\"dev\":{\"Aliases\":[\"trial-api-1\",\"api\",\"web\"]}}}", .{});
+    try t.expectEqualStrings("api", try bridge.service(tags, declared, "trial-api-1"));
+    const extras = try bridge.endpointAliases(declared, true);
+    try t.expectEqualStrings("web", extras.slice());
+
     try t.expectError(error.ForeignNetwork, bridge.service(other, endpoint, "trial-api-1"));
     try t.expectError(error.UnsupportedAlias, bridge.service(tags, endpoint, "trial-api-2"));
     try t.expectError(error.MissingEndpoint, bridge.service(tags, null, "trial-api-1"));
@@ -473,4 +504,21 @@ test "implicit Docker endpoint admits defaults but no static address" {
     , .{});
     defer fixed.deinit();
     try t.expectError(error.StaticAddressNeedsSubnet, validateImplicit("default", fixed.value));
+}
+
+test "named Docker bridge accepts explicit aliases alongside IPAM and rejects default aliases" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bridge = try configure(.{ .Name = "test-net" }, @splat(3));
+    const config = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"EndpointsConfig\":{\"test-net\":{\"Aliases\":[\"alpha\",\"beta\"],\"IPAMConfig\":null}}}", .{});
+    try t.expectEqualStrings("app", try bridge.endpointAlias(true, null, config, "app"));
+    const aliases = try bridge.endpointAliases(config, false);
+    try t.expectEqualStrings("alpha\x00beta", aliases.slice());
+    try t.expectError(error.UnsupportedEndpoint, validateImplicit("test-net", config));
+    const by_id = try std.fmt.allocPrint(a, "{{\"EndpointsConfig\":{{\"{s}\":{{\"Aliases\":[\"alpha\"]}}}}}}", .{&bridge.id});
+    const id_config = try std.json.parseFromSliceLeaky(std.json.Value, a, by_id, .{});
+    const id_aliases = try bridge.endpointAliases(id_config, false);
+    try t.expectEqualStrings("alpha", id_aliases.slice());
 }

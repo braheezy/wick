@@ -755,6 +755,35 @@ IPv6 entries provide name lookup only. The private bridge routes IPv4.
 probe could reach the other project's HTTP service but could not reach a
 listener bound to 127.0.0.1 on the Mac. Mac loopback forwarding remains disabled.
 
+### Network-scoped aliases
+
+On a user-created bridge, Docker create and run accept repeatable
+`--network-alias` and its hidden spelling `--net-alias`, including the
+`container create` and `container run` routes. Aliases accompany a network
+name or ID and may be combined with IPv4 assignment. Compose services
+can declare `networks.<name>.aliases` when attached to a single bridge.
+`compose run --use-aliases` additionally advertises the service name and
+configured aliases for the one-off container; by default it advertises
+only its unique and container names. Explicit false restores the default.
+The service identity remains unique even when DNS names are shared.
+
+The private DNS resolver accepts up to eight explicit single-label aliases
+per container and returns matching active slot addresses, including
+aliases shared with other containers. Inspect reports endpoint aliases.
+The resolver retires aliases when slots stop and restores them on restart.
+The built-in Docker network modes reject explicit aliases. Multiple
+per-network alias sets, advanced Docker network attachment syntax,
+post-create network connect/disconnect, and stock Compose one-off
+container creation are outside the currently supported network paths.
+
+Docker CLI 29.10.2 `cli/command/container/opts.go` defines the repeated
+flag spellings and endpoint configuration; Compose 5.8.1
+`cmd/compose/run.go` and `pkg/compose/create.go` define one-off alias
+selection. The offline regression is
+`python3 -B src/wick/harness/network_alias_cli_test.py zig-out/bin/wick`.
+The disposable engine regression is
+`python3 -B src/wick/harness/network_alias_test.py zig-out/bin/wick`.
+
 ## Service labels
 
 ```yaml

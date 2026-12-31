@@ -55,6 +55,7 @@ pub const Options = struct {
     preserve_dependencies: bool = false,
     pull_policy: ?@import("startup_pull.zig").Policy = null,
     service_ports: bool = false,
+    use_aliases: bool = false,
     published_ports: ?std.json.Array = null,
     volume_args: std.ArrayList(Str) = .empty,
     run_volumes: std.ArrayList(std.json.Value) = .empty,
@@ -207,6 +208,7 @@ pub const Options = struct {
                     try self.labels.put(arena, value[0..split], .{ .string = value[split + 1 ..] });
                 },
                 .@"service-ports" => self.service_ports = true,
+                .@"use-aliases" => self.use_aliases = eq(value, "true"),
                 .publish => try self.appendPublishedPort(arena, value),
                 .volume => try self.appendVolume(arena, value),
                 .@"cap-add" => try self.cap_add.add(value),

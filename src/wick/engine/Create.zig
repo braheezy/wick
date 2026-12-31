@@ -50,6 +50,7 @@ const Config = struct {
     Healthcheck: ?@import("../container/health.zig").Config = null,
     WickSecrets: ?[]const u8 = null,
     NetworkingConfig: ?std.json.Value = null,
+    WickNetworkAliases: []const []const u8 = &.{},
     WickVIP: u16 = 0,
     WickCompose: ?compose.Owner = null,
     Labels: ?std.json.Value = null,
@@ -410,6 +411,7 @@ fn endpoints(ctx: *Create) !Progress {
         try self.pool.?.bridge.endpointAlias(detached.labels.external == .none, value.Labels, value.NetworkingConfig, canonical)
     else
         container_name;
+    try ctx.configureAliases();
     const service_name = if (private) alias else "";
     if (private and !@import("../network/discovery.zig").valid(service_name))
         return reject(ctx.fd, "400 Bad Request", "{\"message\":\"wick requires a DNS label as container name\"}");
@@ -434,6 +436,38 @@ fn endpoints(ctx: *Create) !Progress {
     }
     ctx.service_name = service_name;
     return .proceed;
+}
+
+fn configureAliases(ctx: *Create) !void {
+    const value = ctx.value;
+    const detached = &ctx.detached;
+    if (value.WickNetworkAliases.len != 0) {
+        if (value.WickCompose == null or !ctx.private) return error.UnsupportedAlias;
+        if (value.WickNetworkAliases.len > @import("../network/discovery.zig").extra_names_max)
+            return error.TooManyAliases;
+        for (value.WickNetworkAliases) |name| try detached.network_aliases.append(name);
+    } else if (ctx.external and value.WickCompose == null) {
+        detached.network_aliases = try ctx.slot.pool.?.bridge.endpointAliases(
+            value.NetworkingConfig,
+            detached.labels.external != .none,
+        );
+    }
+}
+
+fn launchAliases(ctx: *Create, allocator: std.mem.Allocator) ![]const u8 {
+    const name = ctx.detached.name[0..ctx.detached.name_len];
+    const fallback = if (ctx.value.WickCompose) |owner|
+        owner.container_name orelse name
+    else if (ctx.detached.labels.external == .replacement)
+        name[@import("../container/labels.zig").replacement_prefix..]
+    else
+        name;
+    const dns = @import("../network/discovery.zig");
+    if (!ctx.private) return "";
+    const label = if (dns.valid(fallback)) fallback else ctx.service_name;
+    const aliases = ctx.detached.network_aliases.slice();
+    if (aliases.len == 0) return label;
+    return std.fmt.allocPrint(allocator, "{s}\x00{s}", .{ label, aliases });
 }
 
 fn prepareImage(ctx: *Create) !Progress {
@@ -520,7 +554,7 @@ fn stage(ctx: *Create, a: std.mem.Allocator) !Progress {
             .hostname = detached.hostname[0..detached.hostname_len],
             .endpoint = detached.endpoint,
             .membership = if (value.WickCompose) |owner| owner.membership else 1,
-            .container_alias = if (value.WickCompose) |owner| owner.container_name orelse "" else "",
+            .container_alias = try ctx.launchAliases(a),
             .stop_signal = value.StopSignal orelse "",
             .stored_signal = &detached.stop_signal,
             .stored_user = &detached.user,

@@ -194,6 +194,7 @@ const Invocation = struct {
             .declared = if (self.remove_orphans orelse false) self.selection.all_services else null,
             .warn_orphans = if (self.warn_orphans) self.selection.all_services else null,
             .remove_one_off = self.commands.remove,
+            .use_aliases = self.commands.use_aliases,
         };
     }
 
@@ -2071,4 +2072,20 @@ test "orphan removal precedence for lifecycle and one-off commands" {
     try down.parse(arena, &.{ "down", "--remove-orphans=false", "--remove-orphans=true" });
     try down.resolveOrphans(&vars);
     try t.expectEqual(true, down.remove_orphans.?);
+}
+
+test "Compose run alias option defaults off and accepts explicit false" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    for ([_]Args{
+        &.{ "run", "--rm", "app", "true" },
+        &.{ "run", "--rm", "--use-aliases=false", "app", "true" },
+        &.{ "run", "--rm", "--use-aliases", "app", "true" },
+    }, 0..) |args, index| {
+        var invocation: Invocation = .{};
+        try invocation.parse(arena, args);
+        try t.expectEqual(index == 2, invocation.recreatePolicy().use_aliases);
+    }
 }

@@ -370,6 +370,23 @@
         "--hash *"
       ]
     },
+    "network-aliases": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "networks"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
     "no-normalize": {
       "fields": [
         "build",
@@ -888,5 +905,5 @@
     "watch-path",
     "watch-target"
   ],
-  "suite_sha256": "2b2d219ce82ff82ea12f8375483d1df366927ea4b046884ca24af29bcaa296d5"
+  "suite_sha256": "98cfdd576ac6c2f9bad0f3336b6c944b0eaa5cfbddf7fc87ca692fc0704fa856"
 }

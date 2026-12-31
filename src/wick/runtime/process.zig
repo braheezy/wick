@@ -25,6 +25,7 @@ pull_policy: @import("pull_policy.zig").Policy = .missing,
 name: Str = "",
 network: Str = "default",
 address: ?Str = null,
+aliases: std.ArrayList(Str) = .empty,
 entry: ?[]const Str = null,
 binds: std.ArrayList(Str) = .empty,
 mounts: std.ArrayList(@import("../container/mount.zig").Mount) = .empty,
@@ -92,16 +93,33 @@ fn option(o: *Options, a: A, key: Str, value: Str, exec: bool) !void {
         o.opts.directory = value;
     } else if (exec) {
         return error.InvalidExecOption;
+    } else if (eq(u8, key, "--network-alias") or eq(u8, key, "--net-alias")) {
+        try o.appendAlias(a, value);
     } else try o.createOption(a, key, value);
 }
 
 fn networking(o: *const Options, a: A) !?std.json.Value {
-    const ip = o.address orelse return null;
+    if (o.address == null and o.aliases.items.len == 0) return null;
+    if (o.aliases.items.len != 0) {
+        for ([_]Str{ "", "default", "bridge", "host", "none", "wick-local" }) |reserved| {
+            if (eq(u8, o.network, reserved)) return error.UnsupportedAlias;
+        }
+        if (std.mem.startsWith(u8, o.network, "container:")) return error.UnsupportedAlias;
+    }
+    const ipam: ?struct { IPv4Address: Str } = if (o.address) |ip| .{ .IPv4Address = ip } else null;
+    const endpoint = .{ .IPAMConfig = ipam, .Aliases = if (o.aliases.items.len == 0) null else o.aliases.items };
     var endpoints: std.json.Value = .{ .object = .empty };
-    try u.put(a, &endpoints, o.network, try u.parse(a, try u.json(a, .{ .IPAMConfig = .{ .IPv4Address = ip } })));
+    try u.put(a, &endpoints, o.network, try u.parse(a, try u.json(a, endpoint)));
     var cfg: std.json.Value = .{ .object = .empty };
     try u.put(a, &cfg, "EndpointsConfig", endpoints);
     return cfg;
+}
+
+fn appendAlias(o: *Options, a: A, value: Str) !void {
+    const dns = @import("../network/discovery.zig");
+    if (!dns.valid(value)) return error.InvalidAlias;
+    if (o.aliases.items.len == dns.aliases_max) return error.TooManyAliases;
+    try o.aliases.append(a, value);
 }
 
 fn createOption(o: *Options, a: A, key: Str, value: Str) !void {

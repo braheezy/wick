@@ -84,7 +84,7 @@ Wick handles some forms. The list of restrictions is not exhaustive.
 
 **Partial support**
 
-`container_spec.networks.ipv4_address`, `container_spec.volumes.bind`, `container_spec.volumes.bind.create_host_path`, `container_spec.volumes.read_only`, `container_spec.volumes.source`, `container_spec.volumes.target`, `container_spec.volumes.type`, `container_spec.volumes.volume`, `container_spec.volumes.volume.nocopy`, `development.watch`, `development.watch.action`, `development.watch.exec`, `development.watch.ignore`, `development.watch.include`, `development.watch.initial_sync`, `development.watch.path`, `development.watch.target`, `env_file.path`, `env_file.required`, `healthcheck.disable`, `healthcheck.interval`, `healthcheck.retries`, `healthcheck.start_interval`, `healthcheck.start_period`, `healthcheck.test`, `healthcheck.timeout`, `include.path`, `network.driver`, `network.external`, `network.ipam`, `network.ipam.config`, `network.ipam.config.gateway`, `network.ipam.config.subnet`, `network.ipam.driver`, `network.name`, `secret.environment`, `secret.file`, `secret.name`, `service.extends.file`, `service.extends.service`, `service_config_or_secret.gid`, `service_config_or_secret.mode`, `service_config_or_secret.source`, `service_config_or_secret.target`, `service_config_or_secret.uid`, `workload_spec.build.additional_contexts`, `workload_spec.build.args`, `workload_spec.build.context`, `workload_spec.build.dockerfile`, `workload_spec.build.dockerfile_inline`, `workload_spec.build.labels`, `workload_spec.build.network`, `workload_spec.build.no_cache`, `workload_spec.build.platforms`, `workload_spec.build.provenance`, `workload_spec.build.pull`, `workload_spec.build.sbom`, `workload_spec.build.secrets`, `workload_spec.build.ssh`, `workload_spec.build.tags`, `workload_spec.build.target`, `workload_spec.depends_on.condition`, `workload_spec.ports.host_ip`, `workload_spec.ports.protocol`, `workload_spec.ports.published`, `workload_spec.ports.target`
+`container_spec.networks.aliases`, `container_spec.networks.ipv4_address`, `container_spec.volumes.bind`, `container_spec.volumes.bind.create_host_path`, `container_spec.volumes.read_only`, `container_spec.volumes.source`, `container_spec.volumes.target`, `container_spec.volumes.type`, `container_spec.volumes.volume`, `container_spec.volumes.volume.nocopy`, `development.watch`, `development.watch.action`, `development.watch.exec`, `development.watch.ignore`, `development.watch.include`, `development.watch.initial_sync`, `development.watch.path`, `development.watch.target`, `env_file.path`, `env_file.required`, `healthcheck.disable`, `healthcheck.interval`, `healthcheck.retries`, `healthcheck.start_interval`, `healthcheck.start_period`, `healthcheck.test`, `healthcheck.timeout`, `include.path`, `network.driver`, `network.external`, `network.ipam`, `network.ipam.config`, `network.ipam.config.gateway`, `network.ipam.config.subnet`, `network.ipam.driver`, `network.name`, `secret.environment`, `secret.file`, `secret.name`, `service.extends.file`, `service.extends.service`, `service_config_or_secret.gid`, `service_config_or_secret.mode`, `service_config_or_secret.source`, `service_config_or_secret.target`, `service_config_or_secret.uid`, `workload_spec.build.additional_contexts`, `workload_spec.build.args`, `workload_spec.build.context`, `workload_spec.build.dockerfile`, `workload_spec.build.dockerfile_inline`, `workload_spec.build.labels`, `workload_spec.build.network`, `workload_spec.build.no_cache`, `workload_spec.build.platforms`, `workload_spec.build.provenance`, `workload_spec.build.pull`, `workload_spec.build.sbom`, `workload_spec.build.secrets`, `workload_spec.build.ssh`, `workload_spec.build.tags`, `workload_spec.build.target`, `workload_spec.depends_on.condition`, `workload_spec.ports.host_ip`, `workload_spec.ports.protocol`, `workload_spec.ports.published`, `workload_spec.ports.target`
 
 **Outside Wick’s scope**
 
@@ -92,7 +92,7 @@ Wick handles some forms. The list of restrictions is not exhaustive.
 
 **Unclassified**
 
-`blkio_limit.path`, `blkio_limit.rate`, `blkio_weight.path`, `blkio_weight.weight`, `config.content`, `config.environment`, `config.external`, `config.external.name`, `config.file`, `config.labels`, `config.name`, `config.template_driver`, `container_spec.blkio_config.device_read_bps`, `container_spec.blkio_config.device_read_iops`, `container_spec.blkio_config.device_write_bps`, `container_spec.blkio_config.device_write_iops`, `container_spec.blkio_config.weight`, `container_spec.blkio_config.weight_device`, `container_spec.credential_spec.config`, `container_spec.credential_spec.file`, `container_spec.credential_spec.registry`, `container_spec.devices.permissions`, `container_spec.devices.source`, `container_spec.devices.target`, `container_spec.logging.driver`, `container_spec.logging.options`, `container_spec.networks.aliases`, `container_spec.networks.driver_opts`, `container_spec.networks.gw_priority`, `container_spec.networks.interface_name`, `container_spec.networks.ipv6_address`, `container_spec.networks.link_local_ips`, `container_spec.networks.mac_address`, `container_spec.networks.priority`, `container_spec.networks.use_service_name_alias`, `container_spec.volumes.bind.propagation`, `container_spec.volumes.bind.recursive`, `container_spec.volumes.bind.selinux`, `container_spec.volumes.consistency`, `container_spec.volumes.image`, `container_spec.volumes.image.subpath`, `container_spec.volumes.tmpfs`, `container_spec.volumes.tmpfs.mode`, `container_spec.volumes.tmpfs.size`, `container_spec.volumes.volume.labels`, `container_spec.volumes.volume.subpath`, `devices.capabilities`, `devices.count`, `devices.device_ids`, `devices.driver`, `devices.options`, `env_file.format`, `generic_resources.discrete_resource_spec`, `generic_resources.discrete_resource_spec.kind`, `generic_resources.discrete_resource_spec.value`, `gpus.capabilities`, `gpus.count`, `gpus.device_ids`, `gpus.driver`, `gpus.options`, `include.env_file`, `include.project_directory`, `job.extends`, `job.extends.file`, `job.extends.service`, `job.profiles`, `job.triggers`, `job.triggers.manual`, `job.triggers.schedule`, `network.attachable`, `network.driver_opts`, `network.enable_ipv4`, `network.enable_ipv6`, `network.external.name`, `network.internal`, `network.ipam.config.aux_addresses`, `network.ipam.config.ip_range`, `network.ipam.options`, `network.labels`, `pre_start_hook.per_replica`, `schedule.concurrency`, `schedule.cron`, `schedule.missed_fires`, `schedule.timezone`, `secret.driver`, `secret.driver_opts`, `secret.external`, `secret.external.name`, `secret.labels`, `secret.template_driver`, `service.provider.options`, `service.provider.type`, `service_hook.command`, `service_hook.environment`, `service_hook.privileged`, `service_hook.user`, `service_hook.working_dir`, `ulimits.hard`, `ulimits.soft`, `volume.driver`, `volume.driver_opts`, `volume.external`, `volume.external.name`, `volume.labels`, `volume.name`, `workload_spec.build.cache_from`, `workload_spec.build.cache_to`, `workload_spec.build.entitlements`, `workload_spec.build.extra_hosts`, `workload_spec.build.isolation`, `workload_spec.build.no_cache_filter`, `workload_spec.build.privileged`, `workload_spec.build.shm_size`, `workload_spec.build.ulimits`, `workload_spec.depends_on.required`, `workload_spec.depends_on.restart`, `workload_spec.ports.app_protocol`, `workload_spec.ports.mode`, `workload_spec.ports.name`
+`blkio_limit.path`, `blkio_limit.rate`, `blkio_weight.path`, `blkio_weight.weight`, `config.content`, `config.environment`, `config.external`, `config.external.name`, `config.file`, `config.labels`, `config.name`, `config.template_driver`, `container_spec.blkio_config.device_read_bps`, `container_spec.blkio_config.device_read_iops`, `container_spec.blkio_config.device_write_bps`, `container_spec.blkio_config.device_write_iops`, `container_spec.blkio_config.weight`, `container_spec.blkio_config.weight_device`, `container_spec.credential_spec.config`, `container_spec.credential_spec.file`, `container_spec.credential_spec.registry`, `container_spec.devices.permissions`, `container_spec.devices.source`, `container_spec.devices.target`, `container_spec.logging.driver`, `container_spec.logging.options`, `container_spec.networks.driver_opts`, `container_spec.networks.gw_priority`, `container_spec.networks.interface_name`, `container_spec.networks.ipv6_address`, `container_spec.networks.link_local_ips`, `container_spec.networks.mac_address`, `container_spec.networks.priority`, `container_spec.networks.use_service_name_alias`, `container_spec.volumes.bind.propagation`, `container_spec.volumes.bind.recursive`, `container_spec.volumes.bind.selinux`, `container_spec.volumes.consistency`, `container_spec.volumes.image`, `container_spec.volumes.image.subpath`, `container_spec.volumes.tmpfs`, `container_spec.volumes.tmpfs.mode`, `container_spec.volumes.tmpfs.size`, `container_spec.volumes.volume.labels`, `container_spec.volumes.volume.subpath`, `devices.capabilities`, `devices.count`, `devices.device_ids`, `devices.driver`, `devices.options`, `env_file.format`, `generic_resources.discrete_resource_spec`, `generic_resources.discrete_resource_spec.kind`, `generic_resources.discrete_resource_spec.value`, `gpus.capabilities`, `gpus.count`, `gpus.device_ids`, `gpus.driver`, `gpus.options`, `include.env_file`, `include.project_directory`, `job.extends`, `job.extends.file`, `job.extends.service`, `job.profiles`, `job.triggers`, `job.triggers.manual`, `job.triggers.schedule`, `network.attachable`, `network.driver_opts`, `network.enable_ipv4`, `network.enable_ipv6`, `network.external.name`, `network.internal`, `network.ipam.config.aux_addresses`, `network.ipam.config.ip_range`, `network.ipam.options`, `network.labels`, `pre_start_hook.per_replica`, `schedule.concurrency`, `schedule.cron`, `schedule.missed_fires`, `schedule.timezone`, `secret.driver`, `secret.driver_opts`, `secret.external`, `secret.external.name`, `secret.labels`, `secret.template_driver`, `service.provider.options`, `service.provider.type`, `service_hook.command`, `service_hook.environment`, `service_hook.privileged`, `service_hook.user`, `service_hook.working_dir`, `ulimits.hard`, `ulimits.soft`, `volume.driver`, `volume.driver_opts`, `volume.external`, `volume.external.name`, `volume.labels`, `volume.name`, `workload_spec.build.cache_from`, `workload_spec.build.cache_to`, `workload_spec.build.entitlements`, `workload_spec.build.extra_hosts`, `workload_spec.build.isolation`, `workload_spec.build.no_cache_filter`, `workload_spec.build.privileged`, `workload_spec.build.shm_size`, `workload_spec.build.ulimits`, `workload_spec.depends_on.required`, `workload_spec.depends_on.restart`, `workload_spec.ports.app_protocol`, `workload_spec.ports.mode`, `workload_spec.ports.name`
 
 </details>
 
@@ -250,15 +250,15 @@ None
 </details>
 
 <details>
-<summary>run — 26 of 27 flags accepted</summary>
+<summary>run — 27 of 27 flags accepted</summary>
 
 **Accepted**
 
-`--build`, `--cap-add`, `--cap-drop`, `--detach`, `--dry-run`, `--entrypoint`, `--env`, `--env-from-file`, `--interactive`, `--label`, `--name`, `--no-deps`, `--no-recreate`, `--no-tty`, `--publish`, `--pull`, `--quiet`, `--quiet-build`, `--quiet-pull`, `--remove-orphans`, `--rm`, `--service-ports`, `--tty`, `--user`, `--volume`, `--workdir`
+`--build`, `--cap-add`, `--cap-drop`, `--detach`, `--dry-run`, `--entrypoint`, `--env`, `--env-from-file`, `--interactive`, `--label`, `--name`, `--no-deps`, `--no-recreate`, `--no-tty`, `--publish`, `--pull`, `--quiet`, `--quiet-build`, `--quiet-pull`, `--remove-orphans`, `--rm`, `--service-ports`, `--tty`, `--use-aliases`, `--user`, `--volume`, `--workdir`
 
 **Unsupported**
 
-`--use-aliases`
+None
 
 </details>
 
@@ -390,15 +390,15 @@ None
 </details>
 
 <details>
-<summary>container create — 37 of 104 flags accepted</summary>
+<summary>container create — 39 of 104 flags accepted</summary>
 
 **Accepted**
 
-`--add-host`, `--annotation`, `--attach`, `--blkio-weight`, `--cap-add`, `--cap-drop`, `--cgroup-parent`, `--cpus`, `--entrypoint`, `--env`, `--env-file`, `--hostname`, `--interactive`, `--ip`, `--label`, `--label-file`, `--memory`, `--mount`, `--name`, `--net`, `--network`, `--pid`, `--pids-limit`, `--platform`, `--privileged`, `--publish`, `--pull`, `--quiet`, `--read-only`, `--restart`, `--rm`, `--stop-signal`, `--tmpfs`, `--tty`, `--user`, `--volume`, `--workdir`
+`--add-host`, `--annotation`, `--attach`, `--blkio-weight`, `--cap-add`, `--cap-drop`, `--cgroup-parent`, `--cpus`, `--entrypoint`, `--env`, `--env-file`, `--hostname`, `--interactive`, `--ip`, `--label`, `--label-file`, `--memory`, `--mount`, `--name`, `--net`, `--net-alias`, `--network`, `--network-alias`, `--pid`, `--pids-limit`, `--platform`, `--privileged`, `--publish`, `--pull`, `--quiet`, `--read-only`, `--restart`, `--rm`, `--stop-signal`, `--tmpfs`, `--tty`, `--user`, `--volume`, `--workdir`
 
 **Unsupported**
 
-`--cgroupns`, `--cidfile`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--cpu-shares`, `--cpuset-cpus`, `--cpuset-mems`, `--device`, `--device-cgroup-rule`, `--disable-content-trust`, `--dns`, `--dns-opt`, `--dns-option`, `--dns-search`, `--domainname`, `--expose`, `--group-add`, `--health-cmd`, `--health-interval`, `--health-retries`, `--health-start-interval`, `--health-start-period`, `--health-timeout`, `--init`, `--ip6`, `--ipc`, `--isolation`, `--kernel-memory`, `--link`, `--link-local-ip`, `--log-driver`, `--log-opt`, `--mac-address`, `--memory-reservation`, `--memory-swap`, `--memory-swappiness`, `--net-alias`, `--network-alias`, `--no-healthcheck`, `--oom-kill-disable`, `--oom-score-adj`, `--publish-all`, `--security-opt`, `--shm-size`, `--stop-timeout`, `--storage-opt`, `--sysctl`, `--ulimit`, `--umask`, `--use-api-socket`, `--userns`, `--uts`, `--volume-driver`, `--volumes-from`
+`--cgroupns`, `--cidfile`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--cpu-shares`, `--cpuset-cpus`, `--cpuset-mems`, `--device`, `--device-cgroup-rule`, `--disable-content-trust`, `--dns`, `--dns-opt`, `--dns-option`, `--dns-search`, `--domainname`, `--expose`, `--group-add`, `--health-cmd`, `--health-interval`, `--health-retries`, `--health-start-interval`, `--health-start-period`, `--health-timeout`, `--init`, `--ip6`, `--ipc`, `--isolation`, `--kernel-memory`, `--link`, `--link-local-ip`, `--log-driver`, `--log-opt`, `--mac-address`, `--memory-reservation`, `--memory-swap`, `--memory-swappiness`, `--no-healthcheck`, `--oom-kill-disable`, `--oom-score-adj`, `--publish-all`, `--security-opt`, `--shm-size`, `--stop-timeout`, `--storage-opt`, `--sysctl`, `--ulimit`, `--umask`, `--use-api-socket`, `--userns`, `--uts`, `--volume-driver`, `--volumes-from`
 
 **Outside Wick’s scope**
 
@@ -528,15 +528,15 @@ None
 </details>
 
 <details>
-<summary>container run — 40 of 107 flags accepted</summary>
+<summary>container run — 42 of 107 flags accepted</summary>
 
 **Accepted**
 
-`--add-host`, `--annotation`, `--attach`, `--cap-add`, `--cap-drop`, `--cgroup-parent`, `--cidfile`, `--cpus`, `--detach`, `--detach-keys`, `--entrypoint`, `--env`, `--env-file`, `--hostname`, `--interactive`, `--ip`, `--label`, `--label-file`, `--memory`, `--mount`, `--name`, `--net`, `--network`, `--pid`, `--pids-limit`, `--platform`, `--privileged`, `--publish`, `--pull`, `--quiet`, `--read-only`, `--restart`, `--rm`, `--sig-proxy`, `--stop-signal`, `--tmpfs`, `--tty`, `--user`, `--volume`, `--workdir`
+`--add-host`, `--annotation`, `--attach`, `--cap-add`, `--cap-drop`, `--cgroup-parent`, `--cidfile`, `--cpus`, `--detach`, `--detach-keys`, `--entrypoint`, `--env`, `--env-file`, `--hostname`, `--interactive`, `--ip`, `--label`, `--label-file`, `--memory`, `--mount`, `--name`, `--net`, `--net-alias`, `--network`, `--network-alias`, `--pid`, `--pids-limit`, `--platform`, `--privileged`, `--publish`, `--pull`, `--quiet`, `--read-only`, `--restart`, `--rm`, `--sig-proxy`, `--stop-signal`, `--tmpfs`, `--tty`, `--user`, `--volume`, `--workdir`
 
 **Unsupported**
 
-`--blkio-weight`, `--cgroupns`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--cpu-shares`, `--cpuset-cpus`, `--cpuset-mems`, `--device`, `--device-cgroup-rule`, `--disable-content-trust`, `--dns`, `--dns-opt`, `--dns-option`, `--dns-search`, `--domainname`, `--expose`, `--group-add`, `--health-cmd`, `--health-interval`, `--health-retries`, `--health-start-interval`, `--health-start-period`, `--health-timeout`, `--init`, `--ip6`, `--ipc`, `--isolation`, `--kernel-memory`, `--link`, `--link-local-ip`, `--log-driver`, `--log-opt`, `--mac-address`, `--memory-reservation`, `--memory-swap`, `--memory-swappiness`, `--net-alias`, `--network-alias`, `--no-healthcheck`, `--oom-kill-disable`, `--oom-score-adj`, `--publish-all`, `--security-opt`, `--shm-size`, `--stop-timeout`, `--storage-opt`, `--sysctl`, `--ulimit`, `--umask`, `--use-api-socket`, `--userns`, `--uts`, `--volume-driver`, `--volumes-from`
+`--blkio-weight`, `--cgroupns`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--cpu-shares`, `--cpuset-cpus`, `--cpuset-mems`, `--device`, `--device-cgroup-rule`, `--disable-content-trust`, `--dns`, `--dns-opt`, `--dns-option`, `--dns-search`, `--domainname`, `--expose`, `--group-add`, `--health-cmd`, `--health-interval`, `--health-retries`, `--health-start-interval`, `--health-start-period`, `--health-timeout`, `--init`, `--ip6`, `--ipc`, `--isolation`, `--kernel-memory`, `--link`, `--link-local-ip`, `--log-driver`, `--log-opt`, `--mac-address`, `--memory-reservation`, `--memory-swap`, `--memory-swappiness`, `--no-healthcheck`, `--oom-kill-disable`, `--oom-score-adj`, `--publish-all`, `--security-opt`, `--shm-size`, `--stop-timeout`, `--storage-opt`, `--sysctl`, `--ulimit`, `--umask`, `--use-api-socket`, `--userns`, `--uts`, `--volume-driver`, `--volumes-from`
 
 **Outside Wick’s scope**
 
@@ -655,15 +655,15 @@ None
 </details>
 
 <details>
-<summary>create — 37 of 104 flags accepted</summary>
+<summary>create — 39 of 104 flags accepted</summary>
 
 **Accepted**
 
-`--add-host`, `--annotation`, `--attach`, `--blkio-weight`, `--cap-add`, `--cap-drop`, `--cgroup-parent`, `--cpus`, `--entrypoint`, `--env`, `--env-file`, `--hostname`, `--interactive`, `--ip`, `--label`, `--label-file`, `--memory`, `--mount`, `--name`, `--net`, `--network`, `--pid`, `--pids-limit`, `--platform`, `--privileged`, `--publish`, `--pull`, `--quiet`, `--read-only`, `--restart`, `--rm`, `--stop-signal`, `--tmpfs`, `--tty`, `--user`, `--volume`, `--workdir`
+`--add-host`, `--annotation`, `--attach`, `--blkio-weight`, `--cap-add`, `--cap-drop`, `--cgroup-parent`, `--cpus`, `--entrypoint`, `--env`, `--env-file`, `--hostname`, `--interactive`, `--ip`, `--label`, `--label-file`, `--memory`, `--mount`, `--name`, `--net`, `--net-alias`, `--network`, `--network-alias`, `--pid`, `--pids-limit`, `--platform`, `--privileged`, `--publish`, `--pull`, `--quiet`, `--read-only`, `--restart`, `--rm`, `--stop-signal`, `--tmpfs`, `--tty`, `--user`, `--volume`, `--workdir`
 
 **Unsupported**
 
-`--cgroupns`, `--cidfile`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--cpu-shares`, `--cpuset-cpus`, `--cpuset-mems`, `--device`, `--device-cgroup-rule`, `--disable-content-trust`, `--dns`, `--dns-opt`, `--dns-option`, `--dns-search`, `--domainname`, `--expose`, `--group-add`, `--health-cmd`, `--health-interval`, `--health-retries`, `--health-start-interval`, `--health-start-period`, `--health-timeout`, `--init`, `--ip6`, `--ipc`, `--isolation`, `--kernel-memory`, `--link`, `--link-local-ip`, `--log-driver`, `--log-opt`, `--mac-address`, `--memory-reservation`, `--memory-swap`, `--memory-swappiness`, `--net-alias`, `--network-alias`, `--no-healthcheck`, `--oom-kill-disable`, `--oom-score-adj`, `--publish-all`, `--security-opt`, `--shm-size`, `--stop-timeout`, `--storage-opt`, `--sysctl`, `--ulimit`, `--umask`, `--use-api-socket`, `--userns`, `--uts`, `--volume-driver`, `--volumes-from`
+`--cgroupns`, `--cidfile`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--cpu-shares`, `--cpuset-cpus`, `--cpuset-mems`, `--device`, `--device-cgroup-rule`, `--disable-content-trust`, `--dns`, `--dns-opt`, `--dns-option`, `--dns-search`, `--domainname`, `--expose`, `--group-add`, `--health-cmd`, `--health-interval`, `--health-retries`, `--health-start-interval`, `--health-start-period`, `--health-timeout`, `--init`, `--ip6`, `--ipc`, `--isolation`, `--kernel-memory`, `--link`, `--link-local-ip`, `--log-driver`, `--log-opt`, `--mac-address`, `--memory-reservation`, `--memory-swap`, `--memory-swappiness`, `--no-healthcheck`, `--oom-kill-disable`, `--oom-score-adj`, `--publish-all`, `--security-opt`, `--shm-size`, `--stop-timeout`, `--storage-opt`, `--sysctl`, `--ulimit`, `--umask`, `--use-api-socket`, `--userns`, `--uts`, `--volume-driver`, `--volumes-from`
 
 **Outside Wick’s scope**
 
@@ -1055,15 +1055,15 @@ None
 </details>
 
 <details>
-<summary>run — 40 of 107 flags accepted</summary>
+<summary>run — 42 of 107 flags accepted</summary>
 
 **Accepted**
 
-`--add-host`, `--annotation`, `--attach`, `--cap-add`, `--cap-drop`, `--cgroup-parent`, `--cidfile`, `--cpus`, `--detach`, `--detach-keys`, `--entrypoint`, `--env`, `--env-file`, `--hostname`, `--interactive`, `--ip`, `--label`, `--label-file`, `--memory`, `--mount`, `--name`, `--net`, `--network`, `--pid`, `--pids-limit`, `--platform`, `--privileged`, `--publish`, `--pull`, `--quiet`, `--read-only`, `--restart`, `--rm`, `--sig-proxy`, `--stop-signal`, `--tmpfs`, `--tty`, `--user`, `--volume`, `--workdir`
+`--add-host`, `--annotation`, `--attach`, `--cap-add`, `--cap-drop`, `--cgroup-parent`, `--cidfile`, `--cpus`, `--detach`, `--detach-keys`, `--entrypoint`, `--env`, `--env-file`, `--hostname`, `--interactive`, `--ip`, `--label`, `--label-file`, `--memory`, `--mount`, `--name`, `--net`, `--net-alias`, `--network`, `--network-alias`, `--pid`, `--pids-limit`, `--platform`, `--privileged`, `--publish`, `--pull`, `--quiet`, `--read-only`, `--restart`, `--rm`, `--sig-proxy`, `--stop-signal`, `--tmpfs`, `--tty`, `--user`, `--volume`, `--workdir`
 
 **Unsupported**
 
-`--blkio-weight`, `--cgroupns`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--cpu-shares`, `--cpuset-cpus`, `--cpuset-mems`, `--device`, `--device-cgroup-rule`, `--disable-content-trust`, `--dns`, `--dns-opt`, `--dns-option`, `--dns-search`, `--domainname`, `--expose`, `--group-add`, `--health-cmd`, `--health-interval`, `--health-retries`, `--health-start-interval`, `--health-start-period`, `--health-timeout`, `--init`, `--ip6`, `--ipc`, `--isolation`, `--kernel-memory`, `--link`, `--link-local-ip`, `--log-driver`, `--log-opt`, `--mac-address`, `--memory-reservation`, `--memory-swap`, `--memory-swappiness`, `--net-alias`, `--network-alias`, `--no-healthcheck`, `--oom-kill-disable`, `--oom-score-adj`, `--publish-all`, `--security-opt`, `--shm-size`, `--stop-timeout`, `--storage-opt`, `--sysctl`, `--ulimit`, `--umask`, `--use-api-socket`, `--userns`, `--uts`, `--volume-driver`, `--volumes-from`
+`--blkio-weight`, `--cgroupns`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--cpu-shares`, `--cpuset-cpus`, `--cpuset-mems`, `--device`, `--device-cgroup-rule`, `--disable-content-trust`, `--dns`, `--dns-opt`, `--dns-option`, `--dns-search`, `--domainname`, `--expose`, `--group-add`, `--health-cmd`, `--health-interval`, `--health-retries`, `--health-start-interval`, `--health-start-period`, `--health-timeout`, `--init`, `--ip6`, `--ipc`, `--isolation`, `--kernel-memory`, `--link`, `--link-local-ip`, `--log-driver`, `--log-opt`, `--mac-address`, `--memory-reservation`, `--memory-swap`, `--memory-swappiness`, `--no-healthcheck`, `--oom-kill-disable`, `--oom-score-adj`, `--publish-all`, `--security-opt`, `--shm-size`, `--stop-timeout`, `--storage-opt`, `--sysctl`, `--ulimit`, `--umask`, `--use-api-socket`, `--userns`, `--uts`, `--volume-driver`, `--volumes-from`
 
 **Outside Wick’s scope**
 
@@ -1595,8 +1595,8 @@ See the [image process policy](DETACHED.md#image-process-policy) for capability 
 
 ## What we tested
 
-The [comparison suite](../src/wick/compose/compare.py) matched 44 projects across
-338 configuration comparisons. Both tools rejected
+The [comparison suite](../src/wick/compose/compare.py) matched 45 projects across
+345 configuration comparisons. Both tools rejected
 44 invalid inputs. Error wording can differ. These fixtures do not test VM startup.
 See [recorded cases and output fields](../src/wick/compat/compose/evidence.json).
 

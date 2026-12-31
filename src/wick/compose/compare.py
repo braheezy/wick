@@ -151,6 +151,14 @@ networks:
   front: {external: true}
   back: {name: shared-dev, driver: bridge}
 """,
+    "network-aliases": """name: demo
+services:
+  app:
+    image: alpine
+    networks:
+      default:
+        aliases: [web, api]
+""",
     "named-network": """name: demo
 networks:
   default: {name: "team-${WICK_TEST_SHELL}"}

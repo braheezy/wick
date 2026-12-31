@@ -135,7 +135,7 @@ BAKE_TARGET = {
 # Schema definition paths. Count each declared property once, including
 # properties inside arrays and mapping values. Unreviewed keys get no credit.
 NESTED = {
-    "container_spec.networks": "ipv4_address",
+    "container_spec.networks": "aliases ipv4_address",
     "container_spec.volumes": "type source target read_only bind volume",
     "container_spec.volumes.bind": "create_host_path",
     "container_spec.volumes.volume": "nocopy",

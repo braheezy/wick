@@ -87,6 +87,7 @@ added: @import("../container/capabilities.zig") = .{},
 first_member: bool = false,
 alias: [63]u8 = undefined,
 alias_len: usize = 0,
+network_aliases: @import("../network/discovery.zig").Aliases = .{},
 endpoint: ?@import("../network/ipam.zig").Endpoint = null,
 hostname: [64]u8 = @splat(0),
 hostname_len: usize = 0,
@@ -433,12 +434,47 @@ pub fn networks(self: *const Detached, server: *const Server, buffer: *[network_
     const bridge = &server.pool.?.bridge;
     const active = server.state == .running;
     const ip = if (active) @import("../network/discovery.zig").addresses[server.index] else null;
-    if (bridge.length != 0) return .{ .name = bridge.name(), .id = &bridge.id, .ip = ip, .endpoint = self.endpoint };
+    const aliases: EndpointAliases = .{
+        .container = self.name[0..self.name_len],
+        .primary = self.alias[0..self.alias_len],
+        .extra = self.network_aliases,
+    };
+    if (bridge.length != 0) return .{
+        .name = bridge.name(),
+        .id = &bridge.id,
+        .ip = ip,
+        .endpoint = self.endpoint,
+        .aliases = aliases,
+    };
     const name = if (self.identity.get()) |owner| owner.networkName(buffer) else "wick";
-    return .{ .name = name, .ip = ip, .endpoint = self.endpoint, .layout = self.identity.layout[0..self.identity.layout_len], .membership = self.identity.membership };
+    return .{ .name = name, .ip = ip, .endpoint = self.endpoint, .layout = self.identity.layout[0..self.identity.layout_len], .membership = self.identity.membership, .aliases = aliases };
 }
 
+const EndpointAliases = struct {
+    container: []const u8 = "",
+    primary: []const u8 = "",
+    extra: @import("../network/discovery.zig").Aliases = .{},
+
+    pub fn jsonStringify(self: EndpointAliases, writer: *std.json.Stringify) !void {
+        const dns = @import("../network/discovery.zig");
+        try writer.beginArray();
+        if (dns.valid(self.container)) try writer.write(self.container);
+        if (dns.valid(self.primary) and !std.ascii.eqlIgnoreCase(self.container, self.primary))
+            try writer.write(self.primary);
+        if (self.extra.len != 0) {
+            var names = std.mem.splitScalar(u8, self.extra.slice(), 0);
+            while (names.next()) |name| {
+                if (std.ascii.eqlIgnoreCase(name, self.container)) continue;
+                if (std.ascii.eqlIgnoreCase(name, self.primary)) continue;
+                try writer.write(name);
+            }
+        }
+        try writer.endArray();
+    }
+};
+
 const Networks = struct {
+    aliases: EndpointAliases = .{},
     endpoint: ?@import("../network/ipam.zig").Endpoint = null,
     layout: []const u8 = "",
     membership: u8 = 1,
@@ -484,8 +520,8 @@ const Networks = struct {
         if (self.endpoint) |ep| {
             const ipam = @import("../network/ipam.zig");
             var gw: [15]u8 = undefined;
-            try writer.write(.{ .IPAddress = if (self.ip != null) ipam.text(&bytes, ep.ip) else @as([]const u8, ""), .IPPrefixLen = ep.pool.prefix, .Gateway = ipam.text(&gw, ep.pool.gateway), .NetworkID = if (self.id.len != 0) self.id else @as([]const u8, &ipam.networkId(name, ep.pool)) });
-        } else try writer.write(.{ .IPAddress = address, .NetworkID = self.id });
+            try writer.write(.{ .IPAddress = if (self.ip != null) ipam.text(&bytes, ep.ip) else @as([]const u8, ""), .IPPrefixLen = ep.pool.prefix, .Gateway = ipam.text(&gw, ep.pool.gateway), .Aliases = self.aliases, .NetworkID = if (self.id.len != 0) self.id else @as([]const u8, &ipam.networkId(name, ep.pool)) });
+        } else try writer.write(.{ .IPAddress = address, .NetworkID = self.id, .Aliases = self.aliases });
     }
 };
 
@@ -1122,4 +1158,15 @@ test "automatic restarts count toward readiness until recovery or manual reset" 
     d.resetHealth();
     try t.expectEqual(0, d.startup_exits);
     try t.expectEqual(3, d.restart_count);
+}
+
+test "endpoint inspection includes the primary name and explicit aliases once" {
+    const t = std.testing;
+    var aliases: EndpointAliases = .{ .container = "target", .primary = "target" };
+    try aliases.extra.append("alpha");
+    try aliases.extra.append("beta");
+    try aliases.extra.append("TARGET");
+    const json = try std.json.Stringify.valueAlloc(t.allocator, aliases, .{});
+    defer t.allocator.free(json);
+    try t.expectEqualStrings("[\"target\",\"alpha\",\"beta\"]", json);
 }

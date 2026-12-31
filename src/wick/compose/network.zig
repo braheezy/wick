@@ -132,11 +132,46 @@ pub fn membership(arena: Allocator, value: Value) !Value {
 }
 
 fn requestedAddress(item: Value) !u32 {
-    if (item == .null or (item == .object and item.object.count() == 0)) return 0;
-    if (item != .object or item.object.count() != 1) return error.UnsupportedNetworkAttachmentOptions;
-    const ip = item.object.get("ipv4_address") orelse return error.UnsupportedNetworkAttachmentOptions;
+    if (item == .null) return 0;
+    if (item != .object) return error.UnsupportedNetworkAttachmentOptions;
+    for (item.object.keys(), item.object.values()) |key, value| {
+        if (std.mem.eql(u8, key, "aliases")) {
+            _ = try aliasValues(value);
+        } else if (!std.mem.eql(u8, key, "ipv4_address")) {
+            return error.UnsupportedNetworkAttachmentOptions;
+        }
+    }
+    const ip = item.object.get("ipv4_address") orelse return 0;
     if (ip != .string) return error.InvalidIPv4Address;
     return ipam.parse(ip.string);
+}
+
+fn aliasValues(value: Value) !@import("../network/discovery.zig").Aliases {
+    const dns = @import("../network/discovery.zig");
+    var aliases: dns.Aliases = .{};
+    if (value != .array or value.array.items.len > dns.aliases_max)
+        return error.UnsupportedAlias;
+    for (value.array.items) |item| {
+        if (item != .string) return error.UnsupportedAlias;
+        try aliases.append(item.string);
+    }
+    return aliases;
+}
+
+// The current guest DNS transport applies aliases to every attached bridge.
+// Reject configured aliases on multi-bridge services until they are lane-scoped.
+pub fn declaredAliases(arena: Allocator, service: Map) ![]const Str {
+    const members = service.get("networks") orelse return &.{};
+    var list: std.ArrayList(Str) = .empty;
+    for (members.object.values()) |member| {
+        if (member != .object) continue;
+        const value = member.object.get("aliases") orelse continue;
+        const valid_aliases = try aliasValues(value);
+        if (valid_aliases.count == 0) continue;
+        if (members.object.count() != 1) return error.UnsupportedNetworkAttachmentOptions;
+        for (value.array.items) |item| try list.append(arena, item.string);
+    }
+    return list.items;
 }
 
 fn assignment(arena: Allocator, project: Map, key: Str, service: Map, config: Value) !?ipam.Request {
@@ -159,6 +194,7 @@ fn assignment(arena: Allocator, project: Map, key: Str, service: Map, config: Va
 }
 
 pub const Attachment = struct {
+    aliases: []const Str = &.{},
     allocation: ?ipam.Request = null,
     primary: Str,
     layout: Str = "",
@@ -192,7 +228,8 @@ pub const Attachment = struct {
 pub fn attachment(arena: Allocator, project: Map, service: Map, multi_bridge: bool) !Attachment {
     const members = service.get("networks") orelse return .{ .primary = "" };
     const networks = project.get("networks").?.object;
-    if (networks.count() == 1) return .{ .primary = projectName(project), .allocation = try assignment(arena, project, networks.keys()[0], service, networks.values()[0]) };
+    const aliases = try declaredAliases(arena, service);
+    if (networks.count() == 1) return .{ .primary = projectName(project), .aliases = aliases, .allocation = try assignment(arena, project, networks.keys()[0], service, networks.values()[0]) };
     if (!multi_bridge) return error.MultipleBridgeNetworksUnsupported;
     if (networks.count() > 8) return error.TooManyNetworks;
     if (external(project)) return error.UnsupportedExternalNetwork;
@@ -205,7 +242,7 @@ pub fn attachment(arena: Allocator, project: Map, service: Map, multi_bridge: bo
         if (members.object.contains(key)) bits |= @as(u8, 1) << @intCast(i);
     }
     if (bits == 0) return error.UndefinedNetwork;
-    return .{ .primary = names[@ctz(bits)], .membership = bits, .layout = try std.mem.join(arena, ",", names[0..networks.count()]) };
+    return .{ .primary = names[@ctz(bits)], .aliases = aliases, .membership = bits, .layout = try std.mem.join(arena, ",", names[0..networks.count()]) };
 }
 
 pub fn projectName(project: Map) Str {

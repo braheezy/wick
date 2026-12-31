@@ -329,6 +329,7 @@ pub const Recreate = struct {
     declared: ?Map = null,
     warn_orphans: ?Map = null,
     remove_one_off: bool = true,
+    use_aliases: bool = false,
 
     // Compose v5.8.1 cmd/compose/create.go and pkg/compose/create.go:
     // no explicit services means all active services are direct targets.
@@ -432,6 +433,7 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
             const first = startup.items.len;
             try template.expand(arena, &startup, &inventory, budget.reserved, .{
                 .temporary_alias = if (one_off) alias else null,
+                .use_aliases = one_off and policy.use_aliases,
                 .auto_remove = one_off and policy.remove_one_off,
                 .desired = desired,
                 .digest = local,
@@ -563,6 +565,7 @@ const Config = struct {
     WorkingDir: Str,
     HostConfig: HostConfig,
     WickCompose: ?wire.Owner = null,
+    WickNetworkAliases: []const Str = &.{},
     Hostname: Str,
 
     OpenStdin: bool = false,
@@ -582,7 +585,8 @@ const Config = struct {
                 (eq(u8, field, "AttachStdin") and !self.AttachStdin) or
                 (eq(u8, field, "AttachStdout") and !self.AttachStdout) or
                 (eq(u8, field, "AttachStderr") and !self.AttachStderr) or
-                (eq(u8, field, "StdinOnce") and !self.StdinOnce);
+                (eq(u8, field, "StdinOnce") and !self.StdinOnce) or
+                (eq(u8, field, "WickNetworkAliases") and self.WickNetworkAliases.len == 0);
             if (!omit) {
                 try writer.objectField(field);
                 try writer.write(@field(self, field));
@@ -638,6 +642,7 @@ const Template = struct {
         desired: u16,
         digest: ?Str,
         temporary_alias: ?Str,
+        use_aliases: bool = false,
         auto_remove: bool,
         force: bool,
         peer_changed: bool,
@@ -711,6 +716,16 @@ const Template = struct {
         var result = self.request;
         var config = self.config;
         config.WickCompose = owner;
+        if (alias != null) {
+            if (target.use_aliases and !eq(u8, config.HostConfig.NetworkMode, "none") and
+                !eq(u8, config.HostConfig.NetworkMode, "host"))
+            {
+                config.WickNetworkAliases = try std.mem.concat(arena, Str, &.{
+                    &.{self.request.owner.service},
+                    config.WickNetworkAliases,
+                });
+            } else config.WickNetworkAliases = &.{};
+        }
         var buffer: [64]u8 = undefined;
         result.owner = owner;
         const name = try owner.name(&buffer);
@@ -826,6 +841,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
         .Env = env,
         .WorkingDir = cwd,
         .Hostname = hostname(service),
+        .WickNetworkAliases = attachment.aliases,
         .OpenStdin = enabled(service, "stdin_open"),
         .Tty = enabled(service, "tty"),
         .HostConfig = .{
@@ -1685,5 +1701,32 @@ test "always-recreate-deps replaces implicit replicas within the selected closur
             count += 1;
         }
         try t.expectEqual(case.count, count);
+    }
+}
+
+test "one-off alias visibility is opt-in while service aliases remain configured" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const project = try model.normalize(arena, "services: {app: {image: alpine, networks: {default: {aliases: [web, api]}}}}", .{ .fallback = "demo" });
+    const snapshot = wire.Snapshot{
+        .containers = &.{},
+        .images = &.{.{ .name = "alpine", .digest = null }},
+        .volumes = false,
+        .publish = false,
+        .export_path = null,
+        .writable = false,
+    };
+    for ([_]bool{ false, true }) |use_aliases| {
+        const steps = try reconcile(arena, project.object, snapshot, .run, .{ .use_aliases = use_aliases }, "app");
+        const req = steps[1].request.?;
+        const decoded = try std.json.parseFromSliceLeaky(struct {
+            WickNetworkAliases: []const Str = &.{},
+        }, arena, req.body, .{ .ignore_unknown_fields = true });
+        const expected: []const Str = if (use_aliases) &.{ "app", "web", "api" } else &.{};
+        try t.expectEqual(expected.len, decoded.WickNetworkAliases.len);
+        for (expected, decoded.WickNetworkAliases) |want, actual| try t.expectEqualStrings(want, actual);
+        try t.expect(std.mem.startsWith(u8, req.owner.service, "run-"));
     }
 }

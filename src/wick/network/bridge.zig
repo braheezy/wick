@@ -28,7 +28,7 @@ pub fn join(fd: i32, name: []const u8, alias: []const u8, slot_index: u16, membe
     const isolated = std.mem.eql(u8, name, standalone);
     if (!isolated and !dns.valid(name)) return error.InvalidName;
     var buffer: [dns.labels_max]u8 = undefined;
-    const labels = if (!isolated and dns.valid(alias))
+    const labels = if (!isolated and dns.validLabels(alias))
         try std.fmt.bufPrint(&buffer, "{s}\x00{s}", .{ name, alias })
     else
         name;
