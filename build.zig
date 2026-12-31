@@ -199,22 +199,19 @@ pub fn build(b: *std.Build) void {
         tests.root_module.addImport("hvf", bindings);
         tests.root_module.linkFramework("Hypervisor", .{});
     }
-    const client = b.addExecutable(.{
-        .name = "wick",
-        .root_module = b.createModule(.{
-            .root_source_file = wickRoot(b, .client),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = &.{.{ .name = "c", .module = bindings }},
-        }),
-    });
+    const client_options: std.Build.Module.CreateOptions = .{
+        .root_source_file = wickRoot(b, .client),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "c", .module = bindings }},
+    };
+    const client = b.addExecutable(.{ .name = "wick", .root_module = b.createModule(client_options) });
+    const client_tests = b.addTest(.{ .root_module = b.createModule(client_options) });
     const yaml = b.dependency("zig_yaml", .{ .target = target, .optimize = optimize });
     const libxev = b.dependency("libxev", .{});
     const release = b.addOptions();
     release.addOption([]const u8, "version", b.option([]const u8, "wick-version", "Wick release version") orelse @import("build.zig.zon").version);
-    client.root_module.addOptions("release", release);
-    client.root_module.addImport("yaml", yaml.module("yaml"));
     const watch_events = b.createModule(.{ .root_source_file = hostBindings(b, .events) });
     // Zig skips native SDK discovery with an explicit macOS deployment target.
     // Keep SDK paths off the Linux guest and host build tools.
@@ -232,19 +229,27 @@ pub fn build(b: *std.Build) void {
     watch_events.linkFramework("CoreFoundation", .{});
     const feed = b.createModule(.{ .root_source_file = b.path("src/wick/host/Feed.zig") });
     feed.addImport("events", watch_events);
-    client.root_module.addImport("watch_feed", feed);
-    addCompose(b, client, check);
-    client.root_module.addImport("buildkit", protocol_module);
+    const compose_fields = addCompose(b, client, check);
+    for ([_]*std.Build.Module{ client.root_module, client_tests.root_module }) |module| {
+        module.addOptions("release", release);
+        module.addImport("yaml", yaml.module("yaml"));
+        module.addImport("watch_feed", feed);
+        module.addImport("compose_fields", compose_fields);
+        module.addImport("buildkit", protocol_module);
+    }
     const install_client = b.step("wick-client", "Install the native Wick client");
     install_client.dependOn(&b.addInstallArtifact(client, .{}).step);
     install_client.dependOn(&b.addInstallFile(b.path("NOTICE"), "share/wick/NOTICE").step);
     install_client.dependOn(&b.addInstallFile(yaml.path("LICENSES/MIT.txt"), "share/wick/LICENSE.zig-yaml").step);
     install_client.dependOn(&b.addInstallFile(libxev.path("LICENSE"), "share/wick/LICENSE.libxev").step);
     check.dependOn(&client.step);
-    const client_tests = b.addTest(.{ .root_module = client.root_module });
-    check.dependOn(&b.addRunArtifact(client_tests).step);
     const zlib = b.createModule(.{ .root_source_file = hostBindings(b, .wick_zlib), .target = target });
     zlib.linkSystemLibrary("z", .{ .use_pkg_config = .no });
+    // Compose pulls bring image and engine tests into the client test graph.
+    const xev = libxev.module("xev");
+    client_tests.root_module.addImport("xev", xev);
+    client_tests.root_module.addImport("zlib", zlib);
+    check.dependOn(&b.addRunArtifact(client_tests).step);
     const pull = b.addExecutable(.{
         .name = "wick-pull",
         .root_module = b.createModule(.{
@@ -261,7 +266,6 @@ pub fn build(b: *std.Build) void {
     b.step("wick-pull", "Pull a Linux ARM64 Docker Hub image into a Wick store")
         .dependOn(&download.step);
     check.dependOn(&pull.step);
-    const xev = libxev.module("xev");
     const workspace_bench = b.addExecutable(.{
         .name = "wick-workspace-bench",
         .root_module = b.createModule(.{
@@ -1233,7 +1237,7 @@ fn addCompose(
     b: *std.Build,
     client: *std.Build.Step.Compile,
     check: *std.Build.Step,
-) void {
+) *std.Build.Module {
     const generator = b.addExecutable(.{
         .name = "compose-fields",
         .root_module = b.createModule(.{
@@ -1246,7 +1250,6 @@ fn addCompose(
     });
     const generate = b.addRunArtifact(generator);
     const fields = generate.captureStdOut(.{ .basename = "fields.zig" });
-    client.root_module.addImport("compose_fields", b.createModule(.{ .root_source_file = fields }));
 
     const schema = b.createModule(.{
         .root_source_file = wickRoot(b, .compose_drift),
@@ -1267,6 +1270,7 @@ fn addCompose(
     verify.addArtifactArg(client);
     b.step("wick-compat-test", "Compare Compose config and check compatibility evidence").dependOn(&verify.step);
     b.step("wick-compose-test", "Compare Wick config with Docker Compose").dependOn(&compare.step);
+    return b.createModule(.{ .root_source_file = fields });
 }
 
 fn installKernels(b: *std.Build, step: *std.Build.Step) void {
