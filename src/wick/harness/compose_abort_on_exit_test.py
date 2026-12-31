@@ -77,7 +77,7 @@ def mock(binary, home, failure=False):
         for code, targets in cases:
             job_selected = "job" in targets
             command = [binary, "compose", "-p", "demo", "--progress=plain", "up",
-                       "--no-recreate", FAILURE_FLAG if failure else FLAG, *targets]
+                       "--no-recreate", "--attach-dependencies", FAILURE_FLAG if failure else FLAG, *targets]
             with subprocess.Popen(command, env=env, cwd=home, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE) as proc, ExitStack() as connections:
                 try:

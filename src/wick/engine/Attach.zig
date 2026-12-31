@@ -105,7 +105,7 @@ pub fn exchange(self: *Attach, server: *Server, transfer: *Transfer) !?usize {
     const d = &server.detached;
     const data = transfer.packet[8..][0..frame.size];
     d.logs.append(frame.kind, data);
-    if (!self.mode.attached()) return 1;
+    if (server.attached < 0) return 1;
     if (self.truncated) return 1;
     // The guest sends merged terminal output as stdout.
     if (frame.kind == 'O' and !d.attach_stdout) return 1;
@@ -220,4 +220,28 @@ test "terminal attachment only sends selected output" {
     try t.expectEqual(1, (try attach.exchange(&server, &transfer)).?);
     try t.expectEqual(1, c.recv(pair[1], &byte, 1, c.MSG_DONTWAIT));
     try t.expectEqual('x', byte);
+}
+
+test "a detached pipe can deliver future output to a live subscriber" {
+    const t = std.testing;
+    var server = Server{ .listener = -1, .state = .running };
+    const attach = &server.detached.attach;
+    attach.mode = .logs;
+    defer server.detached.logs.clear();
+    defer attach.clear();
+    var pair: [2]i32 = undefined;
+    try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    defer Server.close(pair[1]);
+    defer Server.close(server.attached);
+
+    var transfer: Transfer = .{ .frame = try wire.Frame.decode("O1") };
+    transfer.packet[8] = 'x';
+    try t.expectEqual(1, (try attach.exchange(&server, &transfer)).?);
+    server.attached = pair[0];
+    try server.detached.selectStreams("/attach?stream=1&stdout=1");
+    transfer.packet[8] = 'y';
+    try t.expectEqual(1, (try attach.exchange(&server, &transfer)).?);
+    var data: [9]u8 = undefined;
+    try t.expectEqual(9, c.recv(pair[1], &data, data.len, c.MSG_DONTWAIT));
+    try t.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 0, 0, 0, 1, 'y' }, &data);
 }

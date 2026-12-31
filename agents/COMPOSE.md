@@ -57,8 +57,19 @@ only the attached services and returns when those followers finish.
 With explicit startup service targets, Wick also follows hidden targets
 internally for lifecycle observation. Ctrl+C uses the ordinary foreground
 shutdown. The flag conflicts with `--detach` and `--wait`. Combining it
-with `--watch` remains unsupported. The Compose YAML `attach` setting and
-the `--attach-dependencies` and `--no-attach` flags remain unsupported.
+with `--watch` remains unsupported. With explicit startup services,
+`--attach-dependencies` includes their dependency logs, and conflicts with
+`--attach`. Repeat `--no-attach SERVICE` to hide service output while preserving
+startup and shutdown selection. The Compose YAML `attach` setting remains
+unsupported.
+
+Use `wick compose attach SERVICE` for a running service replica, optionally
+selecting it with `--index` and overriding the terminal escape with
+`--detach-keys`. The command shares Docker attach stream selection,
+`--no-stdin` and `--sig-proxy`. Service `tty: true` and `stdin_open: true`
+permit interactive terminal attachment. TTY services cannot use restart
+policies in Wick. Compose run supports CLI terminal allocation. Live
+pipe attachments support output, but cannot reopen guest stdin.
 See Compose v5.8.1 `cmd/compose/up.go` and `pkg/compose/up.go`.
 Run `python3 -B src/wick/harness/compose_attach_test.py PATH_TO_WICK`
 for the disposable socket regression, or add `--runtime` for the signed

@@ -48,7 +48,7 @@ def exercise(wick, home, listener):
         assert result.returncode != 0, result
         assert not select.select([listener], [], [], 0)[0]
 
-    def attach(args, first, mismatch, finish_prefix, finish_suffix, forwarded):
+    def attach(args, first, mismatch, finish_prefix, finish_suffix, forwarded, starting=None):
         master, slave = pty.openpty()
         saved = termios.tcgetattr(slave)
         child = subprocess.Popen([wick, *args], env=env, stdin=slave, stdout=slave,
@@ -56,12 +56,19 @@ def exercise(wick, home, listener):
         try:
             config = dict(Id=ID, Config=dict(Tty=True, OpenStdin=True),
                           HostConfig=dict(AutoRemove=False))
-            request(listener, 'GET', '/v1.52/containers/demo/json', b'200 OK',
-                    json.dumps(config).encode())
+            if starting == 'run':
+                request(listener, 'POST', '/v1.52/containers/create', b'201 Created',
+                        json.dumps(dict(Id=ID)).encode())
+            else:
+                request(listener, 'GET', '/v1.52/containers/demo/json', b'200 OK',
+                        json.dumps(config).encode())
             with request(listener, 'POST', PREFIX + '/attach?stream=1&stdin=1&stdout=1&stderr=1',
                          b'101 UPGRADED', hold=True) as stream:
-                with request(listener, 'POST', PREFIX + '/wait?condition=not-running',
+                condition = 'next-exit' if starting else 'not-running'
+                with request(listener, 'POST', PREFIX + '/wait?condition=' + condition,
                              b'200 OK', hold=True) as waiter:
+                    if starting:
+                        request(listener, 'POST', PREFIX + '/start', b'204 No Content')
                     request(listener, 'POST', PREFIX + '/resize?h=24&w=80', b'200 OK')
                     os.write(master, first)
                     assert not select.select([stream], [], [], .1)[0], 'leaked partial key'
@@ -73,9 +80,10 @@ def exercise(wick, home, listener):
                     received(stream, b'!')
                     assert not select.select([stream], [], [], .1)[0], 'leaked escape prefix'
                     os.write(master, finish_suffix + b'tail')
-                    assert child.wait(timeout=5) == 1
-                    assert select.select([master], [], [], 5)[0]
-                    assert b'read escape sequence' in os.read(master, 4096)
+                    assert child.wait(timeout=5) == (0 if starting else 1)
+                    if not starting:
+                        assert select.select([master], [], [], 5)[0]
+                        assert b'read escape sequence' in os.read(master, 4096)
                     assert stream.recv(1) == b'' and waiter.recv(1) == b''
                     assert termios.tcgetattr(slave) == saved
         finally:
@@ -90,6 +98,12 @@ def exercise(wick, home, listener):
     attach(['container', 'attach', '--detach-keys', 'x', '--detach-keys', 'a,a,b', 'demo'],
            b'aa', b'x', b'aa', b'b', b'aax')
     attach(['attach', 'demo'], b'\x10', b'x', b'\x10', b'\x11', b'\x10x')
+    for alias in ([], ['container']):
+        attach([*alias, 'start', '-ai', '--detach-keys=ctrl-a,b', 'demo'],
+               b'\x01', b'x', b'\x01', b'b', b'\x01x', starting='start')
+        attach([*alias, 'run', '-it', '--pull=never', '--detach-keys=ctrl-a,b', 'alpine'],
+               b'\x01', b'x', b'\x01', b'b', b'\x01x', starting='run')
+
 
 
     # The same bytes are literal input for non-TTY streams, which still

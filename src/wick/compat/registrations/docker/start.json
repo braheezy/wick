@@ -1,1 +1,1 @@
-{"flags": ["attach", "checkpoint", "checkpoint-dir", "interactive"]}
+{"flags": ["attach", "checkpoint", "checkpoint-dir", "detach-keys", "interactive"], "allow_false": ["attach", "interactive"]}

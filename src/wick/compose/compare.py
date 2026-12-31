@@ -40,6 +40,11 @@ volumes: {data: {}}
 networks: {custom: {}}
 secrets: {token: {environment: WICK_TEST_SHELL}}
 """,
+    "service-terminals": """name: demo
+services:
+  plain: {image: alpine, tty: false}
+  shell: {image: alpine, tty: true, stdin_open: true}
+""",
     "image-pull-policies": """name: demo
 services:
   fresh: {image: alpine, pull_policy: always}

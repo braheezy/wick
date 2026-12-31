@@ -36,6 +36,8 @@ pub const Options = struct {
     menu: bool = false,
     watch_entries: ?[]Entry = null,
     attach: std.json.ObjectMap = .empty,
+    no_attach: std.json.ObjectMap = .empty,
+    attach_dependencies: bool = false,
     abort: @import("ExitEvents.zig").Mode = .none,
     exit_code_from: Str = "",
     timeout_s: ?u8 = null,
@@ -120,7 +122,7 @@ pub fn run(
     try engine.init(options.host, options.environ);
     engine.quiet_pull = options.commands.quiet_pull;
     var snapshot = try engine.read(arena, query.buffered());
-    if (options.command == .ps or options.command == .logs or options.command == .exec) {
+    if (options.command == .ps or options.command == .logs or options.command == .exec or options.command == .attach) {
         options.code.* = try options.commands.inspect(arena, options.command, project, snapshot, engine.path, &engine.response, out);
         return;
     }
@@ -514,8 +516,12 @@ fn logSources(
     const targets = options.selection.targets;
     var count: usize = 0;
     for (active) |*entry| {
-        const visible = options.attach.count() == 0 or options.attach.contains(entry.service);
         const selected = targets.count() == 0 or targets.contains(entry.service);
+        const included = if (options.attach.count() == 0)
+            selected or options.attach_dependencies
+        else
+            options.attach.contains(entry.service);
+        const visible = included and !options.no_attach.contains(entry.service);
         if (!visible and (targets.count() == 0 or !selected)) continue;
         sources[count] = .{
             .id = &entry.id,

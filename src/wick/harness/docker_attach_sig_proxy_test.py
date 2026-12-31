@@ -21,15 +21,24 @@ def attached(wick, home, listener, args, tty=False):
         try:
             config = dict(Id=ID, Config=dict(Tty=tty, OpenStdin='--no-stdin' in args),
                           HostConfig=dict(AutoRemove=False))
-            request(listener, 'GET', '/v1.52/containers/demo/json', b'200 OK',
-                    json.dumps(config).encode())
+            starting = 'run' in args or 'start' in args
+            if 'run' in args:
+                request(listener, 'POST', '/v1.52/containers/create', b'201 Created',
+                        json.dumps(dict(Id=ID)).encode())
+            else:
+                request(listener, 'GET', '/v1.52/containers/demo/json', b'200 OK',
+                        json.dumps(config).encode())
             with ExitStack() as stack:
                 stream = stack.enter_context(request(
                     listener, 'POST', PREFIX + '/attach?stream=1&stdout=1&stderr=1',
                     b'101 UPGRADED', hold=True))
+                condition = 'next-exit' if starting else 'not-running'
                 waiter = stack.enter_context(request(
-                    listener, 'POST', PREFIX + '/wait?condition=not-running',
+                    listener, 'POST', PREFIX + '/wait?condition=' + condition,
                     b'200 OK', hold=True))
+                if starting:
+                    status = b'304 Not Modified' if args[:2] == ['container', 'start'] else b'204 No Content'
+                    request(listener, 'POST', PREFIX + '/start', status)
                 if tty:
                     request(listener, 'POST', PREFIX + '/resize?h=24&w=80', b'200 OK')
                 yield child, stream, waiter
@@ -43,7 +52,11 @@ def exercise(wick, home, listener):
     for args in (['attach', 'demo'],
                  ['container', 'attach', '--no-stdin', '--sig-proxy', 'demo'],
                  ['container', 'attach', '--sig-proxy=false', 'demo', '--sig-proxy=true'],
-                 ['attach', '--no-stdin', '--sig-proxy', 'demo']):
+                 ['attach', '--no-stdin', '--sig-proxy', 'demo'],
+                 ['run', '--pull=never', 'alpine'],
+                 ['container', 'run', '--pull=never', '--sig-proxy=true', 'alpine'],
+                 ['start', '-a', 'demo'],
+                 ['container', 'start', '--attach', 'demo']):
         with attached(wick, home, listener, args) as (child, stream, waiter):
             for ignored in (signal.SIGCHLD, signal.SIGPIPE, signal.SIGURG):
                 child.send_signal(ignored)
@@ -71,7 +84,10 @@ def exercise(wick, home, listener):
 
     for args, tty in ((['attach', '--sig-proxy=false', 'demo'], False),
                       (['container', 'attach', '--sig-proxy', 'demo', '--sig-proxy=false'], False),
-                      (['attach', '--sig-proxy=true', 'demo'], True)):
+                      (['attach', '--sig-proxy=true', 'demo'], True),
+                      (['run', '--pull=never', '--sig-proxy=false', 'alpine'], False),
+                      (['container', 'run', '--pull=never', '--sig-proxy=true',
+                        '--sig-proxy=false', 'alpine'], False)):
         with attached(wick, home, listener, args, tty) as (child, stream, waiter):
             child.send_signal(signal.SIGTERM)
             assert child.wait(timeout=5) == -signal.SIGTERM

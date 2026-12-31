@@ -1221,11 +1221,13 @@ pub fn reapClosedPeer(fd: *i32) void {
 }
 
 fn canAttach(self: *Server) bool {
-    const live_terminal = self.pool != null and self.detached.attach.mode.terminal();
-    if (self.state == .created or self.state == .exited or live_terminal)
+    const mode = self.detached.attach.mode;
+    const live_stream = self.pool != null and mode != .none and
+        (mode.terminal() or !mode.input());
+    if (self.state == .created or self.state == .exited or live_stream)
         reapClosedPeer(&self.attached);
     if (self.attached >= 0) return false;
-    if (live_terminal) {
+    if (live_stream) {
         // A pending packet belongs to the previous subscriber. Retire it on
         // the guest's next retry without delivering its tail to the new peer.
         self.detached.attach.sent = self.detached.attach.pending.len;
@@ -1233,7 +1235,7 @@ fn canAttach(self: *Server) bool {
     return switch (self.state) {
         .created => true,
         .exited => self.root_saved,
-        .running => self.scheduled or live_terminal,
+        .running => self.scheduled or live_stream,
         else => false,
     };
 }
@@ -1256,6 +1258,8 @@ fn attachClient(self: *Server, fd: i32, request: Request) !void {
         self.detached.attach_stdout = false;
         self.detached.attach_stderr = false;
     }
+    if (self.state == .running and self.detached.attach_stdin and
+        !self.detached.attach.mode.terminal()) return error.UnsupportedQuery;
     const upgrade = "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/vnd.docker.";
     try send(fd, if (self.detached.tty) upgrade ++ "raw-stream\r\n\r\n" else upgrade ++ "multiplexed-stream\r\n\r\n");
     self.attached = fd;

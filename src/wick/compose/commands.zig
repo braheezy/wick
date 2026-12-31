@@ -47,6 +47,7 @@ pub const Options = struct {
     quiet_build: bool = false,
     quiet_pull: bool = false,
     detach_keys: Str = "",
+    sig_proxy: bool = true,
     dry: bool = false,
     remove: bool = false,
     remove_orphans: ?bool = null,
@@ -64,6 +65,7 @@ pub const Options = struct {
     target: ?Str = null,
 
     pub fn parse(self: *Options, arena: Allocator, op: plan.Command, args: []const [:0]const u8, selection: *@import("profiles.zig").Selection, diagnostic: ?*@import("../compat/Diagnostic.zig")) !void {
+        if (op == .attach) return self.parseAttach(arena, args, selection, diagnostic);
         if (op == .exec or op == .run) return self.process(arena, op, args, selection, diagnostic);
         selection.mode = .lifecycle;
         var scanner = @import("../compat/parser.zig").Compose.init(if (op == .ps) .ps else .logs, args).reportTo(diagnostic);
@@ -127,6 +129,33 @@ pub const Options = struct {
             if (eq(status, state)) return true;
         }
         return false;
+    }
+
+    fn parseAttach(self: *Options, arena: Allocator, args: []const [:0]const u8, selection: *@import("profiles.zig").Selection, diagnostic: ?*@import("../compat/Diagnostic.zig")) !void {
+        selection.mode = .lifecycle;
+        var scanner = @import("../compat/parser.zig").Compose.init(.attach, args).reportTo(diagnostic);
+        var keys: Str = "";
+        while (try scanner.next()) |token| {
+            const flag = token.id orelse {
+                if (self.target != null) return error.Usage;
+                self.target = token.value;
+                try selection.targets.put(arena, token.value, .null);
+                continue;
+            };
+            switch (flag) {
+                .index => {
+                    if (eq(token.value, "0")) {
+                        self.index = null;
+                    } else try self.setIndex(token.value);
+                },
+                .@"no-stdin" => self.interactive = !eq(token.value, "true"),
+                .@"sig-proxy" => self.sig_proxy = eq(token.value, "true"),
+                .@"detach-keys" => keys = token.value,
+                else => return error.NotYetSupported,
+            }
+        }
+        if (self.target == null) return error.Usage;
+        self.detach_keys = try @import("../runtime/detach_keys.zig").parse(arena, keys);
     }
 
     fn setIndex(self: *Options, raw: Str) !void {
@@ -421,6 +450,7 @@ pub const Options = struct {
                 },
             }
         }
+        if (op == .attach) return self.attachService(arena, path, response, matches.items);
         if (op == .exec) {
             if (matches.items.len != 1 or matches.items[0].state != .running or matches.items[0].restarting) return error.ServiceNotRunning;
             // Compose v5.8.1 pkg/compose/exec.go and dry-run API client:
@@ -433,6 +463,23 @@ pub const Options = struct {
         }
         if (op == .logs) try stream.logs(arena, path, response, matches.items, self);
         return 0;
+    }
+    fn attachService(self: Options, arena: Allocator, path: Str, response: *@import("../client.zig").Response, matches: []const wire.Container) !u8 {
+        var chosen: ?wire.Container = null;
+        for (matches) |record| {
+            if (record.state != .running or record.restarting) continue;
+            if (chosen) |previous| {
+                if (previous.owner.?.number <= record.owner.?.number) continue;
+            }
+            chosen = record;
+        }
+        const record = chosen orelse return error.ServiceNotRunning;
+        return @import("../runtime/process.zig").attach(arena, path, .{
+            .target = record.id,
+            .interactive = self.interactive,
+            .keys = self.detach_keys,
+            .sig_proxy = self.sig_proxy,
+        }, response);
     }
 };
 

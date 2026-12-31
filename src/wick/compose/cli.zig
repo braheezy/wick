@@ -87,6 +87,8 @@ const Invocation = struct {
     foreground: bool = false,
     menu: ?bool = null,
     attach: std.json.ObjectMap = .empty,
+    no_attach: std.json.ObjectMap = .empty,
+    attach_dependencies: bool = false,
     abort_on_exit: bool = false,
     abort_on_failure: bool = false,
     exit_code_from: Str = "",
@@ -220,7 +222,7 @@ const Invocation = struct {
     fn scope(self: *const Invocation) @import("scope.zig").Scope {
         if (self.pull != null) return .pull;
         if (self.command) |op| return switch (op) {
-            .ps, .logs, .exec => .inspect,
+            .ps, .logs, .exec, .attach => .inspect,
             .start, .stop, .restart => .lifecycle,
             .down => self.downScope(),
             .build => .build,
@@ -247,12 +249,13 @@ const Invocation = struct {
 
     fn operation(self: *Invocation, arena: Allocator, op: plan.Command, flags: Args) !void {
         self.command = op;
+        if (op == .attach and self.dry) return error.Usage;
         self.resolve_files = switch (op) {
             .up, .plan, .run => true,
             else => false,
         };
         switch (op) {
-            .logs, .ps, .exec, .run => {
+            .logs, .ps, .exec, .attach, .run => {
                 if (op == .exec or op == .run) self.commands.dry = self.dry;
                 try self.commands.parse(arena, op, flags, &self.selection, self.diagnostic);
                 if (op == .exec or op == .run) self.dry = self.commands.dry;
@@ -471,7 +474,7 @@ const Invocation = struct {
                     self.remove_orphans = eq(u8, token.value, "true");
                 },
                 .@"abort-on-container-exit", .@"abort-on-container-failure", .@"exit-code-from", .menu => self.setForegroundOption(flag, token.value),
-                .attach => try self.attach.put(arena, token.value, .null),
+                .attach, .@"no-attach", .@"attach-dependencies" => try self.setAttachment(arena, flag, token.value),
                 .detach => {
                     if (detached) return error.Usage;
                     detached = true;
@@ -554,11 +557,22 @@ const Invocation = struct {
         if (wait) self.wait_ready = true else self.watch.enabled = true;
     }
 
+    fn setAttachment(self: *Invocation, arena: Allocator, flag: @import("../compat/compose/flags.zig").Flag, value: Str) !void {
+        switch (flag) {
+            .attach => try self.attach.put(arena, value, .null),
+            .@"no-attach" => try self.no_attach.put(arena, value, .null),
+            .@"attach-dependencies" => self.attach_dependencies = eq(u8, value, "true"),
+            else => unreachable,
+        }
+    }
+
     fn finishLifecycle(self: *Invocation, op: plan.Command, detached: bool) !void {
-        if (self.attach.count() != 0) {
+        if (self.attach.count() != 0 and self.attach_dependencies) return error.Usage;
+        if (self.attach.count() != 0 or self.attach_dependencies) {
             if (detached or self.wait_ready) return error.Usage;
             if (self.watch.enabled) return error.NotYetSupported;
         }
+        if (self.watch.enabled and self.no_attach.count() != 0) return error.NotYetSupported;
         if (self.force_dependencies and self.preserve) return error.Usage;
         if (self.exit_code_from.len != 0 and !self.abort_on_failure) self.abort_on_exit = true;
         if (self.abort_on_exit and self.abort_on_failure) return error.Usage;
@@ -719,6 +733,8 @@ pub fn run(
             .foreground = options.foreground,
             .menu = menuEnabled(&options, &vars, environ),
             .attach = options.attach,
+            .no_attach = options.no_attach,
+            .attach_dependencies = options.attach_dependencies,
             .abort = if (options.abort_on_exit) .exit else if (options.abort_on_failure)
                 .failure
             else
@@ -1201,6 +1217,7 @@ fn checkFlag(command: @import("../compat/compose/flags.zig").Command, spec: @imp
     switch (command) {
         .global => try argv.append(arena, "version"),
         .run, .exec => try argv.appendSlice(arena, &.{ "api", "sh" }),
+        .attach => try argv.append(arena, "api"),
         else => {},
     }
     errdefer std.log.warn("Failed parsing compose {s} {s}", .{ @tagName(command), spelling });

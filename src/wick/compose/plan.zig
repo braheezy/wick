@@ -14,7 +14,7 @@ const Value = std.json.Value;
 const Allocator = std.mem.Allocator;
 const eq = std.mem.eql;
 
-pub const Command = enum { up, down, start, stop, restart, ps, plan, build, logs, exec, run };
+pub const Command = enum { up, down, start, stop, restart, ps, plan, build, logs, exec, attach, run };
 pub const Action = enum { pull, keep, wait, healthy, restart, stop, remove, create, start };
 pub const Replacement = enum { forced, pid_peer, image, configuration, unavailable_root };
 pub const Step = struct {
@@ -756,6 +756,19 @@ fn processOption(service: Map, key: Str, available: bool, failure: anyerror) !St
     return value.string;
 }
 
+fn restartPolicy(in: Input, volumes: []const mounts.Mount) !@import("../container/restart.zig") {
+    const Policy = @import("../container/restart.zig");
+    const policy = if (in.service.get("restart")) |v| try Policy.parse(v.string) else Policy{};
+    if (policy.mode == .no) return policy;
+    if (enabled(in.service, "tty")) return error.RestartRequiresPersistentContainer;
+    if (!in.snapshot.restart_policies) return error.RestartPolicyUnavailable;
+    for (volumes) |volume| {
+        if (eq(u8, volume.Type, "bind") and !in.snapshot.shared_project)
+            return error.RestartNeedsLiveProject;
+    }
+    return policy;
+}
+
 fn enabled(service: Map, key: Str) bool {
     const value = service.get(key) orelse return false;
     return value.bool;
@@ -804,13 +817,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     const custom = private and attachment.custom(name);
     try attachment.validate(in.snapshot, custom);
     const user = try processOption(service, "user", in.snapshot.image_users, error.ImageUsersUnavailable);
-    const Policy = @import("../container/restart.zig");
-    const policy = if (service.get("restart")) |v| try Policy.parse(v.string) else Policy{};
-    if (policy.mode != .no) {
-        if (!in.snapshot.restart_policies) return error.RestartPolicyUnavailable;
-        for (volumes) |v| if (eq(u8, v.Type, "bind") and !in.snapshot.shared_project)
-            return error.RestartNeedsLiveProject;
-    }
+    const policy = try restartPolicy(in, volumes);
     const pid_mode = try pidMode(arena, in);
     const config = Config{
         .Image = image,
@@ -1028,7 +1035,7 @@ test "read_only changes the root flag and service hash independently of volume a
     }
 }
 
-test "stdin_open changes the create request only when enabled" {
+test "stdin_open and tty change the create request only when enabled" {
     const t = std.testing;
     var storage = std.heap.ArenaAllocator.init(t.allocator);
     defer storage.deinit();
@@ -1042,7 +1049,7 @@ test "stdin_open changes the create request only when enabled" {
         .writable = false,
     };
     var defaults: ?Str = null;
-    for ([_]Str{ "", ", stdin_open: false", ", stdin_open: true", ", stdin_open: 'true'" }, 0..) |field, i| {
+    for ([_]Str{ "", ", stdin_open: false, tty: false", ", stdin_open: true, tty: true", ", stdin_open: 'true', tty: 'true'" }, 0..) |field, i| {
         const yaml = try std.fmt.allocPrint(arena, "services: {{app: {{image: alpine{s}}}}}", .{field});
         const project = try model.normalize(arena, yaml, .{ .fallback = "test" });
         const steps = try build(arena, project.object, snapshot, .up);
@@ -1050,6 +1057,7 @@ test "stdin_open changes the create request only when enabled" {
         if (i == 0) defaults = body;
         if (i == 1) try t.expectEqualStrings(defaults.?, body);
         try t.expectEqual(i >= 2, std.mem.find(u8, body, "\"OpenStdin\":true") != null);
+        try t.expectEqual(i >= 2, std.mem.find(u8, body, "\"Tty\":true") != null);
     }
     try t.expectError(error.InvalidStdinOpen, model.normalize(arena, "services: {app: {image: alpine, stdin_open: invalid}}", .{ .fallback = "test" }));
 }

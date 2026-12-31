@@ -761,6 +761,25 @@
         "--hash *"
       ]
     },
+    "service-terminals": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "networks",
+        "stdin_open",
+        "tty"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
     "service-users": {
       "fields": [
         "command",
@@ -869,5 +888,5 @@
     "watch-path",
     "watch-target"
   ],
-  "suite_sha256": "48928add5ff6afed7b7e3071ea357bb5bf38de79783c63c02f3ec872f3208f26"
+  "suite_sha256": "2b2d219ce82ff82ea12f8375483d1df366927ea4b046884ca24af29bcaa296d5"
 }

@@ -3,16 +3,19 @@ import argparse
 from contextlib import ExitStack
 import json
 import os
+import pty
 import select
 from pathlib import Path
 import signal
 import socket
 import subprocess
 import tempfile
+import termios
 import time
 
 from compose_abort_on_exit_test import stop_reply
 from progress_test import log_frame, respond
+from docker_attach_detach_keys_test import received, request
 
 
 IMAGE = "alpine:3.22"
@@ -60,7 +63,9 @@ def mock(binary, home):
     for flags in (("--attach", "missing"), ("--attach", "worker", "web"),
                   ("--attach", "web,worker"), ("--attach", ""),
                   ("--attach", "web", "-d"), ("--attach", "web", "--wait"),
-                  ("--dry-run", "--attach", "missing")):
+                  ("--dry-run", "--attach", "missing"),
+                  ("--attach-dependencies", "--attach", "web"),
+                  ("--attach-dependencies", "-d")):
         result = subprocess.run(command + list(flags), env=env, cwd=home,
                                 capture_output=True, timeout=5)
         assert result.returncode != 0 and b"ConnectFailed" not in result.stderr, result
@@ -74,6 +79,10 @@ def mock(binary, home):
              (1, 2, 3), (1, 2, 3), (3, 2, 1, 0)),
             (["--attach", "db", "web"], (0, 1, 2), (0,), (2, 1, 0)),
             (["--attach=worker"], (3,), (3,), ()),
+            (["web"], (1, 2), (1, 2), (2, 1, 0)),
+            (["--attach-dependencies", "web"], (0, 1, 2), (0, 1, 2), (2, 1, 0)),
+            (["--no-attach=web", "--no-attach=worker"], (0,), (0,), ()),
+            (["--attach=web", "--attach=worker", "--no-attach=web"], (3,), (3,), ()),
         ):
             capture = home / "mock-output"
             with capture.open("w") as log, subprocess.Popen(
@@ -117,6 +126,74 @@ def mock(binary, home):
                         proc.kill()
                         proc.wait()
 
+        attach = [binary, "compose", "-p", "demo", "attach"]
+        for flags, index, interactive in (
+            (["web", "--no-stdin", "--sig-proxy=false"], 1, False),
+            (["--index=2", "--no-stdin", "web"], 2, False),
+            (["--index=2", "--no-stdin=false", "web"], 2, True),
+        ):
+            record = containers[index]
+            prefix = "/v1.52/containers/" + record["id"]
+            with subprocess.Popen(attach + flags, env=env, cwd=home,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as proc:
+                try:
+                    with respond(listener, b"/wick/compose/v1") as conn:
+                        conn.sendall(json.dumps(dict(snapshot, images=[])).encode())
+                    config = dict(Id=record["id"], Config=dict(Tty=False, OpenStdin=True),
+                                  HostConfig=dict(AutoRemove=False), State=dict(Running=True))
+                    request(listener, "GET", prefix + "/json", b"200 OK",
+                            json.dumps(config).encode())
+                    query = "/attach?stream=1" + ("&stdin=1" if interactive else "")
+                    with request(listener, "POST", prefix + query + "&stdout=1&stderr=1",
+                                 b"101 UPGRADED", hold=True) as stream:
+                        with request(listener, "POST", prefix + "/wait?condition=not-running",
+                                     b"200 OK", hold=True) as waiter:
+                            if "--sig-proxy=false" not in flags:
+                                proc.send_signal(signal.SIGUSR1)
+                                request(listener, "POST", prefix + "/kill?signal=USR1",
+                                        b"204 No Content")
+                            stream.sendall(log_frame(1, b"attached\n"))
+                            stream.shutdown(socket.SHUT_WR)
+                            waiter.sendall(b'{"StatusCode":7}')
+                            waiter.shutdown(socket.SHUT_WR)
+                            assert proc.wait(timeout=5) == 7
+                            assert proc.stdout.read() == b"attached\n"
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+
+
+        master, slave = pty.openpty()
+        saved = termios.tcgetattr(slave)
+        prefix = "/v1.52/containers/" + containers[2]["id"]
+        with subprocess.Popen(attach + ["--index=2", "--detach-keys=ctrl-a,b", "web"],
+                              env=env, cwd=home, stdin=slave, stdout=slave, stderr=slave) as proc:
+            try:
+                with respond(listener, b"/wick/compose/v1") as conn:
+                    conn.sendall(json.dumps(dict(snapshot, images=[])).encode())
+                config = dict(Id=containers[2]["id"], Config=dict(Tty=True, OpenStdin=True),
+                              HostConfig=dict(AutoRemove=False), State=dict(Running=True))
+                request(listener, "GET", prefix + "/json", b"200 OK", json.dumps(config).encode())
+                with request(listener, "POST", prefix + "/attach?stream=1&stdin=1&stdout=1&stderr=1",
+                             b"101 UPGRADED", hold=True) as stream:
+                    with request(listener, "POST", prefix + "/wait?condition=not-running",
+                                 b"200 OK", hold=True) as waiter:
+                        request(listener, "POST", prefix + "/resize?h=24&w=80", b"200 OK")
+                        os.write(master, b"input\x01")
+                        received(stream, b"input")
+                        assert not select.select([stream], [], [], .1)[0]
+                        os.write(master, b"b")
+                        assert proc.wait(timeout=5) == 1
+                        assert stream.recv(1) == b"" and waiter.recv(1) == b""
+                        assert termios.tcgetattr(slave) == saved
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                os.close(master)
+                os.close(slave)
 
 
 def runtime(binary, home):
@@ -175,6 +252,48 @@ def runtime(binary, home):
                     if proc.poll() is None:
                         proc.kill()
                         proc.wait()
+        stack("down")
+        assert not ids()
+
+        config.write_text(f"""services:
+  shell:
+    image: {IMAGE}
+    tty: true
+    stdin_open: true
+    scale: 2
+    command: ["sh", "-ec", "while read -r line; do echo got:$line; done"]
+""")
+        stack("up", "-d")
+        terminals = ids()
+        assert len(terminals) == 2
+        master, slave = pty.openpty()
+        saved = termios.tcgetattr(slave)
+        with subprocess.Popen(
+            [binary, "compose", "-p", "attachtrial", "attach", "--index=2",
+             "--detach-keys=ctrl-a,b", "shell"],
+            cwd=home, env=env, stdin=slave, stdout=slave, stderr=slave,
+        ) as proc:
+            try:
+                deadline = time.monotonic() + 10
+                while termios.tcgetattr(slave) == saved:
+                    assert proc.poll() is None and time.monotonic() < deadline
+                    time.sleep(.05)
+                os.write(master, b"hello\n")
+                output = bytearray()
+                while b"got:hello" not in output:
+                    assert proc.poll() is None and time.monotonic() < deadline, output
+                    if select.select([master], [], [], .1)[0]:
+                        output.extend(os.read(master, 4096))
+                os.write(master, b"\x01b")
+                assert proc.wait(timeout=5) == 1
+                assert termios.tcgetattr(slave) == saved
+                assert ids() == terminals
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                os.close(master)
+                os.close(slave)
         stack("down")
         assert not ids()
     finally:

@@ -1,1 +1,1 @@
-{"flags": ["detach-keys", "no-stdin", "sig-proxy"], "allow_false": ["sig-proxy"]}
+{"flags": ["detach-keys", "no-stdin", "sig-proxy"], "allow_false": ["no-stdin", "sig-proxy"]}

@@ -64,7 +64,7 @@ const Shape = enum {
             .service => "develop cap_add cap_drop cgroup_parent cpus command container_name entrypoint" ++
                 " environment env_file expose extra_hosts healthcheck hostname image labels" ++
                 " label_file mem_limit network_mode networks pid pids_limit platform ports" ++
-                " read_only restart secrets stdin_open stop_grace_period stop_signal tmpfs" ++
+                " read_only restart secrets stdin_open stop_grace_period stop_signal tmpfs tty" ++
                 " user volumes working_dir",
             .network => "aliases driver_opts gw_priority interface_name ipv4_address" ++
                 " ipv6_address link_local_ips mac_address priority use_service_name_alias",

@@ -333,7 +333,7 @@ fn normalizeService(
                 v.* = try normalizeMembership(arena, service.*, v.*, options.check_consistency);
             },
             .network_mode, .cap_add, .cap_drop => try securityOption(field, v.*),
-            .stdin_open, .read_only => {
+            .stdin_open, .read_only, .tty => {
                 const enabled = try serviceBool(field, v.*);
                 v.* = .{ .bool = enabled };
             },
@@ -366,8 +366,12 @@ fn validateImage(value: Value, check_consistency: bool) !void {
 }
 
 fn serviceBool(field: fields.Service, value: Value) !bool {
-    std.debug.assert(field == .read_only or field == .stdin_open);
-    const invalid = if (field == .read_only) error.InvalidReadOnly else error.InvalidStdinOpen;
+    const invalid = switch (field) {
+        .read_only => error.InvalidReadOnly,
+        .stdin_open => error.InvalidStdinOpen,
+        .tty => error.InvalidTTY,
+        else => unreachable,
+    };
     if (value == .bool) return value.bool;
     if (value != .string) return invalid;
     const raw = value.string;
@@ -392,8 +396,10 @@ fn securityOption(field: fields.Service, value: Value) !void {
 
 fn finishService(arena: Allocator, service: *Map, diagnostic: *Diagnostic, options: Options) !void {
     // Compose v5.8.1 config omits the writable default after merging overrides.
-    if (service.get("read_only")) |value| {
-        if (!value.bool) _ = service.orderedRemove("read_only");
+    for ([_]Str{ "read_only", "tty" }) |key| {
+        if (service.get(key)) |value| {
+            if (!value.bool) _ = service.orderedRemove(key);
+        }
     }
     if (service.getPtr("tmpfs")) |value| {
         diagnostic.field = "tmpfs";

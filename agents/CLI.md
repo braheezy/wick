@@ -429,8 +429,8 @@ container and returns the new process exit code. Add `-i` to forward
 stdin when the container was created with open stdin. Either attachment
 flag requires one container. Detached starts still accept multiple
 container names. Attached starts use the existing foreground stream
-handling, including TTY resizing. Custom detach keys for attached start
-and non-TTY host signal forwarding remain unsupported.
+handling, including TTY resizing, custom detach keys and non-TTY signal
+forwarding. Detaching during attached start returns success.
 
 Run `python3 -B src/wick/harness/docker_start_attach_test.py zig-out/bin/wick`
 with a signed runtime to compare both Docker clients and verify failed
@@ -467,7 +467,8 @@ Interactive TTY attachments consume the sequence locally, restore the
 terminal and report `read escape sequence` with status 1, matching Docker
 CLI 29.10.2, without waiting for the container to exit.
 A managed TTY with open stdin remains available for another attachment.
-Non-TTY running attachments remain unsupported. Docker CLI clients send
+Running pipe containers support live output subscriptions. Reopening live
+pipe stdin remains unsupported; use --no-stdin for an open pipe. Docker CLI clients send
 `detachKeys` on ContainerAttach and filter their terminal input locally.
 Direct Engine API clients must likewise perform escape detection locally.
 
@@ -489,7 +490,7 @@ that Darwin cannot distinguish from hardware faults terminate the client.
 Failed kill requests, including signals without a Linux equivalent, do not
 interrupt attachment.
 
-Non-TTY running attachments remain unsupported by Wick's engine. Run
+Running pipe output subscriptions support the same signal proxy. Run
 `python3 -B src/wick/harness/docker_attach_sig_proxy_test.py zig-out/bin/wick`
 for disposable Engine API socket coverage of forwarding and exit status.
 
@@ -678,7 +679,11 @@ create. Explicit selection replaces the default output subscriptions, and
 (Docker CLI 29.10.2 `cli/command/container/run.go`).
 The Engine API v1.52 attach request subscribes to the requested streams,
 while container logs retain all output. A TTY merges output into stdout.
-Selecting stdin without `-i` leaves guest stdin closed.
+Selecting stdin without `-i` leaves guest stdin closed. Run accepts custom
+detach keys, returns success on an interactive terminal escape, and proxies
+received host signals by default, including on TTY runs. Disable this with
+`--sig-proxy=false`. Docker CLI 29.10.2 `cli/command/container/run.go`
+and `start.go` define the command-specific behavior.
 
 Run `python3 -B src/wick/harness/run_attach_test.py zig-out/bin/wick` for
 wire parity with the pinned Docker CLI, or supply `--live` for a disposable

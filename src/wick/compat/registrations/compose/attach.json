@@ -1,0 +1,1 @@
+{"flags": ["detach-keys", "index", "no-stdin", "sig-proxy"], "allow_false": ["no-stdin", "sig-proxy"]}

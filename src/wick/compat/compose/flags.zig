@@ -47,6 +47,7 @@ pub const Command = enum {
     plan,
 };
 pub const Handler = enum {
+    attach,
     build,
     config,
     down,
@@ -333,16 +334,16 @@ pub const tables = [_]Table{
         },
     },
     .{
-        .handler = .unsupported,
+        .handler = .attach,
         .target = .attach,
         .interspersed = true,
         .children = &.{},
         .flags = &.{
-            .{ .id = .@"detach-keys" },
+            .{ .id = .@"detach-keys", .handled = true },
             .{ .id = .@"dry-run", .kind = .boolean },
-            .{ .id = .index, .kind = .signed },
-            .{ .id = .@"no-stdin", .kind = .boolean },
-            .{ .id = .@"sig-proxy", .kind = .boolean },
+            .{ .id = .index, .kind = .signed, .handled = true },
+            .{ .id = .@"no-stdin", .kind = .boolean, .handled = true, .allow_false = true },
+            .{ .id = .@"sig-proxy", .kind = .boolean, .handled = true, .allow_false = true },
         },
     },
     .{
@@ -840,7 +841,7 @@ pub const tables = [_]Table{
             .{ .id = .@"abort-on-container-failure", .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .@"always-recreate-deps", .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .attach, .kind = .many, .handled = true },
-            .{ .id = .@"attach-dependencies", .kind = .boolean },
+            .{ .id = .@"attach-dependencies", .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .build, .kind = .boolean, .handled = true },
             .{ .id = .detach, .kind = .boolean, .handled = true, .short = 'd' },
             .{ .id = .@"dry-run", .kind = .boolean, .handled = true },
@@ -848,7 +849,7 @@ pub const tables = [_]Table{
             .{ .id = .@"force-recreate", .kind = .boolean, .handled = true },
             .{ .id = .@"log-filter", .kind = .boolean, .handled = true },
             .{ .id = .menu, .kind = .boolean, .handled = true, .allow_false = true },
-            .{ .id = .@"no-attach", .kind = .many },
+            .{ .id = .@"no-attach", .kind = .many, .handled = true },
             .{ .id = .@"no-build", .kind = .boolean, .handled = true },
             .{ .id = .@"no-color", .kind = .boolean, .handled = true },
             .{ .id = .@"no-deps", .kind = .boolean, .handled = true },

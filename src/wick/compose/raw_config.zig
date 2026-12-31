@@ -131,7 +131,7 @@ fn validateShape(field: fields.Service, value: Value, scalars: Scalars) !void {
         .pull_policy,
         .user,
         => if (actual != .string) return error.ExpectedString,
-        .read_only, .stdin_open => if (actual != .string and actual != .bool)
+        .read_only, .stdin_open, .tty => if (actual != .string and actual != .bool)
             return error.ExpectedBoolean,
         .command, .entrypoint => if (actual != .string and actual != .array and actual != .null)
             return error.ExpectedCommand,

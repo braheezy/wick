@@ -31,7 +31,7 @@ pub const Decoder = struct {
     line_start: [2]bool = .{ true, true },
 
     pub fn feed(self: *Decoder, bytes: Str) !void {
-        if (self.raw) return client.writeAll(1, bytes);
+        if (self.raw) return self.output(1, bytes);
         var rest = bytes;
         while (rest.len != 0) {
             if (self.remaining == 0) {
@@ -206,7 +206,7 @@ pub fn follow(
         );
         entry.* = .{ .fd = try response.open(path, "GET", route, "", 200), .events = std.c.POLL.IN };
         opened += 1;
-        decoder.* = .{ .filter = input, .service = source.service, .visible = source.visible };
+        decoder.* = .{ .raw = response.raw, .filter = input, .service = source.service, .visible = source.visible };
         if (source.visible and progress.json()) {
             decoder.source = source;
         } else if (source.visible and opts.prefix) {

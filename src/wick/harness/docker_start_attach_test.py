@@ -84,12 +84,12 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as home:
             assert run("wait", container, prefix=client)[0] == "23"
             run("rm", container, prefix=client)
 
-            # Running pool containers currently reject new attach clients.
-            # A rejected attached start must leave the running process intact.
-            container = run("run", "-d", "alpine", "sleep", "300", prefix=client)[0]
-            run("start", "-a", container, prefix=client, code=None)
-            assert run("inspect", "-f", "{{.State.Running}}", container, prefix=client)[0] == "true"
-            run("rm", "-f", container, prefix=client)
+            # A running pipe container accepts an attached start and retains
+            # its current process, including its exit status.
+            container = run("run", "-d", "alpine", "sh", "-ec",
+                            "sleep 3; echo already-running; exit 21", prefix=client)[0]
+            assert run("start", "-a", container, prefix=client, code=21)[0] == "already-running"
+            run("rm", container, prefix=client)
 
             for flag in ("-i", "-ai"):
                 container = create("-i", "alpine", "sh", "-ec",

@@ -195,11 +195,15 @@ pub fn startAttached(a: A, path: Str, attachment: @import("../compat/docker.zig"
     return attachContainer(a, path, .{
         .target = attachment.target,
         .interactive = attachment.interactive,
-        .keys = "",
+        .keys = attachment.keys,
+        .sig_proxy = true,
     }, r, try @import("docker.zig").startAction(a, .{
         .checkpoint = attachment.checkpoint,
         .checkpoint_dir = attachment.checkpoint_dir,
-    }));
+    })) catch |err| {
+        if (err == error.Detached) return 0;
+        return err;
+    };
 }
 
 fn attachContainer(
@@ -219,14 +223,20 @@ fn attachContainer(
         Id: Str,
         Config: Config,
         HostConfig: HostConfig,
+        State: ?struct { Running: bool = false, Paused: bool = false, Restarting: bool = false } = null,
     }, a, data, .{ .ignore_unknown_fields = true });
+    if (start == null) {
+        if (obj.State) |state| {
+            if (!state.Running or state.Paused or state.Restarting) return error.ContainerNotRunning;
+        }
+    }
     try @import("docker.zig").validateName(obj.Id);
     const id = try a.dupe(u8, obj.Id);
     const options = Options{
         .tty = obj.Config.Tty,
         .stdin = obj.Config.OpenStdin and attachment.interactive,
         .detach_keys = attachment.keys,
-        .sig_proxy = attachment.sig_proxy,
+        .sig_proxy = attachment.sig_proxy and !obj.Config.Tty,
         .remove = obj.HostConfig.AutoRemove,
     };
     return options.foreground(a, path, id, r, start);
@@ -235,7 +245,9 @@ fn attachContainer(
 pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *client.Response, metadata: @import("../compat/docker.zig").ProcessMetadata) !u8 {
     var o = Options{};
     o.opts.env = metadata.environment;
-    o.opts.detach_keys = metadata.exec_detach_keys;
+    o.opts.detach_keys = metadata.detach_keys;
+    o.detach_keys = metadata.detach_keys;
+    o.sig_proxy = metadata.run_sig_proxy;
     o.labels = metadata.labels;
     const exec = eq(u8, args[0], "exec");
     const create = eq(u8, args[0], "create");
@@ -327,16 +339,23 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
         o.stdin = selected.stdin;
         o.stdout = selected.stdout;
         o.stderr = selected.stderr;
-        return o.foreground(a, path, &id, r, "/start");
+        return o.foreground(a, path, &id, r, "/start") catch |err| {
+            if (err == error.Detached) return 0;
+            return err;
+        };
     }
-    if (!create) _ = c.close(try r.post(path, &id, "/start", "", 204));
+    if (!create) {
+        const proxy = if (o.sig_proxy) try @import("signal_proxy.zig").init(a, path, &id) else null;
+        defer if (proxy) |p| p.deinit();
+        _ = c.close(try r.post(path, &id, "/start", "", 204));
+    }
     try client.writeAll(1, try fmt(a, "{s}\n", .{&id}));
     return 0;
 }
 
 pub fn foreground(o: Options, a: A, path: Str, id: Str, r: *client.Response, start: ?Str) !u8 {
     const prefix = try fmt(a, "/containers/{s}", .{id});
-    const proxy = if (o.sig_proxy and !o.tty)
+    const proxy = if (o.sig_proxy)
         try @import("signal_proxy.zig").init(a, path, id)
     else
         null;

@@ -25,7 +25,8 @@ start_attachment: ?StartAttachment = null,
 attachment: ?Attachment = null,
 cidfile: Str = "",
 quiet_pull: bool = false,
-exec_detach_keys: Str = "",
+detach_keys: Str = "",
+run_sig_proxy: bool = true,
 
 pub const Attachment = struct {
     target: Str,
@@ -37,6 +38,7 @@ pub const Attachment = struct {
 pub const StartAttachment = struct {
     target: Str,
     interactive: bool,
+    keys: Str,
     checkpoint: Str,
     checkpoint_dir: Str,
 };
@@ -67,7 +69,8 @@ pub const ProcessMetadata = struct {
     restart_policy: RestartPolicy,
     cidfile: Str,
     quiet_pull: bool = false,
-    exec_detach_keys: Str,
+    detach_keys: Str,
+    run_sig_proxy: bool,
 };
 
 pub fn resolveMetadata(self: Invocation, arena: std.mem.Allocator, env: std.process.Environ) !ProcessMetadata {
@@ -80,7 +83,8 @@ pub fn resolveMetadata(self: Invocation, arena: std.mem.Allocator, env: std.proc
         .restart_policy = self.restart_policy,
         .cidfile = self.cidfile,
         .quiet_pull = self.quiet_pull,
-        .exec_detach_keys = self.exec_detach_keys,
+        .detach_keys = self.detach_keys,
+        .run_sig_proxy = self.run_sig_proxy,
     };
 }
 
@@ -101,7 +105,8 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
     var pull_index: ?usize = null;
     var cidfile: Str = "";
     var quiet_pull = false;
-    var exec_keys: Str = "";
+    var process_keys: Str = "";
+    var run_sig_proxy = true;
     var environment: kv.Input = .{};
     var labels: kv.Input = .{};
     var annotations: std.json.ObjectMap = .empty;
@@ -124,8 +129,12 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
                 try appendHost(arena, &extra_hosts, token.value);
                 continue;
             }
-            if (target == .exec and id == .@"detach-keys") {
-                exec_keys = token.value;
+            if ((target == .exec or target == .run) and id == .@"detach-keys") {
+                process_keys = token.value;
+                continue;
+            }
+            if (target == .run and id == .@"sig-proxy") {
+                run_sig_proxy = std.mem.eql(u8, token.value, "true");
                 continue;
             }
             if (id == .quiet and (target == .run or target == .create)) {
@@ -186,8 +195,9 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
         .restart_policy = restart_policy,
         .cidfile = cidfile,
         .quiet_pull = quiet_pull,
-        .exec_detach_keys = if (target == .exec)
-            try @import("../runtime/detach_keys.zig").parse(arena, exec_keys)
+        .run_sig_proxy = run_sig_proxy,
+        .detach_keys = if (target == .exec or target == .run)
+            try @import("../runtime/detach_keys.zig").parse(arena, process_keys)
         else
             "",
         .start_attachment = try startAttachment(arena, target, argv.items[1..]),
@@ -277,11 +287,13 @@ fn startAttachment(arena: std.mem.Allocator, target: schema.Command, args: Args)
     const interactive = options.interactive orelse false;
     const checkpoint = options.checkpoint orelse "";
     if (checkpoint.len != 0 and names.items.len != 1) return error.ExpectedContainer;
+    const keys = try @import("../runtime/detach_keys.zig").parse(arena, options.@"detach-keys" orelse "");
     if (!interactive and !(options.attach orelse false)) return null;
     if (names.items.len != 1) return error.ExpectedContainer;
     return .{
         .target = names.items[0],
         .interactive = interactive,
+        .keys = keys,
         .checkpoint = checkpoint,
         .checkpoint_dir = options.@"checkpoint-dir" orelse "",
     };
@@ -610,7 +622,9 @@ test "Docker attach keys use the final flag and remain scoped to attach" {
         "attach", "--detach-keys=a,", "demo",
     }));
     try t.expectError(error.ExpectedContainer, parse(a, &.{ "attach", "one", "two" }));
-    try t.expectError(error.NotYetSupported, parse(a, &.{ "run", "--detach-keys=a", "alpine" }));
+    try t.expectEqualStrings("a", (try parse(a, &.{ "run", "--detach-keys=a", "alpine" })).detach_keys);
+    try t.expectEqualStrings("\x01", (try parse(a, &.{ "container", "start", "-ai", "--detach-keys=ctrl-a", "demo" })).start_attachment.?.keys);
+    try t.expectError(error.InvalidDetachKeys, parse(a, &.{ "start", "--detach-keys=a,", "demo" }));
 }
 
 test "Docker attach signal proxy defaults on and the final boolean wins" {
@@ -635,10 +649,11 @@ test "Docker attach signal proxy defaults on and the final boolean wins" {
         "attach", "--sig-proxy=false", "demo", "--sig-proxy=true",
     })).attachment.?.sig_proxy);
     try t.expectError(error.Usage, parse(a, &.{ "attach", "--sig-proxy=invalid", "demo" }));
-    try t.expectError(error.NotYetSupported, parse(a, &.{ "run", "--sig-proxy", "alpine" }));
-    try t.expectError(error.NotYetSupported, parse(a, &.{
-        "run", "--sig-proxy=false", "alpine",
-    }));
+    try t.expect((try parse(a, &.{ "run", "alpine" })).run_sig_proxy);
+    try t.expect((try parse(a, &.{ "run", "--sig-proxy", "alpine" })).run_sig_proxy);
+    try t.expect(!(try parse(a, &.{
+        "container", "run", "--sig-proxy=false", "alpine",
+    })).run_sig_proxy);
 }
 
 // The path belongs to the client and must never be forwarded as process argv.
@@ -738,14 +753,14 @@ test "Docker exec detach keys use the final option and preserve command argument
         "container", "exec", "--detach-keys=invalid", "-it", "--detach-keys", "ctrl-a,b",
         "app",       "echo", "--detach-keys=guest",
     });
-    try t.expectEqualStrings("\x01b", result.exec_detach_keys);
+    try t.expectEqualStrings("\x01b", result.detach_keys);
     const expected: Args = &.{
         "exec", "--interactive", "--tty", "app", "echo", "--detach-keys=guest",
     };
     try t.expectEqual(expected.len, result.args.len);
     for (expected, result.args) |left, right| try t.expectEqualStrings(left, right);
     const defaults = try parse(a, &.{ "exec", "--detach-keys=", "app", "echo" });
-    try t.expectEqualStrings("\x10\x11", defaults.exec_detach_keys);
+    try t.expectEqualStrings("\x10\x11", defaults.detach_keys);
     try t.expectError(error.InvalidDetachKeys, parse(a, &.{
         "exec", "--detach-keys=a,", "app", "echo",
     }));
