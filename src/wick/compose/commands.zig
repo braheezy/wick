@@ -37,6 +37,9 @@ pub const Options = struct {
     directory: Str = "",
     user: Str = "",
     no_tty: bool = false,
+    no_tty_set: bool = false,
+    tty_override: ?bool = null,
+    interactive_set: bool = false,
     interactive: bool = true,
     detach: bool = false,
     privileged: bool = false,
@@ -187,11 +190,19 @@ pub const Options = struct {
                 .privileged => self.privileged = eq(value, "true"),
                 .quiet, .@"quiet-build", .@"quiet-pull" => self.setQuiet(flag, value),
                 .@"dry-run" => self.dry = eq(value, "true"),
-                .@"no-tty" => self.no_tty = true,
+                .@"no-tty" => {
+                    self.no_tty = eq(value, "true");
+                    self.no_tty_set = true;
+                },
                 // Compose v5.8.1 cmd/compose/exec.go registers hidden tty
                 // independently of noTty and never reads its value.
-                .tty => {},
-                .interactive => self.interactive = eq(value, "true"),
+                .tty => if (op == .run) {
+                    self.tty_override = eq(value, "true");
+                },
+                .interactive => {
+                    self.interactive = eq(value, "true");
+                    self.interactive_set = true;
+                },
                 .user => try self.setUser(op, value),
                 .entrypoint => {
                     self.entrypoint = try @import("command.zig").normalize(arena, .{ .string = value });
@@ -219,6 +230,8 @@ pub const Options = struct {
         target: Str,
         args: []const [:0]const u8,
     ) !void {
+        if (op == .run and self.no_tty_set and self.tty_override != null)
+            return error.ConflictingTerminalFlags;
         if (op == .run and !self.dry and !self.remove and !self.detach) return error.Usage;
         if (op == .exec and args.len == 0) return error.Usage;
         if (self.labels.count() != 0) try @import("../container/labels.zig").validate(self.labels);
@@ -304,11 +317,22 @@ pub const Options = struct {
         }
     }
 
+    // Compose v5.8.1 cmd/compose/{run,exec}.go. Run has a stdin fallback
+    // only when neither terminal nor interactive flags were explicit.
+    pub fn terminal(self: Options, op: plan.Command) bool {
+        if (self.tty_override) |enabled| return enabled;
+        if (self.no_tty_set) return !self.no_tty;
+        if (op == .run and !self.interactive_set and std.c.isatty(0) != 1) return false;
+        return std.c.isatty(1) == 1;
+    }
+
     pub fn override(self: Options, arena: Allocator, services: Map) !void {
         const service = &services.getPtr(self.target.?).?.object;
         try self.overrideCapabilities(arena, service);
         // Compose v5.8.1 run overrides the service stdin_open setting.
         try service.put(arena, "stdin_open", .{ .bool = self.interactive });
+        const tty = self.terminal(.run);
+        try service.put(arena, "tty", .{ .bool = tty });
         // Compose v5.8.1 cmd/compose/run.go replaces service ports with
         // explicit --publish mappings. -P retains the service bindings.
         if (self.published_ports) |ports| {

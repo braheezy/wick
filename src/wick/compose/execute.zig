@@ -94,7 +94,15 @@ pub fn run(
     try options.scales.apply(arena, services);
     try startup_pull.apply(arena, services, options.commands.pull_policy);
     const temporary = if (options.command == .run) options.commands.target else null;
-    if (temporary != null) try options.commands.override(arena, services);
+    if (temporary != null) {
+        if (!options.dry) {
+            try @import("../runtime/terminal.zig").validateInput(
+                options.commands.terminal(.run),
+                options.commands.interactive,
+            );
+        }
+        try options.commands.override(arena, services);
+    }
     var storage: [wire.query_max]u8 = undefined;
     var query = std.Io.Writer.fixed(&storage);
     const startup = options.command == .up or options.command == .plan or options.command == .run;
@@ -152,6 +160,7 @@ pub fn run(
                 .key = key,
                 .detach = options.commands.detach,
                 .interactive = options.commands.interactive,
+                .tty = options.commands.terminal(.run),
             }, out);
         } else if (options.foreground) {
             try foreground(arena, steps, &engine, limits, &entries, options);
@@ -207,7 +216,7 @@ const Cleanup = struct {
     }
 };
 
-const OneOff = struct { key: Str, detach: bool, interactive: bool };
+const OneOff = struct { key: Str, detach: bool, interactive: bool, tty: bool };
 
 fn runOneOff(
     arena: std.mem.Allocator,
@@ -233,7 +242,7 @@ fn runOneOff(
         return 0;
     }
     defer anonymous.cleanup(engine, request.mounts_list);
-    return @import("stream.zig").run(arena, engine.path, &engine.response, request, options.interactive);
+    return @import("stream.zig").run(arena, engine.path, &engine.response, request, .{ .stdin = options.interactive, .tty = options.tty });
 }
 
 // A detached run returns the full Engine ID after startup succeeds. On a

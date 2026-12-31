@@ -141,7 +141,7 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
                 continue;
             }
             if (id == .rm) auto_remove = true;
-            if (id == .tty) tty = true;
+            if (id == .tty) tty = std.mem.eql(u8, token.value, "true");
             if (id == .pull and (target == .run or target == .create)) {
                 if (pull_index) |index| {
                     argv.items[index] = token.value;
@@ -535,6 +535,10 @@ test "Docker restart policy uses the final flag and validates before engine star
     try t.expectError(error.InvalidRestartPolicy, parse(a, &.{ "run", "--restart=always:2", "alpine" }));
     try t.expectError(error.RestartRequiresPersistentContainer, parse(a, &.{ "run", "--rm", "--restart=always", "alpine" }));
     try t.expectError(error.RestartRequiresPersistentContainer, parse(a, &.{ "create", "-t", "--restart=unless-stopped", "alpine" }));
+    const no_terminal = try parse(a, &.{
+        "create", "-t", "--tty=false", "--restart=unless-stopped", "alpine",
+    });
+    try t.expectEqual(RestartPolicy{ .mode = .@"unless-stopped" }, no_terminal.restart_policy);
 }
 
 test "Docker start attachment flags require one target across aliases" {

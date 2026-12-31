@@ -53,8 +53,12 @@ fn publish(o: *Options, a: A, value: Str) !void {
 fn flag(o: *Options, key: Str, exec: bool) bool {
     if (eq(u8, key, "--tty")) {
         o.tty = true;
+    } else if (eq(u8, key, "--tty=false")) {
+        o.tty = false;
     } else if (eq(u8, key, "--interactive")) {
         o.stdin = true;
+    } else if (eq(u8, key, "--interactive=false")) {
+        o.stdin = false;
     } else if (eq(u8, key, "--detach")) {
         o.detach = true;
     } else if (eq(u8, key, "--detach=false")) {
@@ -264,11 +268,6 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
         };
     }
     if (o.name.len != 0) try @import("docker.zig").validateName(o.name);
-    if (o.tty) {
-        for (o.opts.env.items) |entry| {
-            if (eq(u8, std.mem.sliceTo(entry, '='), "TERM")) break;
-        } else try o.opts.env.append(a, "TERM=xterm");
-    }
     _ = try Limits.parse(o.resources);
     const route = if (o.name.len == 0) "/create" else try fmt(a, "/create?name={s}", .{o.name});
     var selected: CreateStreams = metadata.create_streams orelse .{
@@ -276,6 +275,7 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
         .stderr = !o.detach,
     };
     selected.stdin = selected.stdin or (o.stdin and !o.detach);
+    if (!create and !o.detach) try Terminal.validateInput(o.tty, selected.stdin);
     const body = try std.json.Stringify.valueAlloc(a, .{
         .NetworkingConfig = try o.networking(a),
         .Image = target,

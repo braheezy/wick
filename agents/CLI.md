@@ -708,3 +708,17 @@ Compose images fixture checks exported build IDs and quiet startup builds
 against a disposable runtime. The Compose run interactive, ps dry-run,
 copy archive and offline CLI fixtures cover the remaining quiet output
 and argument boundaries.
+
+## Terminal allocation flags
+
+Docker create, exec and run share explicit `-t` / `--tty` and
+`-i` / `--interactive` booleans, including false overrides. Both
+container command aliases route to the same execution paths. Attached
+TTY input on run and exec requires a terminal before creating resources.
+Detached Docker requests and create can specify TTY without attached input.
+The managed engine supplies `TERM=xterm` for TTY launches unless image or
+request environment settings override or remove it. Run and Compose run
+retain their existing detach-key limitations.
+Compose run and exec follow their distinct v5.8.1 terminal defaults and
+legacy no-TTY spellings (see [Compose commands](COMPOSE.md#inspection-and-one-off-commands)).
+Docker service create/update TTY options belong to unsupported Swarm routes.

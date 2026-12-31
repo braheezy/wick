@@ -536,6 +536,7 @@ fn stage(ctx: *Create, a: std.mem.Allocator) !Progress {
             .probe = value.Healthcheck,
             .resolved = if (self.pool != null) &detached.probe else null,
             .env = value.Env orelse &.{},
+            .tty = value.Tty,
             .entrypoint = value.Entrypoint,
             .read_only_root = detached.read_only_root,
             .private_tmp = detached.private_tmp,

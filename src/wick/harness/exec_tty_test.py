@@ -1,5 +1,6 @@
 """Exercise Docker and Compose exec on an actual host terminal, isolated from the user."""
 import fcntl
+import json
 import struct
 import os
 from pathlib import Path
@@ -85,9 +86,39 @@ services:
         session(*stack, "exec", *args, "web", "sh", "-c", script)
         session(*stack, "exec", "--tty=false", *args, "web", "sh", "-c", script)
         session(wick, "run", "--rm", "-it", *args, "busybox:1.37", "sh", "-c", script)
+        session(*stack, "run", "--rm", "-t", *args, "web", "sh", "-c", script)
+        session(*stack, "run", "--rm", "--tty", *args, "web", "sh", "-c", script)
+        session(*stack, "run", "--rm", *args, "web", "sh", "-c", script)
         assert run(wick, "exec", "-t", "terminal-web-1", "sh", "-c", "test -t 1 && echo tty") == b"tty\r\n"
         for flags in (("-T",), ("--tty",), ("-T", "-t")):
             assert run(*stack, "exec", *flags, "web", "sh", "-c", "test ! -t 1 && echo pipe") == b"pipe\n"
+        for flags in (("-t",), ("--tty",), ("-t=false", "--tty")):
+            for command in (("create",), ("container", "create")):
+                container = run(wick, *command, *flags, "busybox:1.37", "sh", "-c",
+                                "test -t 1 && test -t 2 && echo tty").decode().strip()
+                try:
+                    config = json.loads(run(wick, "inspect", container))[0]["Config"]
+                    assert config["Tty"] and not config["OpenStdin"], config
+                    run(wick, "start", container)
+                    assert run(wick, "wait", container) == b"0\n"
+                    assert run(wick, "logs", container) == b"tty\r\n"
+                finally:
+                    run(wick, "rm", "-f", container)
+            for command in (("run",), ("container", "run")):
+                assert run(wick, *command, "--rm", *flags, "busybox:1.37", "sh", "-c",
+                           "test -t 1 && echo tty") == b"tty\r\n"
+        for flags in (("-t=false",), ("--tty=false",), ("-T",)):
+            assert run(*stack, "run", "--rm", *flags, "web", "sh", "-c",
+                       "test ! -t 1 && echo pipe") == b"pipe\n"
+        container = run(*stack, "run", "-d", "-t", "-i=false", "web", "sh", "-c",
+                        "test -t 1 && echo tty").decode().strip()
+        try:
+            config = json.loads(run(wick, "inspect", container))[0]["Config"]
+            assert config["Tty"] and not config["OpenStdin"], config
+            assert run(wick, "wait", container) == b"0\n"
+            assert run(wick, "logs", container) == b"tty\r\n"
+        finally:
+            run(wick, "rm", "-f", container)
         run(*stack, "down")
     except Exception:
         print(run(wick, "engine", "logs")[-600:])

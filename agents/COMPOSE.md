@@ -928,11 +928,12 @@ ExecInspect, ContainerAttach and ContainerWait.
   Interrupting the reader leaves the services running. The disposable socket
   regression is `src/wick/harness/compose_logs_until_test.py`. The runtime
   cutoff regression is `src/wick/harness/compose_logs_since_test.py`.
-- `exec` selects replica 1 unless given `--index N`. When stdin and stdout
-  are terminals, Wick resolves the container and shares the Zig terminal path
+- `exec` selects replica 1 unless given `--index N`. When stdout is a terminal,
+  Wick resolves the container and shares the Zig terminal path
   with `wick exec -it` for raw mode, resize and restoration.
-  Use `-T` or `--no-TTY` to force native pipe streaming. Redirecting either
-  stream also selects pipes. The hidden `--tty` (`-t`) flag is accepted
+  Use `-T` or `--no-TTY` to force native pipe streaming. Redirecting stdout selects pipes unless
+  `--no-tty=false` requests a terminal. Attached interactive TTY input
+  requires a host terminal. The hidden `--tty` (`-t`) flag is accepted
   with either boolean value and has no effect, matching Compose v5.8.1
   `cmd/compose/exec.go`. Input is attached by default. Use
   `--interactive=false` (or `-i=false`) to disable forwarding client stdin
@@ -949,6 +950,16 @@ ExecInspect, ContainerAttach and ContainerWait.
   `compose_exec_dry_run_test.py`.
   Run `python3 -B src/wick/harness/compose_exec_detach_test.py PATH_TO_WICK`
   to check detached execution, replica selection and cleanup.
+- `run -t` and `run --tty` explicitly allocate a terminal. With no
+  explicit flags, Compose selects a terminal from stdout and falls back
+  to pipes for redirected stdin. `-T` or `--no-tty` disables allocation,
+  including the legacy `--no-TTY` spelling. Explicit false values reverse
+  the corresponding option. Mixing `--tty` and `--no-tty` is rejected.
+  Interactive terminal input requires a host terminal, including detached
+  run requests. Use `-i=false` for output-only TTYs. Foreground terminal
+  runs share raw streaming, termios restoration and resize handling with
+  Docker run. TTY output is merged. The Compose service YAML `tty` field
+  remains unsupported.
 - `run --rm` creates one temporary container on the service network with
   its own generated DNS alias. It inherits the service environment, mounts,
   secrets and entrypoint. Arguments replace the command. Use `-u USER[:GROUP]`

@@ -75,6 +75,22 @@ def socket_fixture(wick, home):
                         body = requests[-1]
                         assert tuple(body.get(field, False) for field in FIELDS) == expected, body
                         assert body["Cmd"] == list(GUEST[1:]), body
+                    for flags, tty in ((("-t",), True), (("--tty",), True),
+                                       (("--tty=false",), False), (("-t=false",), False),
+                                       (("-t", "--tty=false"), False),
+                                       (("--tty=false", "-t"), True)):
+                        before = len(requests)
+                        result = subprocess.run([client, *command, "--pull=never", *flags,
+                                                 "-i=false", *GUEST], env=env,
+                                                capture_output=True, text=True, timeout=10)
+                        assert result.returncode == 0, result
+                        assert len(requests) == before + 1
+                        assert requests[-1]["Tty"] is tty, requests[-1]
+                        assert not requests[-1]["OpenStdin"]
+                    result = subprocess.run([client, *command, "--pull=never", "-it", *GUEST],
+                                            env=env, capture_output=True, text=True, timeout=10)
+                    assert result.returncode == 0, result
+                    assert requests[-1]["Tty"] and requests[-1]["OpenStdin"], requests[-1]
                     for flags in (("--attach=",), ("-a", "invalid"), ("-a", "stdout,stderr"),
                                   ("-a", " stdout"), ("-a", "stdout", "-a", "bad")):
                         before = len(requests)

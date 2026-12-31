@@ -137,6 +137,7 @@ pub const Overrides = struct {
     private_tmp: bool = false,
     cmd: []const Str,
     env: []const Str = &.{},
+    tty: bool = false,
     entrypoint: ?[]const Str = null,
     clear_cmd: bool = false,
 };
@@ -189,7 +190,7 @@ pub const Builder = struct {
         const entry = entrypoint orelse &.{};
         const args = cmd orelse &.{};
         var env_storage: [Environment.count_max]Str = undefined;
-        const env = try mergeEnv(&env_storage, defaults.Env orelse &.{}, override.env);
+        const env = try launchEnvironment(&env_storage, defaults.Env orelse &.{}, override);
         for (entry) |arg| if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidArguments;
         for (args) |arg| if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidArguments;
         const user = if (override.user.len == 0) defaults.User else override.user;
@@ -341,6 +342,27 @@ pub fn inflateLayer(compressed: Str, expected: Str, limit: usize, output: ?Desti
     if (pending.len != 0 or stream.avail_in != 0 or total == 0) return error.InvalidGzip;
     if (!std.mem.eql(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower), expected)) return error.DiffMismatch;
     return total;
+}
+
+// Moby v28.5.1 container/container.go CreateDaemonEnvironment adds TERM
+// for TTYs before applying configured image and request environment values.
+fn launchEnvironment(
+    buffer: *[Environment.count_max]Str,
+    base: []const Str,
+    override: Overrides,
+) ![]const Str {
+    const merged = try mergeEnv(buffer, base, override.env);
+    if (!override.tty) return merged;
+    for (merged) |entry| {
+        if (std.mem.eql(u8, std.mem.sliceTo(entry, '='), "TERM")) return merged;
+    }
+    // An explicit bare TERM removes the daemon default as well.
+    for (override.env) |entry| {
+        if (std.mem.eql(u8, entry, "TERM")) return merged;
+    }
+    if (merged.len == buffer.len) return error.InvalidEnvironment;
+    buffer[merged.len] = "TERM=xterm";
+    return buffer[0 .. merged.len + 1];
 }
 
 pub fn mergeEnv(buffer: *[Environment.count_max]Str, base: []const Str, overrides: []const Str) ![]const Str {
@@ -528,4 +550,28 @@ test "inspect metadata captures resolved defaults, environment, directory and en
     defer root_settings.deinit();
     try t.expectEqualStrings("/", root_settings.value.cwd);
     try t.expect(!root_settings.value.image_workdir);
+}
+
+test "terminal default respects image and request environment" {
+    const t = std.testing;
+    // SAFETY: launchEnvironment returns only initialized entries.
+    var buffer: [Environment.count_max]Str = undefined;
+    const defaults = try launchEnvironment(&buffer, &.{}, .{ .cmd = &.{}, .tty = true });
+    try t.expectEqualStrings("TERM=xterm", defaults[0]);
+    const image = try launchEnvironment(&buffer, &.{"TERM=vt100"}, .{ .cmd = &.{}, .tty = true });
+    try t.expectEqualStrings("TERM=vt100", image[0]);
+    const requested = try launchEnvironment(&buffer, &.{"TERM=vt100"}, .{
+        .cmd = &.{},
+        .tty = true,
+        .env = &.{"TERM="},
+    });
+    try t.expectEqualStrings("TERM=", requested[0]);
+    const removed = try launchEnvironment(&buffer, &.{"TERM=vt100"}, .{
+        .cmd = &.{},
+        .tty = true,
+        .env = &.{"TERM"},
+    });
+    try t.expectEqual(@as(usize, 0), removed.len);
+    const pipe = try launchEnvironment(&buffer, &.{}, .{ .cmd = &.{} });
+    try t.expectEqual(@as(usize, 0), pipe.len);
 }

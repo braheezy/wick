@@ -87,6 +87,41 @@ def socket_checks(wick, home, listener):
     escape(['exec', '-it', '--detach-keys='], b'\x10', b'x', b'\x11')
     escape(['container', 'exec', '-it'], b'\x10', b'x', b'\x11')
 
+    for command in (["exec"], ["container", "exec"]):
+        for flags, tty in ((["-t"], True), (["--tty"], True), (["-t=false"], False),
+                           (["--tty=false"], False), (["-t", "--tty=false"], False),
+                           (["--tty=false", "-t"], True)):
+            with subprocess.Popen([wick, *command, *flags, "-i=false", "demo", "echo"],
+                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                body = request(listener, "POST", CREATE, b"201 Created",
+                               json.dumps(dict(Id=ID)).encode())
+                assert body["Tty"] is tty and not body["AttachStdin"], body
+                stream, start = request(listener, "POST", PREFIX + "/start",
+                                        b"101 UPGRADED", hold=True)
+                with stream:
+                    assert start.get("Tty", False) is tty
+                    stream.sendall(b"ok\r\n" if tty else struct.pack(">B3xI", 1, 3) + b"ok\n")
+                request(listener, "GET", PREFIX + "/json", b"200 OK",
+                        b'{"Running":false,"ExitCode":7}')
+                assert child.communicate(timeout=5) == (b"ok\r\n" if tty else b"ok\n", b"")
+                assert child.returncode == 7
+        for flags, tty in ((["-dit"], True), (["-di", "--tty"], True),
+                           (["-dit", "--tty=false"], False)):
+            with subprocess.Popen([wick, *command, *flags, "demo", "echo"],
+                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                body = request(listener, "POST", CREATE, b"201 Created",
+                               json.dumps(dict(Id=ID)).encode())
+                assert body["Tty"] is tty and not body["AttachStdin"], body
+                assert not body["AttachStdout"] and not body["AttachStderr"], body
+                start = request(listener, "POST", PREFIX + "/start", b"200 OK")
+                assert start["Detach"] and start["Tty"] is tty
+                assert child.communicate(timeout=5) == (b"", b"")
+                assert child.returncode == 0
+        rejected = subprocess.run([wick, *command, "-it", "demo", "echo"], env=env,
+                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+        assert rejected.returncode != 0
+        assert not select.select([listener], [], [], 0)[0]
+
     # Non-TTY input is literal and the normal exit status is still obtained.
     with subprocess.Popen([wick, 'exec', '-i', '--detach-keys=ctrl-a,b', 'demo', 'cat'],
                           env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

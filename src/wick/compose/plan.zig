@@ -525,13 +525,23 @@ const Config = struct {
     Hostname: Str,
 
     OpenStdin: bool = false,
+    Tty: bool = false,
+    AttachStdin: bool = false,
+    AttachStdout: bool = false,
+    AttachStderr: bool = false,
+    StdinOnce: bool = false,
 
     // Omit defaults so existing project hashes remain stable.
     pub fn jsonStringify(self: @This(), writer: *std.json.Stringify) !void {
         try writer.beginObject();
         inline for (@typeInfo(@This()).@"struct".field_names) |field| {
             const omit = (eq(u8, field, "Hostname") and self.Hostname.len == 0) or
-                (eq(u8, field, "OpenStdin") and !self.OpenStdin);
+                (eq(u8, field, "OpenStdin") and !self.OpenStdin) or
+                (eq(u8, field, "Tty") and !self.Tty) or
+                (eq(u8, field, "AttachStdin") and !self.AttachStdin) or
+                (eq(u8, field, "AttachStdout") and !self.AttachStdout) or
+                (eq(u8, field, "AttachStderr") and !self.AttachStderr) or
+                (eq(u8, field, "StdinOnce") and !self.StdinOnce);
             if (!omit) {
                 try writer.objectField(field);
                 try writer.write(@field(self, field));
@@ -665,6 +675,13 @@ const Template = struct {
             return error.NameInUse;
         result.route = try std.fmt.allocPrint(arena, "/create?name={s}", .{name});
         config.HostConfig.AutoRemove = target.auto_remove;
+        if (alias != null) {
+            // Compose v5.8.1 pkg/compose/create.go getCreateConfigs.
+            config.AttachStdin = config.OpenStdin;
+            config.StdinOnce = config.OpenStdin;
+            config.AttachStdout = true;
+            config.AttachStderr = true;
+        }
         for (result.mounts_list) |entry| {
             if (entry.Source.len != 0) continue;
             const pending = try arena.create(Pending);
@@ -695,8 +712,8 @@ fn processOption(service: Map, key: Str, available: bool, failure: anyerror) !St
     return value.string;
 }
 
-fn openStdin(service: Map) bool {
-    const value = service.get("stdin_open") orelse return false;
+fn enabled(service: Map, key: Str) bool {
+    const value = service.get(key) orelse return false;
     return value.bool;
 }
 
@@ -758,7 +775,8 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
         .Env = env,
         .WorkingDir = cwd,
         .Hostname = hostname(service),
-        .OpenStdin = openStdin(service),
+        .OpenStdin = enabled(service, "stdin_open"),
+        .Tty = enabled(service, "tty"),
         .HostConfig = .{
             .ReadonlyRootfs = service.contains("read_only"),
             .private_tmp = service.contains("tmpfs"),

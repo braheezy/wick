@@ -52,7 +52,7 @@ LIMITS = {
     "cap_add": "Only NET_ADMIN, NET_BIND_SERVICE, SYS_NICE and SYS_TIME.",
     "cap_drop": "Only ALL.",
     "network_mode": "Only host and none.",
-    "stdin_open": "Pipe input only. Compose run overrides this field with --interactive.",
+    "stdin_open": "Service stdin uses pipes. Compose run overrides this field with --interactive and supports CLI terminal allocation.",
     "depends_on": "Optional dependencies and restart propagation are unsupported.",
     "volumes": "Up to eight mounts per container.",
     "user": "Explicit UID zero is rejected.",
@@ -71,7 +71,8 @@ HANDLERS = {
     # command per container. ExecInspect retains bounded exit history.
     # Docker exec detach keys are consumed by the CLI on interactive TTY streams.
     # Compose exec accepts the hidden tty flag without changing terminal selection
-    # (v5.8.1 cmd/compose/exec.go).
+    # (v5.8.1 cmd/compose/exec.go). Compose run uses Tty on its one-off
+    # create request and raw attachment; the service YAML tty field is separate.
     # Native and Compose exec forward the privileged flag. Managed exec grants
     # only the four reviewed capability additions in private PID and network namespaces.
     "engine/Exec.zig": "ExecStart ExecInspect ExecResize",

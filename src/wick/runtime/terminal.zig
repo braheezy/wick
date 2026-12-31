@@ -19,6 +19,10 @@ saved: ?Attributes = null,
 route: Str,
 path: Str,
 
+pub fn validateInput(tty: bool, input: bool) !void {
+    if (tty and input and c.isatty(0) != 1) return error.ExpectedTerminal;
+}
+
 pub fn size() [2]u16 {
     var ws: std.posix.winsize = undefined;
     if (ioctl(1, std.c.T.IOCGWINSZ, &ws) != 0 or ws.row == 0 or ws.col == 0) return .{ 24, 80 };

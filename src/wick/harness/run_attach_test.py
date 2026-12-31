@@ -50,13 +50,18 @@ def socket_fixture(wick, home):
                 self.send_response(101)
                 self.send_header("Connection", "Upgrade")
                 self.send_header("Upgrade", "tcp")
-                self.send_header("Content-Type", "application/vnd.docker.multiplexed-stream")
+                tty = requests[0][1].get("Tty", False)
+                self.send_header("Content-Type", "application/vnd.docker.raw-stream" if tty else
+                                 "application/vnd.docker.multiplexed-stream")
                 self.end_headers()
                 self.close_connection = True
                 assert started.wait(8)
+                if selected.get("stdin") == ["1"]:
+                    self.connection.settimeout(8)
+                    assert self.connection.recv(1) == b""
                 for stream, label, data in ((1, "stdout", b"output\n"), (2, "stderr", b"error\n")):
                     if selected.get(label) == ["1"]:
-                        self.wfile.write(struct.pack(">B3xI", stream, len(data)) + data)
+                        self.wfile.write(data if tty else struct.pack(">B3xI", stream, len(data)) + data)
             elif action == "wait":
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -65,6 +70,8 @@ def socket_fixture(wick, home):
                 self.close_connection = True
                 assert started.wait(8)
                 self.wfile.write(b'{"StatusCode":17}')
+            elif action == "resize":
+                self.reply(200)
             elif action == "start":
                 started.set()
                 self.reply(204)
@@ -100,6 +107,37 @@ def socket_fixture(wick, home):
                         assert query.get("stream") == ["1"], query
                         assert tuple(query.get(key) == ["1"] for key in
                                      ("stdin", "stdout", "stderr")) == expected[:3], query
+                    for flags, tty in ((("-t",), True), (("--tty",), True),
+                                       (("-t=false",), False), (("--tty=false",), False),
+                                       (("-t", "--tty=false"), False),
+                                       (("--tty=false", "-t"), True)):
+                        requests.clear()
+                        started.clear()
+                        result = subprocess.run([client, *command, "--pull=never", *flags,
+                                                 "-i=false", *COMMAND], env=env,
+                                                capture_output=True, text=True, timeout=15)
+                        assert result.returncode == 17, result
+                        assert len(requests) == 2, requests
+                        assert requests[0][1]["Tty"] is tty
+                        assert not requests[0][1]["OpenStdin"]
+                        assert result.stdout == ("output\nerror\n" if tty else "output\n"), result
+                        assert result.stderr == ("" if tty else "error\n"), result
+                    for flags, tty in ((("-dit",), True), (("-di", "--tty"), True),
+                                       (("-dit", "--tty=false"), False)):
+                        requests.clear()
+                        started.clear()
+                        result = subprocess.run([client, *command, "--pull=never", *flags,
+                                                 *COMMAND], env=env, input="",
+                                                capture_output=True, text=True, timeout=10)
+                        assert result.returncode == 0 and result.stdout.strip() == CONTAINER_ID, result
+                        assert len(requests) == 1, requests
+                        body = requests[0][1]
+                        assert body["Tty"] is tty and body["OpenStdin"], body
+                        assert not any(body.get(field, False) for field in FIELDS[:3]), body
+                    requests.clear()
+                    result = subprocess.run([client, *command, "--pull=never", "-it", *COMMAND],
+                                            env=env, input="", capture_output=True, timeout=10)
+                    assert result.returncode != 0 and not requests, result
                     for flags in (("-a", "bad"), ("--attach=",), ("-a", "stdout,stderr"),
                                   ("-d", "-a", "stdout"), ("-a", "stdin", "-d")):
                         requests.clear()

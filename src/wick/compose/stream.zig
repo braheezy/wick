@@ -325,15 +325,14 @@ fn duplexPoll(
     }
 }
 
-extern "c" fn isatty(fd: c_int) c_int;
-
 pub fn exec(arena: Allocator, path: Str, response: *client.Response, id: Str, opts: Options) !u8 {
-    const tty = !opts.no_tty and isatty(0) == 1 and isatty(1) == 1;
+    const tty = opts.terminal(.exec);
     // Compose v5.8.1 cmd/compose/exec.go defaults Interactive to true.
     return execute(arena, path, response, id, opts, opts.interactive, tty, opts.detach);
 }
 
 pub fn execute(arena: Allocator, path: Str, response: *client.Response, id: Str, opts: Options, stdin: bool, tty: bool, detached: bool) !u8 {
+    if (!detached) try Terminal.validateInput(tty, stdin);
     const config = @import("../transport/protocol.zig").ExecConfig{
         .Cmd = opts.argv,
         .User = opts.user,
@@ -386,12 +385,14 @@ fn interrupt(signal: std.posix.SIG) callconv(.c) void {
     _ = c.write(fd, "x", 1);
 }
 
+const AttachedOptions = struct { stdin: bool, tty: bool };
+
 pub fn run(
     arena: Allocator,
     path: Str,
     response: *client.Response,
     req: @import("plan.zig").Request,
-    stdin: bool,
+    options: AttachedOptions,
 ) !u8 {
     const pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
     defer for (pipe) |fd| {
@@ -413,7 +414,7 @@ pub fn run(
     posix.sigaction(.PIPE, &ignore, &old_pipe);
     defer posix.sigaction(.PIPE, &old_pipe, null);
     const id = try client.createLocal(path, req.route, req.body, response);
-    return attached(arena, path, response, &id, pipe[0], stdin) catch |err| {
+    return attached(arena, path, response, &id, pipe[0], options) catch |err| {
         var buf: [128]u8 = undefined;
         const route = try std.fmt.bufPrint(&buf, "/containers/{s}?force=1", .{&id});
         _ = response.request(path, "DELETE", route, 204) catch |failure| {
@@ -431,9 +432,12 @@ fn attached(
     response: *client.Response,
     id: Str,
     cancel: i32,
-    stdin: bool,
+    options: AttachedOptions,
 ) !u8 {
-    const route = if (stdin)
+    const prefix = try std.fmt.allocPrint(arena, "/containers/{s}", .{id});
+    const term = if (options.tty) try Terminal.init(path, prefix, options.stdin) else null;
+    defer if (term) |terminal| terminal.deinit();
+    const route = if (options.stdin)
         "/attach?stream=1&stdin=1&stdout=1&stderr=1"
     else
         "/attach?stream=1&stdout=1&stderr=1";
@@ -447,8 +451,11 @@ fn attached(
     if (interrupted.load(.acquire) != 0) return error.Cancelled;
     const start = try response.post(path, id, "/start", "", 204);
     _ = c.close(start);
-    var decoder: Decoder = .{};
-    try duplexPoll(fd, &decoder, null, stdin, response, "", cancel);
+    if (term) |terminal| terminal.resize(response) catch |err| {
+        if (err != error.RequestRejected) return err;
+    };
+    var decoder: Decoder = .{ .raw = options.tty };
+    try duplexPoll(fd, &decoder, term, options.stdin, response, "", cancel);
     try wait.finish(waiter);
     const result = try std.json.parseFromSliceLeaky(
         struct { StatusCode: u8 },

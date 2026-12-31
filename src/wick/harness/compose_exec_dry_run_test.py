@@ -197,6 +197,12 @@ def exercise(wick, root, server):
             os.close(master)
             os.close(slave)
 
+    for flags in (["-T=false"], ["--no-TTY=false"], ["--no-tty", "-T=false"]):
+        result = subprocess.run([wick, "compose", "-p", "demo", "exec", *flags,
+                                 "-i=false", "--index", "2", "app", "true"],
+                                cwd=root, env=env, capture_output=True, timeout=5)
+        assert (result.returncode, result.stdout, result.stderr) == (23, b"ok\n", b"")
+        assert server.config["Tty"] and not server.config["AttachStdin"]
     for flag in ("--tty", "--tty=false", "-t=false"):
         run(["exec", "-d", flag, "--index", "2", "app", "true"], 0, writes)
         assert not server.config["Tty"]

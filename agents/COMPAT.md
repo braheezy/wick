@@ -46,7 +46,7 @@ Wick handles some forms. The list of restrictions is not exhaustive.
 - `cgroup_parent` — Managed pool cgroupfs paths, up to 96 bytes and four components.
 - `depends_on` — Optional dependencies and restart propagation are unsupported.
 - `network_mode` — Only host and none.
-- `stdin_open` — Pipe input only. Compose run overrides this field with --interactive.
+- `stdin_open` — Service stdin uses pipes. Compose run overrides this field with --interactive and supports CLI terminal allocation.
 - `tmpfs` — Only /tmp without options, limited to 16 MiB per container.
 - `user` — Explicit UID zero is rejected.
 - `volumes` — Up to eight mounts per container.
@@ -235,15 +235,15 @@ None
 </details>
 
 <details>
-<summary>run — 24 of 27 flags accepted</summary>
+<summary>run — 25 of 27 flags accepted</summary>
 
 **Accepted**
 
-`--build`, `--cap-add`, `--cap-drop`, `--detach`, `--dry-run`, `--entrypoint`, `--env`, `--env-from-file`, `--interactive`, `--label`, `--name`, `--no-deps`, `--no-recreate`, `--no-tty`, `--publish`, `--pull`, `--quiet`, `--quiet-build`, `--quiet-pull`, `--rm`, `--service-ports`, `--user`, `--volume`, `--workdir`
+`--build`, `--cap-add`, `--cap-drop`, `--detach`, `--dry-run`, `--entrypoint`, `--env`, `--env-from-file`, `--interactive`, `--label`, `--name`, `--no-deps`, `--no-recreate`, `--no-tty`, `--publish`, `--pull`, `--quiet`, `--quiet-build`, `--quiet-pull`, `--rm`, `--service-ports`, `--tty`, `--user`, `--volume`, `--workdir`
 
 **Unsupported**
 
-`--remove-orphans`, `--tty`, `--use-aliases`
+`--remove-orphans`, `--use-aliases`
 
 </details>
 

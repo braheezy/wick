@@ -1,7 +1,9 @@
 """Exercise Compose run stdin, EOF and cancellation on a disposable Engine socket."""
+import fcntl
 import json
 import os
 from pathlib import Path
+import pty
 import select
 import signal
 import socket
@@ -9,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import termios
 
 
 IDENTITY = "a" * 64
@@ -42,7 +45,8 @@ def frame(channel, payload):
 
 
 def exercise(wick, root, listener, options, interactive, detached=False, cancel=False,
-             progress=None, dependency=False, quiet=False, missing=False, quiet_pull=False):
+             progress=None, dependency=False, quiet=False, missing=False, quiet_pull=False,
+             tty=False, terminal_flags=("-T",)):
     env = dict(HOME=str(root), PATH=os.environ["PATH"], DOCKER_HOST=f"unix://{root}/sock")
     # A file avoids blocking the test driver while the CLI waits for create/start.
     with tempfile.TemporaryFile() as input_file:
@@ -51,7 +55,7 @@ def exercise(wick, root, listener, options, interactive, detached=False, cancel=
         args = [wick, "compose", "-p", "wire"]
         if progress:
             args += ["--progress", progress]
-        args += ["run", "--rm", "-T", *options, "app", "echo", "--interactive=false", "--quiet"]
+        args += ["run", "--rm", *terminal_flags, *options, "app", "echo", "--interactive=false", "--quiet"]
         with subprocess.Popen(args, cwd=root, env=env, stdin=input_file,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             try:
@@ -76,6 +80,10 @@ def exercise(wick, root, listener, options, interactive, detached=False, cancel=
                 conn, body = request(listener, "POST", "/v1.52/containers/create?name=wire-run-")
                 create = json.loads(body)
                 assert create.get("OpenStdin", False) == interactive, create
+                assert create.get("Tty", False) == tty, create
+                assert create.get("AttachStdin", False) == interactive, create
+                assert create.get("StdinOnce", False) == interactive, create
+                assert create["AttachStdout"] and create["AttachStderr"], create
                 assert create["Cmd"] == ["echo", "--interactive=false", "--quiet"]
                 assert create["HostConfig"]["AutoRemove"]
                 reply(conn, "201 Created", json.dumps({"Id": IDENTITY}).encode())
@@ -94,12 +102,18 @@ def exercise(wick, root, listener, options, interactive, detached=False, cancel=
                             waiter.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
                             conn, _ = request(listener, "POST", PREFIX + "/start")
                             reply(conn, "204 No Content")
+                            if tty:
+                                conn, _ = request(listener, "POST", PREFIX + "/resize?h=24&w=80")
+                                reply(conn, "200 OK")
                             if cancel:
                                 proc.send_signal(signal.SIGTERM)
                                 conn, _ = request(listener, "DELETE", PREFIX + "?force=1")
                                 reply(conn, "204 No Content")
                             else:
-                                attach.sendall(frame(1, b"ready\n") + frame(2, b"warning\n"))
+                                if tty:
+                                    attach.sendall(b"ready\nwarning\n")
+                                else:
+                                    attach.sendall(frame(1, b"ready\n") + frame(2, b"warning\n"))
                                 if interactive:
                                     received = bytearray()
                                     while (chunk := attach.recv(32768)):
@@ -119,7 +133,10 @@ def exercise(wick, root, listener, options, interactive, detached=False, cancel=
                         if missing and not quiet_pull and not quiet:
                             assert stdout.startswith(b"pull "), stdout
                             expected = stdout.splitlines(keepends=True)[0] + expected
-                        assert (stdout, stderr) == (expected, b"warning\n"), (stdout, stderr)
+                        if tty:
+                            assert (stdout, stderr) == (expected + b"warning\n", b"")
+                        else:
+                            assert (stdout, stderr) == (expected, b"warning\n"), (stdout, stderr)
                 assert not select.select([listener], [], [], 0)[0]
             except socket.timeout:
                 if proc.poll() is not None:
@@ -129,6 +146,62 @@ def exercise(wick, root, listener, options, interactive, detached=False, cancel=
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait()
+
+
+def terminal_session(wick, root, listener):
+    env = dict(HOME=str(root), PATH=os.environ["PATH"], DOCKER_HOST=f"unix://{root}/sock")
+    master, slave = pty.openpty()
+    saved = termios.tcgetattr(slave)
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 31, 97, 0, 0))
+    proc = subprocess.Popen([wick, "compose", "-p", "wire", "run", "--rm", "-q",
+                             "app", "sh"], cwd=root, env=env, stdin=slave, stdout=slave,
+                            stderr=subprocess.PIPE)
+    try:
+        conn, _ = request(listener, "GET", "/v1.52/wick/compose/v1?images=busybox")
+        reply(conn, "200 OK", json.dumps(dict(capacity=32, containers=[],
+              images=[dict(name="busybox", digest="sha256:" + "b" * 64)],
+              volumes=False, publish=False, export_path=None, writable=False)).encode())
+        conn, body = request(listener, "POST", "/v1.52/containers/create?name=wire-run-")
+        create = json.loads(body)
+        assert create["Tty"] and create["OpenStdin"] and create["AttachStdin"], create
+        reply(conn, "201 Created", json.dumps({"Id": IDENTITY}).encode())
+        attach, _ = request(listener, "POST", PREFIX + "/attach?stream=1&stdin=1&stdout=1&stderr=1")
+        with attach:
+            attach.sendall(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+            waiter, _ = request(listener, "POST", PREFIX + "/wait?condition=removed")
+            with waiter:
+                waiter.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                conn, _ = request(listener, "POST", PREFIX + "/start")
+                reply(conn, "204 No Content")
+                conn, _ = request(listener, "POST", PREFIX + "/resize?h=31&w=97")
+                reply(conn, "200 OK")
+                assert termios.tcgetattr(slave) != saved
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 43, 125, 0, 0))
+                proc.send_signal(signal.SIGWINCH)
+                conn, _ = request(listener, "POST", PREFIX + "/resize?h=43&w=125")
+                reply(conn, "200 OK")
+                os.write(master, b"input\n")
+                received = bytearray()
+                while len(received) < 6:
+                    chunk = attach.recv(6 - len(received))
+                    assert chunk, received
+                    received.extend(chunk)
+                assert received == b"input\n"
+                attach.sendall(b"tty-output\r\n")
+                attach.shutdown(socket.SHUT_WR)
+                waiter.sendall(b'{"StatusCode":17}')
+        assert proc.wait(timeout=5) == 17, proc.stderr.read()
+        assert termios.tcgetattr(slave) == saved
+        assert select.select([master], [], [], 1)[0]
+        assert b"tty-output\r\n" in os.read(master, 4096)
+        assert not proc.stderr.read()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(slave)
+        os.close(master)
+
 
 
 with tempfile.TemporaryDirectory(dir="/private/tmp") as directory, socket.socket(socket.AF_UNIX) as listener:
@@ -162,6 +235,14 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as directory, socket.socket
     (root / "compose.yaml").write_text("services: {app: {image: busybox, network_mode: none}}\n")
     exercise(wick, root, listener, ["-dq"], True, detached=True, quiet=True)
     exercise(wick, root, listener, ["-q"], True, cancel=True, quiet=True)
+    for flags, tty in (([], False), (["-t"], True), (["--tty"], True),
+                       (["--tty=false"], False), (["-t=false"], False),
+                       (["-t", "--tty=false"], False), (["-t=false", "--tty"], True),
+                       (["--no-TTY=false"], True), (["--no-tty"], False)):
+        exercise(wick, root, listener, ["-i=false"], False, tty=tty, terminal_flags=flags)
+        exercise(wick, root, listener, ["-d", "-i=false"], False, detached=True,
+                 tty=tty, terminal_flags=flags)
+    terminal_session(wick, root, listener)
     env = dict(HOME=str(root), DOCKER_HOST=f"unix://{root}/sock")
     invalid = subprocess.run([wick, "compose", "run", "--rm", "--interactive=invalid", "app"],
                              cwd=root, env=env, capture_output=True, timeout=5)
@@ -169,5 +250,9 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as directory, socket.socket
     invalid = subprocess.run([wick, "compose", "run", "--rm", "--quiet=invalid", "app"],
                              cwd=root, env=env, capture_output=True, timeout=5)
     assert invalid.returncode == 1 and not invalid.stdout
+    for flags in (["-t", "-T"], ["--no-TTY=false", "--tty=false"], ["--tty=invalid"], ["-it"], ["-dit"]):
+        invalid = subprocess.run([wick, "compose", "run", "--rm", *flags, "app"],
+                                 cwd=root, env=env, capture_output=True, timeout=5)
+        assert invalid.returncode == 1 and not invalid.stdout, invalid
     assert not select.select([listener], [], [], 0)[0]
     print("Verified Compose run quiet progress, stdin options, output, exit status and cancellation")
