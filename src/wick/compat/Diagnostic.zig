@@ -94,6 +94,7 @@ fn failure(out: *std.Io.Writer, err: anyerror) !void {
         error.ConflictingTerminalFlags => " --tty and --no-tty cannot be used together.",
         error.ExpectedTerminal => " the input device is not a TTY.",
         error.InteractiveExecInDryRun => " cannot perform interactive exec in dry-run mode.",
+        error.InteractiveAttachInDryRun => " cannot perform interactive attach in dry-run mode.",
         error.UnsupportedTmpfs => " supports only a private /tmp without mount options.",
         error.UnsupportedPullPlatform => " supports only linux/arm64 and linux/arm64/v8 pulls.",
         error.InvalidReadOnly => " requires read_only to be true or false.",

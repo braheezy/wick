@@ -143,6 +143,8 @@ const Page = struct {
         if (eq(u8, command, "up")) {
             try self.option("-w, --watch", "Watch files using each service’s develop rules");
             try self.option("-d, --detach", "Run in the background");
+            try self.option("    --no-start", "Create service containers without starting them");
+            try self.option("-y, --yes", "Assume yes for confirmation prompts");
             try self.option("    --wait", "Wait for running or healthy services (implies -d)");
             try self.option("    --abort-on-container-exit", "Stop services when a container exits");
             try self.option("    --abort-on-container-failure", "Stop services when a container fails");

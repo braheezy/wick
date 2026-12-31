@@ -85,6 +85,7 @@ const Invocation = struct {
     wait_ready: bool = false,
     wait_timeout_s: i64 = 0,
     foreground: bool = false,
+    no_start: bool = false,
     menu: ?bool = null,
     attach: std.json.ObjectMap = .empty,
     no_attach: std.json.ObjectMap = .empty,
@@ -250,16 +251,15 @@ const Invocation = struct {
 
     fn operation(self: *Invocation, arena: Allocator, op: plan.Command, flags: Args) !void {
         self.command = op;
-        if (op == .attach and self.dry) return error.Usage;
         self.resolve_files = switch (op) {
             .up, .plan, .run => true,
             else => false,
         };
         switch (op) {
             .logs, .ps, .exec, .attach, .run => {
-                if (op == .exec or op == .run) self.commands.dry = self.dry;
+                self.commands.dry = self.dry;
                 try self.commands.parse(arena, op, flags, &self.selection, self.diagnostic);
-                if (op == .exec or op == .run) self.dry = self.commands.dry;
+                self.dry = self.commands.dry;
                 if (self.commands.build) self.builds.mode = .force;
                 self.builds.quiet = self.commands.quiet_build;
                 // Compose v5.8.1 pkg/compose/run.go startDependencies:
@@ -465,6 +465,10 @@ const Invocation = struct {
                 .@"no-log-prefix" => self.commands.prefix = false,
                 .timestamps => self.commands.timestamps = true,
                 .@"no-up" => self.watch.no_up = true,
+                .@"no-start" => self.no_start = eq(u8, token.value, "true"),
+                // Compose v5.8.1 cmd/compose/up.go installs AlwaysOkPrompt.
+                // Wick's local up path has no confirmation prompts.
+                .yes => {},
                 .quiet, .@"quiet-build", .@"quiet-pull" => self.setQuiet(flag, token.value),
                 .prune => try self.setWatchPrune(token.value),
                 .timeout => try self.setStopTimeout(op, token.value),
@@ -480,21 +484,27 @@ const Invocation = struct {
                     if (detached) return error.Usage;
                     detached = true;
                 },
-                .scale => try self.scales.add(arena, token.value),
-                .pull => self.commands.pull_policy = try @import("startup_pull.zig").Policy.parse(token.value),
-                .@"renew-anon-volumes" => self.commands.renew_anonymous = true,
-                .@"force-recreate", .@"no-recreate", .@"always-recreate-deps" => {
-                    try self.setRecreate(flag, token.value);
-                },
-                .wait, .watch => try self.setWaitWatch(op, flag == .wait, token.value),
-                .@"wait-timeout" => self.wait_timeout_s =
-                    std.fmt.parseInt(i64, token.value, 10) catch return error.Usage,
-                .@"no-deps" => self.selection.dependencies = eq(u8, token.value, "false"),
-                .build, .@"no-build" => try self.setBuildMode(flag),
-                else => return error.NotYetSupported,
+                else => try self.startupFlag(arena, op, flag, token.value),
             }
         }
         try self.finishLifecycle(op, detached);
+    }
+
+    fn startupFlag(self: *Invocation, arena: Allocator, op: plan.Command, flag: ComposeFlag, value: Str) !void {
+        switch (flag) {
+            .scale => try self.scales.add(arena, value),
+            .pull => self.commands.pull_policy = try @import("startup_pull.zig").Policy.parse(value),
+            .@"renew-anon-volumes" => self.commands.renew_anonymous = true,
+            .@"force-recreate", .@"no-recreate", .@"always-recreate-deps" => {
+                try self.setRecreate(flag, value);
+            },
+            .wait, .watch => try self.setWaitWatch(op, flag == .wait, value),
+            .@"wait-timeout" => self.wait_timeout_s =
+                std.fmt.parseInt(i64, value, 10) catch return error.Usage,
+            .@"no-deps" => self.selection.dependencies = eq(u8, value, "false"),
+            .build, .@"no-build" => try self.setBuildMode(flag),
+            else => return error.NotYetSupported,
+        }
     }
 
     fn setQuiet(self: *Invocation, flag: ComposeFlag, value: Str) void {
@@ -584,7 +594,15 @@ const Invocation = struct {
         if (self.watch.enabled) {
             if (detached or self.wait_ready or self.preserve) return error.Usage;
             if (self.watch.standalone and self.builds.mode == .auto) self.builds.mode = .force;
-        } else self.foreground = op == .up and !detached and !self.wait_ready and !self.dry;
+        }
+        // Compose v5.8.1 cmd/compose/up.go returns backend.Create before
+        // starting the watch, readiness or attachment loops.
+        if (self.no_start) {
+            self.watch.enabled = false;
+            self.wait_ready = false;
+            return;
+        }
+        self.foreground = op == .up and !self.watch.enabled and !detached and !self.wait_ready and !self.dry;
     }
 };
 
@@ -732,6 +750,7 @@ pub fn run(
             .wait_ready = options.wait_ready,
             .wait_timeout_s = @intCast(@max(0, options.wait_timeout_s)),
             .foreground = options.foreground,
+            .no_start = options.no_start,
             .menu = menuEnabled(&options, &vars, environ),
             .attach = options.attach,
             .no_attach = options.no_attach,
@@ -753,11 +772,22 @@ pub fn run(
         }
         return execute.run(arena, result.object, execution, out);
     }
+    return outputConfig(arena, &options, &vars, &result, environ, out);
+}
+
+fn outputConfig(
+    arena: Allocator,
+    options: *const Invocation,
+    vars: *@import("Variables.zig"),
+    result: *std.json.Value,
+    environ: std.process.Environ,
+    out: *std.Io.Writer,
+) !void {
     if (options.resolve_digests and (options.output == .json or options.output == .quiet)) {
         const digests = @import("lock_images.zig");
-        try digests.resolveProject(arena, result, environ);
+        try digests.resolveProject(arena, result.*, environ);
         if (options.lock_digests) {
-            return digests.renderLock(arena, result, .{
+            return digests.renderLock(arena, result.*, .{
                 .json = options.config_json,
                 .interpolate = options.interpolate,
                 .quiet = options.config_quiet,
@@ -765,7 +795,7 @@ pub fn run(
             }, out);
         }
     }
-    return renderConfig(arena, &options, &vars, &result, out);
+    return renderConfig(arena, options, vars, result, out);
 }
 
 fn renderConfig(
@@ -1142,6 +1172,36 @@ test "Compose run dry-run follows inherited and local flag values before the ser
     try t.expectError(error.Usage, cmd.parse(arena, &.{ "run", "api", "--dry-run" }));
 }
 
+test "Compose up create-only and attach dry-run respect repeated booleans" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    for ([_]Args{
+        &.{ "up", "-y", "--no-start", "--wait" },
+        &.{ "up", "--yes=false", "--watch", "--no-start=true" },
+        &.{ "up", "--no-start=false", "--no-start", "--yes" },
+    }) |args| {
+        var cmd: Invocation = .{};
+        try cmd.parse(arena, args);
+        try t.expect(cmd.no_start and !cmd.foreground and !cmd.wait_ready and !cmd.watch.enabled);
+    }
+    var normal: Invocation = .{};
+    try normal.parse(arena, &.{ "up", "--no-start", "--no-start=false", "-y" });
+    try t.expect(normal.foreground and !normal.no_start);
+    var attach: Invocation = .{};
+    try attach.parse(arena, &.{ "--dry-run", "attach", "web", "--dry-run=false" });
+    try t.expect(!attach.dry and !attach.commands.dry);
+    for ([_]Args{
+        &.{ "up", "--no-start=bad" },
+        &.{ "up", "--yes=bad" },
+        &.{ "attach", "--dry-run=bad", "web" },
+    }) |args| {
+        var cmd: Invocation = .{};
+        try t.expectError(error.Usage, cmd.parse(arena, args));
+    }
+}
+
 test "Compose distinguishes unsupported operations from malformed invocations" {
     const t = std.testing;
     var storage = std.heap.ArenaAllocator.init(t.allocator);
@@ -1149,7 +1209,7 @@ test "Compose distinguishes unsupported operations from malformed invocations" {
     for ([_]Args{
         &.{"scale"},
         &.{ "down", "--volumes=false" },
-        &.{ "up", "--no-start" },
+        &.{ "config", "--models" },
         &.{ "up", "--detach=false" },
     }) |args| {
         var cmd: Invocation = .{};
@@ -1565,7 +1625,7 @@ test "Compose reports the rejected flag and a usable help path without values" {
     defer storage.deinit();
     const Case = struct { args: Args, err: anyerror, message: Str, help: Str };
     for ([_]Case{
-        .{ .args = &.{ "up", "--no-start" }, .err = error.NotYetSupported, .message = "does not yet support --no-start.", .help = "compose up" },
+        .{ .args = &.{ "config", "--models" }, .err = error.NotYetSupported, .message = "does not yet support --models.", .help = "compose config" },
         .{ .args = &.{ "up", "--detach=false" }, .err = error.NotYetSupported, .message = "--detach set to false", .help = "compose up" },
         .{ .args = &.{ "scale", "--help" }, .err = error.NotYetSupported, .message = "compose scale is not supported yet", .help = "compose" },
         .{ .args = &.{ "down", "-t" }, .err = error.Usage, .message = "requires a value for -t (--timeout)", .help = "compose down" },

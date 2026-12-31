@@ -340,7 +340,7 @@ pub const tables = [_]Table{
         .children = &.{},
         .flags = &.{
             .{ .id = .@"detach-keys", .handled = true },
-            .{ .id = .@"dry-run", .kind = .boolean },
+            .{ .id = .@"dry-run", .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .index, .kind = .signed, .handled = true },
             .{ .id = .@"no-stdin", .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .@"sig-proxy", .kind = .boolean, .handled = true, .allow_false = true },
@@ -855,7 +855,7 @@ pub const tables = [_]Table{
             .{ .id = .@"no-deps", .kind = .boolean, .handled = true },
             .{ .id = .@"no-log-prefix", .kind = .boolean, .handled = true },
             .{ .id = .@"no-recreate", .kind = .boolean, .handled = true },
-            .{ .id = .@"no-start", .kind = .boolean },
+            .{ .id = .@"no-start", .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .progress, .handled = true },
             .{ .id = .pull, .handled = true },
             .{ .id = .@"quiet-build", .kind = .boolean, .handled = true, .allow_false = true },
@@ -868,7 +868,7 @@ pub const tables = [_]Table{
             .{ .id = .wait, .kind = .boolean, .handled = true },
             .{ .id = .@"wait-timeout", .kind = .signed, .handled = true },
             .{ .id = .watch, .kind = .boolean, .handled = true, .short = 'w' },
-            .{ .id = .yes, .kind = .boolean, .short = 'y' },
+            .{ .id = .yes, .kind = .boolean, .handled = true, .allow_false = true, .short = 'y' },
         },
     },
     .{

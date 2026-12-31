@@ -48,6 +48,13 @@ restoration, a restart rule and both watch flag spellings. Add `--runtime`
 with a signed runtime to verify rebuild log reattachment, ID replacement,
 unchanged startup, detach, graceful shutdown and down.
 
+Use `up --no-start` to create containers without starting them. Repeating it
+keeps matching containers, including running ones. Use `start` or a normal
+`up` to start the created containers. Creation skips readiness waits,
+dependency health gates, foreground logs and watch. Replacements can still
+stop and remove old containers. Local `up` has no confirmation prompts, so
+`--yes` and `-y` require no additional action.
+
 Use `up --attach web --attach worker` to restrict foreground logs to
 those services, including every replica. The flags accept one service
 name each. An explicit attachment must belong to the selected runtime
@@ -63,6 +70,8 @@ with `--watch` remains unsupported. With explicit startup services,
 startup and shutdown selection. The Compose YAML `attach` setting remains
 unsupported.
 
+`attach --dry-run` selects a running replica and then reports that interactive
+attachment is unavailable in dry-run mode, even with `--no-stdin`.
 Use `wick compose attach SERVICE` for a running service replica, optionally
 selecting it with `--index` and overriding the terminal escape with
 `--detach-keys`. The command shares Docker attach stream selection,

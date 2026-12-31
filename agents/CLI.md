@@ -205,11 +205,11 @@ shorthand used in an invocation-local [diagnostic](../src/wick/compat/Diagnostic
 The CLI writes the diagnostic to stderr and exits with status 1. Parser
 errors stop before project discovery or engine startup. Known unsupported flags, unknown
 spellings and missing values have distinct messages. For example,
-`wick compose up --no-start` prints
+`wick compose config --models` prints
 
 ```text
-error  wick compose up does not yet support --no-start.
-       See wick compose up --help
+error  wick compose config does not yet support --models.
+       See wick compose config --help
 ```
 
 Use shared message templates by error kind. Keep command and flag names

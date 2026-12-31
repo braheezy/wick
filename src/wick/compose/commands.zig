@@ -150,6 +150,7 @@ pub const Options = struct {
                     } else try self.setIndex(token.value);
                 },
                 .@"no-stdin" => self.interactive = !eq(token.value, "true"),
+                .@"dry-run" => self.dry = eq(token.value, "true"),
                 .@"sig-proxy" => self.sig_proxy = eq(token.value, "true"),
                 .@"detach-keys" => keys = token.value,
                 else => return error.NotYetSupported,
@@ -476,6 +477,9 @@ pub const Options = struct {
             chosen = record;
         }
         const record = chosen orelse return error.ServiceNotRunning;
+        // Compose v5.8.1 attach resolves the replica before rejecting dry-run,
+        // even with --no-stdin. Never open an attachment or forward signals.
+        if (self.dry) return error.InteractiveAttachInDryRun;
         return @import("../runtime/process.zig").attach(arena, path, .{
             .target = record.id,
             .interactive = self.interactive,

@@ -33,6 +33,7 @@ pub const Options = struct {
     wait_ready: bool = false,
     wait_timeout_s: u64 = 0,
     foreground: bool = false,
+    no_start: bool = false,
     menu: bool = false,
     watch_entries: ?[]Entry = null,
     attach: std.json.ObjectMap = .empty,
@@ -57,7 +58,7 @@ pub const Options = struct {
 };
 
 fn enablePreparation(options: Options, snapshot: wire.Snapshot, eager: *Eager, engine: *Engine, solve: *bake.Solve) void {
-    if (options.command == .up and snapshot.eager_images and options.parallel > 1 and !options.dry) {
+    if (options.command == .up and !options.no_start and snapshot.eager_images and options.parallel > 1 and !options.dry) {
         eager.width = @min(options.parallel, snapshot.parallelism, snapshot.capacity -| snapshot.containers.len, wire.parallel_max);
         engine.eager = eager;
         solve.eager = eager;
@@ -144,40 +145,119 @@ pub fn run(
             .steps = &steps,
         }, out)) return;
     }
+    if (options.no_start) steps = createSteps(steps);
     if (options.timeout_s) |seconds| {
         for (steps) |*step| step.grace_s = seconds;
     }
     if (options.command == .up) cached(snapshot);
     const cleanup = try Cleanup.collect(arena, engine, project, steps, options);
-    if (options.dry) try describe(steps, out);
-    if (!options.dry) {
-        const limits = options.limits(snapshot.parallelism);
-        // Resolve every selected create before pulling, stopping or removing
-        // containers. A missing input must leave the running project intact.
-        defer for (steps) |step| {
-            if (step.request) |req| {
-                if (req.sensitive_body) |bytes| @import("../container/runtime_secrets.zig").wipe(bytes);
-            }
-        };
-        try resolveCreates(arena, engine, steps, options);
-        if (options.command == .up or temporary != null) {
-            try checkResources(arena, snapshot, steps, options.diagnostic);
-        }
-        var entries: [wire.slots]Entry = undefined;
-        if (temporary) |key| {
-            options.code.* = try runOneOff(arena, engine, steps, &entries, limits, .{
-                .key = key,
-                .detach = options.commands.detach,
-                .interactive = options.commands.interactive,
-                .tty = options.commands.terminal(.run),
-            }, out);
-        } else if (options.foreground) {
-            try foreground(arena, build_project, steps, engine, limits, &entries, options);
-        } else {
-            try detached(arena, steps, engine, limits, options, &entries);
-        }
+    if (options.dry) {
+        try describe(steps, out);
+    } else {
+        try executePlan(arena, build_project, options, engine, snapshot, steps, out);
     }
     try cleanup.apply(engine, options.dry, out);
+}
+
+fn executePlan(
+    arena: std.mem.Allocator,
+    build_project: std.json.ObjectMap,
+    options: Options,
+    engine: *Engine,
+    snapshot: wire.Snapshot,
+    steps: []plan.Step,
+    out: *std.Io.Writer,
+) !void {
+    const temporary = if (options.command == .run) options.commands.target else null;
+    const limits = options.limits(snapshot.parallelism);
+    // Resolve every selected create before pulling, stopping or removing
+    // containers. A missing input must leave the running project intact.
+    defer for (steps) |step| {
+        if (step.request) |req| {
+            if (req.sensitive_body) |bytes| @import("../container/runtime_secrets.zig").wipe(bytes);
+        }
+    };
+    try resolveCreates(arena, engine, steps, options);
+    if (options.command == .up or temporary != null) {
+        if (!options.no_start) try checkPorts(snapshot, steps, options.diagnostic);
+        try checkResources(arena, snapshot, steps, options.diagnostic);
+    }
+    var entries: [wire.slots]Entry = undefined;
+    if (temporary) |key| {
+        options.code.* = try runOneOff(arena, engine, steps, &entries, limits, .{
+            .key = key,
+            .detach = options.commands.detach,
+            .interactive = options.commands.interactive,
+            .tty = options.commands.terminal(.run),
+        }, out);
+    } else if (options.no_start) {
+        try createOnly(engine, steps, limits.images);
+    } else if (options.foreground) {
+        try foreground(arena, build_project, steps, engine, limits, &entries, options);
+    } else {
+        try detached(arena, steps, engine, limits, options, &entries);
+    }
+}
+
+// Compose v5.8.1 cmd/compose/up.go calls Create without Start. Reduce the
+// final plan after any image refresh so dry-run and execution agree.
+fn createSteps(steps: []plan.Step) []plan.Step {
+    var count: usize = 0;
+    for (steps) |step| {
+        switch (step.action) {
+            .start, .wait, .healthy => continue,
+            .restart => unreachable,
+            .pull, .keep, .stop, .remove, .create => {},
+        }
+        steps[count] = step;
+        count += 1;
+    }
+    return steps[0..count];
+}
+
+test "create-only preserves replacement order without starts or dependency gates" {
+    var steps = [_]plan.Step{
+        .{ .action = .pull, .service = "db" },
+        .{ .action = .stop, .service = "db" },
+        .{ .action = .remove, .service = "db" },
+        .{ .action = .create, .service = "db" },
+        .{ .action = .start, .service = "db" },
+        .{ .action = .healthy, .service = "db" },
+        .{ .action = .start, .service = "job", .id = "existing" },
+        .{ .action = .wait, .service = "job" },
+        .{ .action = .create, .service = "web" },
+        .{ .action = .start, .service = "web" },
+    };
+    const result = createSteps(&steps);
+    const expected = [_]plan.Action{ .pull, .stop, .remove, .create, .create };
+    try std.testing.expectEqual(expected.len, result.len);
+    for (expected, result) |action, step| try std.testing.expectEqual(action, step.action);
+    try std.testing.expectEqualStrings("web", result[4].service);
+}
+
+fn createOnly(engine: *Engine, steps: []const plan.Step, width: usize) !void {
+    const first = try pulls.prefix(steps, engine, width);
+    var created: [wire.slots][64]u8 = undefined;
+    var count: usize = 0;
+    errdefer while (count != 0) {
+        count -= 1;
+        engine.mutate(.remove, &created[count], 0) catch |err| {
+            std.log.warn("rollback remove {s}: {t}", .{ &created[count], err });
+        };
+    };
+    for (steps[first..]) |step| switch (step.action) {
+        .keep => {},
+        .stop, .remove => try mutateStep(engine, step),
+        .create => {
+            std.debug.assert(count < created.len);
+            var job = Launch{ .request = step.request.?, .replacement = step.replacement };
+            job.reserve(engine.path);
+            if (job.failure) |err| return err;
+            created[count] = job.id.?;
+            count += 1;
+        },
+        .pull, .start, .restart, .wait, .healthy => unreachable,
+    };
 }
 
 // The snapshot has passed reconciliation validation. Warnings never
@@ -539,7 +619,6 @@ fn logSources(
 // Detect missing descendants before replacement. The engine repeats
 // the check against its pinned directory, independently of client input.
 fn checkResources(arena: std.mem.Allocator, snapshot: wire.Snapshot, steps: []const plan.Step, diagnostic: ?*@import("../compat/Diagnostic.zig")) !void {
-    try checkPorts(snapshot, steps, diagnostic);
     const root = snapshot.export_path orelse return;
     const sdk = @import("c");
     const mounts = @import("../container/mount.zig");

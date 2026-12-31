@@ -671,7 +671,8 @@ const Template = struct {
                 if (target.preserve and target.force) return error.PidPeerRequiresRecreate;
                 const reusable = old.state == .running or resume_old or old.state == .created;
                 if (target.preserve and !reusable) return error.ContainerNotResumable;
-                if (target.preserve or (!target.force and same and unchanged and (old.state == .running or resume_old))) {
+                // A prior up --no-start left the matching container ready to start.
+                if (target.preserve or (!target.force and same and unchanged and reusable)) {
                     try startup.append(arena, .{
                         .service = key,
                         .number = number,
