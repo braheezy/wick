@@ -187,6 +187,7 @@ fn createRun(host: Str, argv: []const [:0]const u8, environ: std.process.Environ
         .WickSecrets = if (packet.len == 0) null else try packet.encode(&encoded),
         .Cmd = args,
         .StopTimeout = metadata.stop_timeout_s,
+        .Healthcheck = metadata.healthcheck,
         .Env = metadata.environment.items,
         .Labels = std.json.Value{ .object = metadata.labels },
         .AttachStdout = true,

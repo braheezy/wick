@@ -14,17 +14,30 @@ pub const Config = struct {
     StartInterval: u64 = 0,
     Retries: u16 = 0,
 
-    pub fn resolve(image: ?Config, override: ?Config) !?Config {
+    pub fn enabled(self: Config) bool {
+        const args = self.Test orelse return false;
+        return args.len != 0 and !std.mem.eql(u8, args[0], "NONE");
+    }
+
+    // Moby v28.5.1 daemon/commit.go merge. Keep the effective configuration
+    // for inspect even if it has no runnable test or is explicitly disabled.
+    pub fn effective(image: ?Config, override: ?Config) !?Config {
+        if (image == null and override == null) return null;
         var config = override orelse Config{};
         const base = image orelse Config{};
         const test_argv = config.Test orelse &.{};
         if (test_argv.len == 0) config.Test = base.Test;
-        const args = config.Test orelse return null;
-        if (args.len == 0) return null;
-        if (std.mem.eql(u8, args[0], "NONE")) {
-            if (args.len != 1) return error.InvalidHealthTest;
-            return null;
+        inline for (.{ "Interval", "Timeout", "StartPeriod", "StartInterval", "Retries" }) |key| {
+            if (@field(config, key) == 0) @field(config, key) = @field(base, key);
         }
+        const args = config.Test orelse &.{};
+        if (args.len != 0 and std.mem.eql(u8, args[0], "NONE")) {
+            if (args.len != 1) return error.InvalidHealthTest;
+            // A disabled image probe needs no guest timing budget.
+            return config;
+        }
+        _ = try Timing.init(config);
+        if (args.len == 0) return config;
         if (args.len < 2 or args.len > 33 or args[1].len == 0) return error.InvalidHealthTest;
         if (!std.mem.eql(u8, args[0], "CMD") and
             !(args.len == 2 and std.mem.eql(u8, args[0], "CMD-SHELL")))
@@ -35,11 +48,12 @@ pub const Config = struct {
             if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidHealthTest;
             left -= arg.len + 1;
         }
-        inline for (.{ "Interval", "Timeout", "StartPeriod", "StartInterval", "Retries" }) |key| {
-            if (@field(config, key) == 0) @field(config, key) = @field(base, key);
-        }
-        _ = try Timing.init(config);
         return config;
+    }
+
+    pub fn resolve(image: ?Config, override: ?Config) !?Config {
+        const config = (try effective(image, override)) orelse return null;
+        return if (config.enabled()) config else null;
     }
 };
 
@@ -50,12 +64,23 @@ pub const Stored = struct {
     config: Config = .{},
     bytes: [test_max]u8 = undefined,
     len: usize = 0,
+    present: bool = false,
+    disabled: bool = false,
 
     pub fn save(self: *Stored, cfg: Config) void {
         self.config = cfg;
         self.config.Test = null;
         self.len = 0;
-        for (cfg.Test.?) |arg| {
+        self.present = true;
+        self.disabled = false;
+        if (cfg.Test) |args| {
+            self.disabled = args.len != 0 and std.mem.eql(u8, args[0], "NONE");
+        }
+        if (!cfg.enabled()) return;
+        const args = cfg.Test.?;
+        std.debug.assert(args.len <= 33);
+        for (args) |arg| {
+            std.debug.assert(arg.len < self.bytes.len - self.len);
             @memcpy(self.bytes[self.len..][0..arg.len], arg);
             self.len += arg.len;
             self.bytes[self.len] = 0;
@@ -64,11 +89,20 @@ pub const Stored = struct {
     }
 
     pub fn load(self: *const Stored, args: *[33]Str) ?Config {
-        if (self.len == 0) return null;
+        if (!self.present) return null;
+        var config = self.config;
+        if (self.disabled) {
+            config.Test = &.{"NONE"};
+            return config;
+        }
+        if (self.len == 0) return config;
+        std.debug.assert(self.len <= self.bytes.len);
         var iter = std.mem.splitScalar(u8, self.bytes[0 .. self.len - 1], 0);
         var n: usize = 0;
-        while (iter.next()) |arg| : (n += 1) args[n] = arg;
-        var config = self.config;
+        while (iter.next()) |arg| : (n += 1) {
+            std.debug.assert(n < args.len);
+            args[n] = arg;
+        }
         config.Test = args[0..n];
         return config;
     }
@@ -141,4 +175,33 @@ test "image command inheritance, owned inspect data and explicit disable" {
     try t.expect(try Config.resolve(base, .{ .Test = &.{"NONE"} }) == null);
     try t.expectError(error.InvalidHealthDuration, Config.resolve(base, .{ .Timeout = 1 }));
     try t.expectError(error.InvalidHealthTest, Config.resolve(null, .{ .Test = &.{"CMD"} }));
+}
+
+// Inspection preserves the effective disabled and timing-only settings,
+// while no guest probe is scheduled for either configuration.
+test "disabled and timing-only health settings remain inspectable" {
+    const t = std.testing;
+    const base = Config{ .Test = &.{ "CMD-SHELL", "true" }, .Interval = 500 * ms };
+    var stored = Stored{};
+    var args: [33]Str = undefined;
+    try t.expect(stored.load(&args) == null);
+    const disabled = (try Config.effective(base, .{ .Test = &.{"NONE"} })).?;
+    stored.save(disabled);
+    try t.expectEqual(0, stored.len);
+    const inspected = stored.load(&args).?;
+    try t.expectEqualStrings("NONE", inspected.Test.?[0]);
+    try t.expectEqual(500 * ms, inspected.Interval);
+    try t.expect(try Config.resolve(base, disabled) == null);
+    const unsupported = Config{ .Test = base.Test, .Interval = max_ms * ms + ms };
+    try t.expect(try Config.resolve(unsupported, .{ .Test = &.{"NONE"} }) == null);
+
+    const timing = (try Config.effective(null, .{ .Timeout = 50 * ms })).?;
+    stored.save(timing);
+    try t.expect(stored.load(&args).?.Test == null);
+    try t.expectEqual(50 * ms, stored.load(&args).?.Timeout);
+    try t.expectEqual(0, stored.len);
+    try t.expectError(error.InvalidHealthDuration, Config.effective(null, .{ .Timeout = 1 }));
+    stored.save(base);
+    try t.expect(stored.len != 0);
+    try t.expectEqualStrings("CMD-SHELL", stored.load(&args).?.Test.?[0]);
 }

@@ -49,7 +49,7 @@ native Wick have verified the intended behavior.
 | Feature | Remaining work and acceptance workflow |
 | --- | --- |
 | Container startup and shutdown | [Stop timeout policy](#container-startup-and-shutdown) covers creation, inspection and lifecycle deadlines. Remaining work includes indefinite/extended grace, restart during attachment or exec, and broader start failure recovery. |
-| Health monitoring | Route health configuration through run/create, image defaults, inspect and health events. Exercise healthy, unhealthy, disabled and timed-out probes. |
+| Health monitoring | [Health configuration](#container-health-monitoring) covers run/create, image inheritance, inspect and bounded probe execution. Remaining work includes Docker-compatible probe result history, output, elapsed timestamps and custom image shells. |
 | Container networking | Cover DNS options, exposed ports and automatic publishing, network connect/disconnect, aliases and address allocation. Verify discovery, isolation and reconnect. |
 | Image transfer and distribution | Implement push, platform-aware pull/save/load/inspect/remove, multi-image archives, import and commit. Verify tags, digests, platform mismatch and round trips. |
 | Resource configuration | Extend CPU, memory, PID and I/O budgets and container update. Verify effective guest limits and inspection before and after update. |
@@ -96,6 +96,40 @@ response timeout.
 zig build-exe src/wick/command_test.zig -target aarch64-linux -O ReleaseSmall -femit-bin=/tmp/wick-command
 python3 -B src/wick/harness/docker_stop_timeout_test.py zig-out/bin/wick /tmp/wick-command
 ```
+
+### Container health monitoring
+
+Docker CLI 29.10.2 `cli/command/container/opts.go` maps the health
+flags to Engine API v1.52 `HealthConfig`. Both `run` and `create`, including
+container aliases, accept the shell command, interval, timeout, retries,
+start period, start interval, and explicit disable. The native parser
+accepts decimal and compound Go duration forms within the managed timing
+budget. Configured probe durations must resolve to whole milliseconds and
+be at most 24 hours. Decimal retry counts use an unsigned 16-bit budget.
+
+The engine merges zero or omitted values from image health configuration
+using Moby v28.5.1 `daemon/commit.go`. Explicit `--no-healthcheck` conflicts
+with nonzero health options and disables inherited checks. Inspect retains
+the effective configuration, including `Test: ["NONE"]` and timing-only
+settings. Neither form schedules a probe. Active shell probes use
+`/bin/sh -c` inside the container with the existing identity and namespace
+policy. The guest enforces its timeout independently of container exec
+and lifecycle requests. Health transitions publish container events.
+
+Remaining work includes the Docker health result log and probe output
+history, arbitrary image shell selection, and sub-millisecond timings.
+Verified with Docker CLI 29.10.2 and Wick on a signed ReleaseSafe runtime
+using the pinned stream kernel, two vCPUs, 2 GiB and an ARM64 Alpine image.
+Both clients passed inheritance, grace, healthy/unhealthy transitions,
+event replay, disable, timeout and teardown while a probe was running.
+The native foreground auto-remove path also passed.
+
+```sh
+python3 -B src/wick/harness/docker_health_test.py zig-out/bin/wick
+```
+
+An optional second argument supplies an offline Docker archive tagged
+`alpine:latest` instead of pulling from Docker Hub.
 
 ### Event streaming and replay
 

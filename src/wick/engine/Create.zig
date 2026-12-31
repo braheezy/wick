@@ -70,6 +70,7 @@ pub fn handle(self: *Server, fd: i32, request: Server.Request) !void {
     );
     defer config.deinit();
     const value = &config.value;
+    _ = try @import("../container/health.zig").Config.effective(null, value.Healthcheck);
     const streaming = self.primary().streams;
     if (!streaming and self.pool != null and value.OpenStdin)
         return error.UnsupportedStdin;

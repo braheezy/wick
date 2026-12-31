@@ -206,11 +206,12 @@ pub const Builder = struct {
         // Moby v28.5.1 daemon/commit.go merge. Preserve the configured
         // working directory for inspect; the launch fallback is "/" only.
         const cwd = if (self.cwd.len > 0) self.cwd else defaults.WorkingDir;
-        const probe = if (override.resolved != null)
-            try health.Config.resolve(defaults.Healthcheck, override.probe)
-        else
-            null;
-        if (probe) |cfg| override.resolved.?.save(cfg);
+        const probe = if (override.resolved) |stored| blk: {
+            const cfg = (try health.Config.effective(defaults.Healthcheck, override.probe)) orelse
+                break :blk null;
+            stored.save(cfg);
+            break :blk if (cfg.enabled()) cfg else null;
+        } else null;
         const settings = Settings{
             .image_init = image_init,
             .cap_add = override.cap_add,
