@@ -14,6 +14,7 @@ vars: *@import("Variables.zig"),
 budget: *parser.Budget,
 remaining: usize,
 resolve_paths: bool = true,
+raw_config: bool = false,
 files: Map = .empty,
 external_tags: parser.Tags = .empty,
 active: [16]*Value = undefined,
@@ -77,11 +78,15 @@ fn resolve(self: *Resolver, doc: Document, service: *Value, depth: usize, diagno
             source.directory,
             self.resolve_paths,
         );
-        try rebase(self.vars.arena, directory, result.object);
+        if (self.raw_config) {
+            try @import("raw_config.zig").rebase(self.vars.arena, directory, result.object);
+        } else {
+            try rebase(self.vars.arena, directory, result.object);
+        }
     }
     const removed = service.object.orderedRemove("extends");
     std.debug.assert(removed);
-    try merge.inherit(self.vars.arena, &result.object, service.object, doc.tags, diagnostic);
+    try merge.inherit(self.vars.arena, &result.object, service.object, doc.tags, diagnostic, self.raw_config);
     service.* = result;
 }
 

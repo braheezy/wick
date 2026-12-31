@@ -1590,6 +1590,7 @@ expressions. Only explicitly requested values enter containers or builds.
 ```sh
 wick compose --env-file dev.env --env-file overrides.env config --format json
 wick compose config --no-env-resolution
+wick compose config --no-interpolate --format json
 wick compose config --environment
 wick compose up -d
 ```
@@ -1612,9 +1613,10 @@ to parse, interpolate, merge, and normalize the project. The flag accepts explic
 `--lock-image-digests`. Service-name listing and selected service dependency
 expansion still require referenced services to exist.
 
-Wick retains its existing field, type, path, and resource limits. Raw output,
-interpolation and normalization bypasses, ordinary positional config selection
-without the flag, and unsupported model fields remain separate compatibility gaps.
+Wick retains its existing field, type, path, and resource limits. The
+normalization bypass, ordinary positional config selection with interpolation
+and consistency checks enabled, and unsupported model fields remain separate
+compatibility gaps.
 The flag applies only to the offline config loader. Container operations retain
 their existing validation and command scopes.
 
@@ -1623,6 +1625,27 @@ tags, paths, commands and build arguments. Mapping keys stay literal. Use
 list form for variable names that need substitution. Both `$NAME` and
 `${NAME}` work. An unresolved plain reference warns and becomes empty.
 Use `$$` for a literal dollar. Substituted values are never evaluated again.
+
+Docker Compose 5.8.1 `cmd/compose/config.go` and compose-go v2.17.0
+`loader/loader.go` distinguish untyped config rendering from typed project
+selectors. `config --no-interpolate` preserves the YAML value expressions,
+including `$$`, missing required variables and unresolved typed fields such as
+ports and booleans. It skips service environment and label file resolution,
+retains inactive profiles and unused resource declarations, and ignores service
+arguments when rendering the full model. `--services` lists all declared
+services and `-q` validates without rendering. Typed selectors such as
+`--images`, `--hash` and `--environment` keep their usual profile, validation
+and environment resolution rules. Use `--no-env-resolution` to skip the latter
+where applicable. Explicit `--no-interpolate=false` restores ordinary loading.
+`--lock-image-digests` uses the full untyped service list with this flag and
+retains the image-reference validation required for digest resolution.
+
+Wick renders the untyped configuration as JSON, including when requested as
+`--format yaml` (JSON is valid YAML). Supported path and shorthand forms are
+canonicalized offline, including included and inherited service definitions.
+Full upstream schema validation and canonicalization of fields outside Wick's
+supported subset remain incomplete. The independent `--no-normalize`
+and `--variables` flags remain open.
 
 | Expression | Behavior |
 | --- | --- |

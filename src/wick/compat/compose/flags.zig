@@ -461,7 +461,7 @@ pub const tables = [_]Table{
             .{ .id = .networks, .kind = .boolean, .handled = true },
             .{ .id = .@"no-consistency", .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .@"no-env-resolution", .kind = .boolean, .handled = true, .allow_false = true },
-            .{ .id = .@"no-interpolate", .kind = .boolean },
+            .{ .id = .@"no-interpolate", .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .@"no-normalize", .kind = .boolean },
             .{ .id = .@"no-path-resolution", .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .output, .handled = true, .short = 'o' },

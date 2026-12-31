@@ -874,6 +874,112 @@ def compare_output(docker, wick, directory):
         assert not absent.exists()
     print("Matched config output paths, dry-run, overwrite, selectors and errors")
 
+def compare_no_interpolate(docker, wick, directory, evidence):
+    cwd = directory / "no-interpolate"
+    cwd.mkdir()
+    project = cwd / "compose.yaml"
+    project.write_text("""name: ${WICK_TEST_NAME:-demo}
+services:
+  app:
+    image: "alpine:${WICK_TEST_TAG:-latest}"
+    command: ["$WICK_TEST_SHELL", "$$WICK_TEST_SHELL", "${WICK_TEST_REQUIRED:?required}", "${BROKEN"]
+    environment: {A: "$WICK_TEST_SHELL", WICK_TEST_SHELL: null}
+    env_file: absent.env
+    ports: ["${WICK_TEST_PORT:-8080}:80", "8081:81"]
+    volumes: ["./src:/src", "${WICK_TEST_SOURCE:-data}:/data"]
+    build: {context: ./src, args: ["A=$WICK_TEST_SHELL"], additional_contexts: ["base=./base"]}
+    read_only: "${WICK_TEST_READ_ONLY:-true}"
+    scale: 2
+  dev: {image: busybox, profiles: [dev]}
+volumes: {unused: {}}
+""")
+    flags = ["config", "--no-interpolate", "--format", "json"]
+    expected = json.loads(invoke(docker, flags, cwd))
+    assert expected["name"] == "wick_test_name-demo"
+    app = expected["services"]["app"]
+    assert app["command"] == ["$WICK_TEST_SHELL", "$$WICK_TEST_SHELL",
+                              "${WICK_TEST_REQUIRED:?required}", "${BROKEN"]
+    assert app["env_file"][0]["required"] is True
+    assert app["environment"]["WICK_TEST_SHELL"] is None
+    assert app["read_only"] == "${WICK_TEST_READ_ONLY:-true}"
+    assert app["ports"][0] == "${WICK_TEST_PORT:-8080}:80"
+    assert set(expected["services"]) == {"app", "dev"}
+    for extra in ([], ["--no-interpolate=true"], ["--no-env-resolution"],
+                  ["--no-env-resolution=false"], ["app"], ["--dry-run"]):
+        for cli in (docker, wick):
+            actual = json.loads(invoke(cli, [*flags, *extra], cwd))
+            assert actual == expected, (cli, extra, expected, actual)
+    for cli in (docker, wick):
+        assert sorted(invoke(cli, ["config", "--no-interpolate", "--services"], cwd).splitlines()) == ["app", "dev"]
+        assert invoke(cli, ["config", "-q", "--no-interpolate"], cwd) == ""
+        invoke(cli, [*flags, "--no-interpolate=false"], cwd, invalid=True)
+        invoke(cli, [*flags, "--no-interpolate=invalid"], cwd, invalid=True)
+        invoke(cli, ["config", "--no-interpolate", "--images"], cwd, invalid=True)
+        assert invoke(cli, [*flags, "-o", "result.json"], cwd) == ""
+        assert json.loads((cwd / "result.json").read_text()) == expected
+        # The default output is valid Compose YAML (Wick writes JSON).
+        (cwd / "roundtrip.yaml").write_text(invoke(cli, ["config", "--no-interpolate"], cwd))
+        assert json.loads(invoke(docker, ["-f", "roundtrip.yaml", *flags], cwd)) == expected
+    for name in ("default", "yaml"):
+        args = ["config", "--no-interpolate"]
+        if name == "yaml":
+            args += ["--format", "yaml"]
+        assert json.loads(invoke(wick, args, cwd)) == expected
+
+    # Selectors that decode a typed model retain their normal env-file and
+    # profile behavior. Explicit false restores ordinary interpolation.
+    project.write_text("""name: demo
+services:
+  app:
+    image: "alpine:${WICK_TEST_TAG:-latest}"
+    command: ["$WICK_TEST_SHELL", "$$WICK_TEST_SHELL"]
+    environment: {A: "$WICK_TEST_SHELL", WICK_TEST_SHELL: null}
+    env_file: service.env
+    volumes: ["db:/data"]
+  dev: {image: busybox, profiles: [dev]}
+volumes: {db: {}}
+""")
+    (cwd / "service.env").write_text("FROM_FILE=$WICK_TEST_SHELL\n")
+    for selector in (["--images"], ["--images", "dev"], ["--profiles"], ["--networks"], ["--volumes"],
+                     ["--hash", "app"], ["--hash", "app", "--no-env-resolution"]):
+        args = ["config", "--no-interpolate", *selector]
+        assert sorted(invoke(docker, args, cwd).splitlines()) == sorted(invoke(wick, args, cwd).splitlines()), selector
+    for cli in (docker, wick):
+        ordinary = json.loads(invoke(cli, ["config", "--format", "json"], cwd))
+        for extra in (["--no-interpolate=false"], ["--no-interpolate", "--no-interpolate=false"]):
+            assert json.loads(invoke(cli, ["config", "--format", "json", *extra], cwd)) == ordinary
+        assert json.loads(invoke(cli, ["config", "--format", "json", "--no-env-resolution",
+                                       "--no-env-resolution=false"], cwd)) == ordinary
+        invoke(cli, ["config", "--no-interpolate", "--lock-image-digests"], cwd, invalid=True)
+
+    # Files referenced by include and extends use the same interpolation mode.
+    library = cwd / "lib"
+    library.mkdir()
+    (library / "base.yaml").write_text('services: {base: {image: "alpine:$WICK_TEST_TAG", command: ["$$RAW"]}}')
+    (library / "included.yaml").write_text('services: {included: {image: "busybox:${WICK_TEST_REQUIRED:?required}"}}')
+    project.write_text("""name: demo
+include: [lib/included.yaml]
+services:
+  app:
+    extends: {file: lib/base.yaml, service: base}
+    environment: {A: "$WICK_TEST_SHELL"}
+""")
+    (cwd / "compose.override.yaml").write_text('services: {app: {environment: {B: "$$RAW"}}}')
+    expected = json.loads(invoke(docker, flags, cwd))
+    actual = json.loads(invoke(wick, flags, cwd))
+    assert actual == expected, (expected, actual)
+    assert expected["services"]["app"]["command"] == ["$$RAW"]
+    (cwd / "compose.override.yaml").unlink()
+    for invalid in ("imgae: alpine", "image: []", "image: alpine, environment: invalid",
+                    "image: alpine, read_only: 123", "image: alpine, networks: null"):
+        project.write_text("services: {app: {" + invalid + "}}")
+        for cli in (docker, wick):
+            invoke(cli, flags, cwd, invalid=True)
+    evidence["rejected"].extend(["config-no-interpolate-boolean", "config-no-interpolate-unknown-field",
+                                 "config-no-interpolate-invalid-shape"])
+    print("Matched config no-interpolate rendering, selectors, layered files and errors")
+
+
 def compare_environment(docker, wick, directory):
     cwd = directory / "environment"
     cwd.mkdir()
@@ -906,6 +1012,7 @@ def compare_environment(docker, wick, directory):
             return results[0].stdout
 
     output = check([], ["--environment"])
+    assert check([], ["--environment", "--no-interpolate"]) == output
     assert "COMPOSE_PROJECT_NAME=demo\n" in output
     assert "Z=host\n" in output and "EMPTY=\n" in output
     assert "VALUE=x=y $Z\n" in output and "UNUSED=yes\n" in output
@@ -937,6 +1044,7 @@ def compare_environment(docker, wick, directory):
     env.pop("PWD")
     (cwd / ".env").write_text("PWD=ignored\nREF=$PWD\n")
     output = check([], ["--environment"])
+    assert check([], ["--environment", "--no-interpolate"]) == output
     assert f"PWD={cwd.resolve()}\n" in output and f"REF={cwd.resolve()}\n" in output
     print("Matched config environment, precedence, selection and errors")
 
@@ -1346,8 +1454,9 @@ services:
         assert {key.split("-", 2)[2] for key in doc["target"]} == expected
     # Pinned images and build-only services can be locked without a daemon.
     file.write_text("services:\n  app: {image: alpine:3@sha256:" + "a" * 64 +
-                    "}\n  build: {build: .}\n")
-    for flags in ([], ["app"], ["build"]):
+                    "}\n  build: {build: .}\n  dev: {profiles: [dev], image: alpine:3@sha256:" +
+                    "b" * 64 + "}\n")
+    for flags in ([], ["app"], ["build"], ["--no-interpolate"], ["--no-interpolate", "app"]):
         args = ["config", "--lock-image-digests", "--format", "json", *flags]
         expected, actual = [json.loads(invoke(cli, args, cwd)) for cli in (docker, wick)]
         assert expected == actual, (args, expected, actual)
@@ -1360,6 +1469,7 @@ services:
     compare_environment(docker, wick, cwd)
     compare_consistency(docker, wick, cwd)
     compare_path_resolution(docker, wick, cwd)
+    compare_no_interpolate(docker, wick, cwd, evidence)
     if destination := os.environ.get("WICK_COMPAT_RESULTS"):
         Path(destination).write_text(json.dumps(evidence, sort_keys=True, indent=2) + "\n")
     print(f"Matched {len(CASES)} projects across 6 config modes and {len(INVALID)} errors")

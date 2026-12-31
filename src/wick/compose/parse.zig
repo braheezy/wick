@@ -20,7 +20,9 @@ tags: ?*Tags,
 pub const Tags = std.AutoHashMapUnmanaged([*]const u8, enum { reset, override });
 // Shared across files. Aliases copy mutable nodes and borrow immutable scalar
 // bytes, but every use still counts toward serialized work and tree depth.
+pub const Scalars = std.AutoHashMapUnmanaged([*]const u8, Value);
 pub const Budget = struct {
+    scalars: ?*Scalars = null,
     events: u16 = 8192,
     copies: u16 = 32768,
     bytes: usize = 4 * 1024 * 1024,
@@ -161,6 +163,9 @@ fn node(self: *Parser, depth: u8, key: ?[]const u8) anyerror!Value {
             if (self.event.scalar.style == .plain) {
                 if (text.len == 0 or std.mem.eql(u8, text, "~") or
                     std.ascii.eqlIgnoreCase(text, "null")) return .null;
+                if (self.budget.scalars) |values| {
+                    if (plainValue(text)) |entry| try values.put(arena, text.ptr, entry);
+                }
                 if (self.event.scalar.anchor != null or
                     std.mem.eql(u8, key orelse "", "user") or
                     std.mem.eql(u8, key orelse "", "sbom") or
@@ -173,6 +178,19 @@ fn node(self: *Parser, depth: u8, key: ?[]const u8) anyerror!Value {
         },
         else => return error.InvalidYaml,
     }
+}
+
+fn plainValue(text: []const u8) ?Value {
+    if (std.ascii.eqlIgnoreCase(text, "true")) return .{ .bool = true };
+    if (std.ascii.eqlIgnoreCase(text, "false")) return .{ .bool = false };
+    if (std.fmt.parseInt(i64, text, 10)) |number| {
+        return .{ .integer = number };
+    } else |_| {}
+    if (std.mem.findAny(u8, text, ".eE") != null) {
+        const number = std.fmt.parseFloat(f64, text) catch return null;
+        if (std.math.isFinite(number)) return .{ .float = number };
+    }
+    return null;
 }
 
 fn scalar(self: *Parser) ![]const u8 {

@@ -14,6 +14,7 @@ project: Map = .empty,
 defaults: []const Map = &.{},
 files: Map = .empty,
 project_name: ?Str = null,
+interpolate: bool = true,
 working_directory: ?Str = null,
 files_left: usize = 256,
 input_left: usize = 2 * 1024 * 1024,
@@ -159,6 +160,7 @@ fn expandInto(self: *Variables, input: Str, scope: Scope, out: *std.ArrayList(u8
 // YAML is bounded to 16 levels by parse.zig. Mapping keys are literal.
 // Config is the last consumer and escapes dollars for another Compose read.
 pub fn transform(self: *Variables, value: *Value, comptime config: bool) anyerror!void {
+    if (!self.interpolate) return;
     switch (value.*) {
         .string => |text| {
             if (std.mem.findScalar(u8, text, '$') == null) return;

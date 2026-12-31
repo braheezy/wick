@@ -44,8 +44,8 @@ const Scope = enum {
     }
 };
 
-pub fn apply(arena: Allocator, base: *Map, layer: Map, tags: *parser.Tags, location: *Location) !void {
-    try mappings(arena, base, layer, .project, tags, 0, location);
+pub fn apply(arena: Allocator, base: *Map, layer: Map, tags: *parser.Tags, location: *Location, raw: bool) !void {
+    try mappings(arena, base, layer, .project, tags, 0, location, raw);
     if (tags.count() != 0) return error.UnsupportedTag;
 }
 
@@ -65,8 +65,8 @@ fn clearsList(scope: Scope, key: Str, value: Value) bool {
         eq(key, "label_file");
 }
 
-pub fn inherit(arena: Allocator, inherited: *Map, child: Map, tags: *parser.Tags, location: *Location) !void {
-    try mappings(arena, inherited, child, .service, tags, 2, location);
+pub fn inherit(arena: Allocator, inherited: *Map, child: Map, tags: *parser.Tags, location: *Location, raw: bool) !void {
+    try mappings(arena, inherited, child, .service, tags, 2, location, raw);
 }
 
 fn mappings(
@@ -77,6 +77,7 @@ fn mappings(
     tags: *parser.Tags,
     depth: u8,
     location: *Location,
+    raw: bool,
 ) anyerror!void {
     if (depth >= 16) return error.TooDeep;
     for (layer.keys(), layer.values()) |key, value| {
@@ -107,18 +108,49 @@ fn mappings(
         var left = previous orelse Value.null;
         var right = value;
         if (left != .null and right != .null) {
+            if (raw and child == .pairs) {
+                try base.put(arena, key, try rawPairs(arena, scope, key, left, right));
+                continue;
+            }
             left = try canonical(arena, scope, key, left);
             right = try canonical(arena, scope, key, right);
         }
         if (right == .object) {
             var merged: Map = if (left == .object) left.object else .empty;
-            try mappings(arena, &merged, right.object, child, tags, depth + 1, location);
+            try mappings(arena, &merged, right.object, child, tags, depth + 1, location, raw);
             right = .{ .object = merged };
         } else if (left == .array and right == .array) {
-            right = try sequence(arena, scope, key, left.array, right.array, location);
+            right = try sequence(arena, scope, key, left.array, right.array, location, raw);
         }
         try base.put(arena, key, right);
     }
+}
+
+// compose-go v2.17.0 override/merge.go mergeKeyValueSequence emits list
+// entries for the untyped model, retaining nulls as bare keys.
+fn rawPairs(arena: Allocator, scope: Scope, key: Str, left: Value, right: Value) !Value {
+    var merged: Map = .empty;
+    for ([_]Value{ left, right }) |value| {
+        const pairs = try canonical(arena, scope, key, value);
+        if (pairs != .object) return error.InvalidEnvironment;
+        const keys = try arena.dupe(Str, pairs.object.keys());
+        if (value == .object) std.mem.sort(Str, keys, {}, struct {
+            fn less(_: void, a: Str, b: Str) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.less);
+        for (keys) |name| try merged.put(arena, name, pairs.object.get(name).?);
+    }
+    var list = std.json.Array.init(arena);
+    for (merged.keys(), merged.values()) |name, entry| {
+        const text = switch (entry) {
+            .null => name,
+            .string => try std.fmt.allocPrint(arena, "{s}={s}", .{ name, entry.string }),
+            else => return error.InvalidEnvironment,
+        };
+        try list.append(.{ .string = text });
+    }
+    return .{ .array = list };
 }
 
 // Convert shorthand only at a merge boundary. In particular a bare
@@ -167,6 +199,7 @@ fn sequence(
     base: std.json.Array,
     layer: std.json.Array,
     location: *Location,
+    raw: bool,
 ) !Value {
     var items = base;
     const unique = (scope == .service and (eq(key, "ports") or eq(key, "volumes") or
@@ -181,7 +214,7 @@ fn sequence(
     for ([_]std.json.Array{ base, layer }) |list| {
         for (list.items, 0..) |item, i| {
             errdefer location.index = i;
-            const id = try identity(arena, scope, key, item);
+            const id = try identity(arena, scope, key, item, raw);
             try indexed.put(arena, id, item);
         }
     }
@@ -190,8 +223,12 @@ fn sequence(
     return .{ .array = items };
 }
 
-fn identity(arena: Allocator, scope: Scope, key: Str, item: Value) !Str {
-    if (eq(key, "volumes")) return @import("resources.zig").mountTarget(arena, item);
+fn identity(arena: Allocator, scope: Scope, key: Str, item: Value, raw: bool) !Str {
+    if (eq(key, "volumes")) {
+        const resources = @import("resources.zig");
+        if (raw) return resources.rawMountTarget(item);
+        return resources.mountTarget(arena, item);
+    }
     if (eq(key, "secrets")) {
         var source = item;
         if (item == .object) {
@@ -204,6 +241,11 @@ fn identity(arena: Allocator, scope: Scope, key: Str, item: Value) !Str {
         if (source != .string) return error.InvalidSecret;
         if (scope == .build) return source.string;
         return std.fmt.allocPrint(arena, "/run/secrets/{s}", .{source.string});
+    }
+    if (raw and eq(key, "ports") and item == .object) {
+        const target = item.object.get("target") orelse return error.MissingPublishedPort;
+        if (target != .string) return error.ExpectedString;
+        return std.json.Stringify.valueAlloc(arena, item, .{});
     }
     if (item != .string) return error.ExpectedString;
     if (eq(key, "ports")) {

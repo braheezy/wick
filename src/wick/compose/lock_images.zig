@@ -11,6 +11,7 @@ const A = std.mem.Allocator;
 const Options = struct {
     environ: std.process.Environ,
     json: bool,
+    interpolate: bool,
     quiet: bool,
     path: Str,
 };
@@ -52,7 +53,7 @@ pub fn run(a: A, project: std.json.Value, options: Options, out: *std.Io.Writer)
     if (options.quiet) return;
     var buffered: std.Io.Writer.Allocating = .init(a);
     const writer = if (options.path.len == 0) out else &buffered.writer;
-    try render(a, lock, options.json, writer);
+    try render(a, lock, options, writer);
     if (options.path.len != 0) try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = options.path,
         .data = buffered.written(),
@@ -85,8 +86,14 @@ fn resolve(a: A, config: registry, socket: Str, name: Str) !Str {
     return std.fmt.allocPrint(a, "{s}@{s}", .{ name, parsed.Descriptor.digest });
 }
 
-fn render(a: A, lock: Map, json: bool, out: *std.Io.Writer) !void {
-    if (json) {
+fn render(a: A, lock: Map, options: Options, out: *std.Io.Writer) !void {
+    if (options.json) {
+        if (!options.interpolate) {
+            try std.json.Stringify.value(.{
+                .services = std.json.Value{ .object = lock },
+            }, .{ .whitespace = .indent_2 }, out);
+            return out.writeByte('\n');
+        }
         for (lock.values()) |*entry| {
             try entry.object.put(a, "command", .null);
             try entry.object.put(a, "entrypoint", .null);

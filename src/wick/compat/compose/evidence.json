@@ -778,6 +778,9 @@
     "both-files",
     "both-networks",
     "config-hash-unknown-service",
+    "config-no-interpolate-boolean",
+    "config-no-interpolate-invalid-shape",
+    "config-no-interpolate-unknown-field",
     "cycle",
     "duplicate",
     "invalid-labels",
@@ -810,5 +813,5 @@
     "watch-path",
     "watch-target"
   ],
-  "suite_sha256": "37a341804366df704a6f17f80e1650fae9f41738cd371236a91ad8b675015639"
+  "suite_sha256": "3f379eef191d69ce674b2ae00af0b28dbd3becdaecd47250295b2265ab977b9c"
 }

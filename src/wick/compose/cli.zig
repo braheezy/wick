@@ -75,6 +75,7 @@ const Invocation = struct {
     resolve_files: bool = true,
     check_consistency: bool = true,
     resolve_paths: bool = true,
+    interpolate: bool = true,
     output: Output = .json,
     output_path: Str = "",
     lock_digests: bool = false,
@@ -172,6 +173,7 @@ const Invocation = struct {
             .build => .build,
             .up, .run, .plan => .launch,
         };
+        if (!self.interpolate and !self.rawConfig()) return .config;
         return switch (self.output) {
             .services => if (self.check_consistency) .inspect else .service_names,
             .profiles => if (self.selection.mode == .config_target) .service_names else .inspect,
@@ -269,6 +271,10 @@ const Invocation = struct {
                 self.check_consistency = !eq(u8, token.value, "true");
                 continue;
             }
+            if (flag == .@"no-interpolate") {
+                self.interpolate = !eq(u8, token.value, "true");
+                continue;
+            }
             if (flag == .@"no-env-resolution") {
                 self.resolve_files = !eq(u8, token.value, "true");
                 continue;
@@ -307,7 +313,7 @@ const Invocation = struct {
             };
         }
         if (quiet and self.output == .json) self.output = .quiet;
-        if (yaml_format and !self.lock_digests and !quiet) return error.Usage;
+        if (yaml_format and !self.lock_digests and !quiet and self.interpolate) return error.Usage;
         if (self.hash_services.len != 0) {
             switch (self.output) {
                 .services, .networks, .volumes => {},
@@ -315,6 +321,19 @@ const Invocation = struct {
             }
             self.selection.targets = .empty;
         }
+        try self.selectConfigTargets(environment);
+        // Compose v5.8.1 cmd/compose/config.go loads resource lists without
+        // resolving service env files.
+        switch (self.output) {
+            .services, .networks, .volumes => self.resolve_files = false,
+            .profiles => if (self.interpolate) {
+                self.resolve_files = false;
+            },
+            else => {},
+        }
+    }
+
+    fn selectConfigTargets(self: *Invocation, environment: bool) !void {
         if (!self.check_consistency) {
             // Compose v5.8.1 config lists these resources before service selection.
             switch (self.output) {
@@ -322,18 +341,28 @@ const Invocation = struct {
                 else => {},
             }
         }
-        if (self.selection.targets.count() != 0) {
-            if (!environment and !self.lock_digests and self.check_consistency) return error.Usage;
-            self.selection.mode = if (self.check_consistency) .startup else .config_target;
-        }
         // Resource selectors and quiet take precedence over environment output.
         if (environment and self.output == .json) self.output = .environment;
-        // Compose v5.8.1 cmd/compose/config.go loads resource lists without
-        // resolving service env files.
-        switch (self.output) {
-            .services, .profiles, .networks, .volumes => self.resolve_files = false,
-            else => {},
+        if (self.selection.targets.count() != 0 and self.rawConfig()) {
+            if (self.output != .services) std.log.warn(
+                "service filtering is not applied with --no-interpolate",
+                .{},
+            );
+            self.selection.targets = .empty;
         }
+        if (self.selection.targets.count() != 0) {
+            if (self.interpolate and !environment and !self.lock_digests and
+                self.check_consistency) return error.Usage;
+            self.selection.mode = if (self.check_consistency) .startup else .config_target;
+        }
+    }
+
+    fn rawConfig(self: *const Invocation) bool {
+        if (self.interpolate) return false;
+        return switch (self.output) {
+            .json, .quiet, .services => true,
+            else => false,
+        };
     }
 
     fn lifecycleScanner(self: *const Invocation, op: plan.Command, flags: Args) Scanner {
@@ -530,6 +559,7 @@ pub fn run(
     defer c.free(absolute);
     const fallback = std.fs.path.basename(std.mem.span(absolute));
     var vars = @import("Variables.zig"){ .arena = arena, .host = environ };
+    vars.interpolate = options.interpolate;
     try vars.resolveWorkingDirectory();
     try @import("dotenv.zig").project(&vars, std.mem.span(absolute), options.env_files.items);
     const parallel = options.parallel orelse if (vars.lookup("COMPOSE_PARALLEL_LIMIT")) |value|
@@ -545,6 +575,7 @@ pub fn run(
         .resolve_files = options.resolve_files,
         .check_consistency = options.check_consistency,
         .resolve_paths = options.resolve_paths,
+        .raw_config = options.rawConfig(),
         .fallback = fallback,
         .directory = std.mem.span(absolute),
         .override = options.project,
@@ -613,6 +644,7 @@ pub fn run(
         return @import("lock_images.zig").run(arena, result, .{
             .environ = environ,
             .json = options.config_json,
+            .interpolate = options.interpolate,
             .quiet = options.output == .quiet,
             .path = options.output_path,
         }, out);

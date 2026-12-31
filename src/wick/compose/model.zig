@@ -19,6 +19,7 @@ const Options = struct {
     resolve_paths: bool = true,
     // Compose v5.8.1 config --no-consistency; compose-go v2.17.0 loader/validate.go.
     check_consistency: bool = true,
+    raw_config: bool = false,
     resolve_labels: bool = true,
     fallback: Str,
     directory: Str = "/",
@@ -39,52 +40,25 @@ pub fn normalize(arena: Allocator, input: Str, options: Options) !Value {
 
 pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !Value {
     assertConsistencyScope(options);
-    const parser = @import("parse.zig");
-    const merge = @import("merge.zig");
-    if (inputs.len == 0 or inputs.len > merge.files_max) return error.InvalidFileCount;
     var scratch: Diagnostic = .{};
     const diagnostic = options.diagnostic orelse &scratch;
     diagnostic.* = .{};
-    var documents: [merge.files_max]Map = undefined;
-    var directives: [merge.files_max]parser.Tags = @splat(.empty);
-    var budget: parser.Budget = .{};
-    var bytes_left: usize = parser.bytes_max;
     var empty = Variables{ .arena = arena };
     const vars = options.variables orelse &empty;
-    var declared = options.fallback;
-    for (inputs, 0..) |input, i| {
-        if (input.len > bytes_left) return error.ProjectTooLarge;
-        bytes_left -= input.len;
-        const tags = &directives[i];
-        const raw = try parser.parse(arena, input, &budget, tags);
-        if (raw != .object) return error.ExpectedProject;
-        documents[i] = raw.object;
-        if (raw.object.get("name")) |v| declared = try vars.expand(try string(v), .{});
-    }
-    const override = options.override orelse vars.lookup("COMPOSE_PROJECT_NAME");
-    const name = override orelse try projectName(arena, declared);
-    if (name.len == 0 or !std.ascii.isAlphanumeric(name[0])) return error.InvalidProjectName;
-    for (name) |byte| {
-        if (!std.ascii.isLower(byte) and !std.ascii.isDigit(byte) and
-            byte != '-' and byte != '_') return error.InvalidProjectName;
-    }
-    vars.project_name = name;
-    var resolver = @import("extends.zig"){
-        .vars = vars,
-        .budget = &budget,
-        .remaining = bytes_left,
-        .resolve_paths = options.resolve_paths,
-    };
-    var loader = @import("include.zig"){ .diagnostic = diagnostic };
-    var project: Map = .empty;
-    for (documents[0..inputs.len], 0..) |doc, i| {
-        const layer = try loader.expand(&resolver, doc, options.directory, &directives[i]);
-        if (i == 0) {
-            if (directives[i].count() != 0) return error.UnsupportedTag;
-            project = layer;
-        } else try merge.apply(arena, &project, layer, &directives[i], diagnostic);
-    }
-    if (resolver.external_tags.count() != 0) return error.UnsupportedTag;
+    var scalars: @import("parse.zig").Scalars = .empty;
+    var project = try loadProject(arena, inputs, options, vars, &scalars, diagnostic);
+    const name = vars.project_name.?;
+    var defaults: Selection = .{};
+    const selection = options.selection orelse &defaults;
+    if (options.raw_config) return @import("raw_config.zig").normalize(
+        arena,
+        project,
+        name,
+        options.pathDirectory(),
+        selection,
+        scalars,
+        diagnostic,
+    );
     try options.scope.project(&project, if (options.selection) |sel| sel.dependencies else false, diagnostic);
     const declarations = try projectFields(arena, project, diagnostic);
     _ = project.orderedRemove("version");
@@ -94,8 +68,6 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
     if (services != .object or services.object.count() == 0) return error.ExpectedServices;
     if (services.object.count() > services_max) return error.TooManyServices;
     const path_directory = options.pathDirectory();
-    var defaults: Selection = .{};
-    const selection = options.selection orelse &defaults;
     for (services.object.keys(), services.object.values()) |key, *service| {
         if (key.len == 0) return error.InvalidServiceName;
         for (key) |byte| {
@@ -177,6 +149,66 @@ fn validateGraphs(selected: Map, selection: *const Selection, check_consistency:
     if (!check_consistency) return;
     _ = try order(selected);
     if (selection.needsBuildGraph()) try @import("build_config.zig").validateGraph(selected);
+}
+
+fn loadProject(
+    arena: Allocator,
+    inputs: []const Str,
+    options: Options,
+    vars: *Variables,
+    scalars: *@import("parse.zig").Scalars,
+    diagnostic: *Diagnostic,
+) !Map {
+    const parser = @import("parse.zig");
+    const merge = @import("merge.zig");
+    if (inputs.len == 0 or inputs.len > merge.files_max) return error.InvalidFileCount;
+    var documents: [merge.files_max]Map = undefined;
+    var directives: [merge.files_max]parser.Tags = @splat(.empty);
+    var budget: parser.Budget = .{ .scalars = if (options.raw_config) scalars else null };
+    var bytes_left: usize = parser.bytes_max;
+    var declared = options.fallback;
+    for (inputs, 0..) |input, i| {
+        if (input.len > bytes_left) return error.ProjectTooLarge;
+        bytes_left -= input.len;
+        const tags = &directives[i];
+        const raw = try parser.parse(arena, input, &budget, tags);
+        if (raw != .object) return error.ExpectedProject;
+        documents[i] = raw.object;
+        if (raw.object.get("name")) |v| {
+            declared = try string(v);
+            if (vars.interpolate) declared = try vars.expand(declared, .{});
+        }
+    }
+    const override = options.override orelse vars.lookup("COMPOSE_PROJECT_NAME");
+    const normalized = try projectName(arena, declared);
+    const name = override orelse if (normalized.len == 0 and !vars.interpolate)
+        try projectName(arena, options.fallback)
+    else
+        normalized;
+    if (name.len == 0 or !std.ascii.isAlphanumeric(name[0])) return error.InvalidProjectName;
+    for (name) |byte| {
+        if (!std.ascii.isLower(byte) and !std.ascii.isDigit(byte) and
+            byte != '-' and byte != '_') return error.InvalidProjectName;
+    }
+    vars.project_name = name;
+    var resolver = @import("extends.zig"){
+        .vars = vars,
+        .budget = &budget,
+        .remaining = bytes_left,
+        .resolve_paths = options.resolve_paths,
+        .raw_config = options.raw_config,
+    };
+    var loader = @import("include.zig"){ .diagnostic = diagnostic };
+    var project: Map = .empty;
+    for (documents[0..inputs.len], 0..) |doc, i| {
+        const layer = try loader.expand(&resolver, doc, options.directory, &directives[i]);
+        if (i == 0) {
+            if (directives[i].count() != 0) return error.UnsupportedTag;
+            project = layer;
+        } else try merge.apply(arena, &project, layer, &directives[i], diagnostic, options.raw_config);
+    }
+    if (resolver.external_tags.count() != 0) return error.UnsupportedTag;
+    return project;
 }
 
 fn projectFields(arena: Allocator, project: Map, diagnostic: *Diagnostic) !@import("network.zig").Definitions {

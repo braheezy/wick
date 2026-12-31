@@ -141,7 +141,7 @@ fn mergeRunVolumes(arena: Allocator, project: Map, declared: Map, run: RunVolume
 
 // Keep the mount type explicit when a relative inherited path loses its ./ prefix.
 pub fn rebaseShortBind(arena: Allocator, raw: Str, path: Str) !Value {
-    const spec = try Mount.short(raw);
+    const spec = try Mount.short(raw, false);
     if (!spec.bind) return error.InvalidVolumeSource;
     var map: Map = .empty;
     try map.put(arena, "type", .{ .string = "bind" });
@@ -150,6 +150,41 @@ pub fn rebaseShortBind(arena: Allocator, raw: Str, path: Str) !Value {
     if (spec.ro) try map.put(arena, "read_only", .{ .string = "true" });
     try map.put(arena, "bind", .{ .object = .empty });
     return .{ .object = map };
+}
+
+// Raw config retains mount syntax that cannot be decoded before interpolation.
+pub fn rawMounts(arena: Allocator, value: Value, directory: ?Str) !void {
+    if (value != .array) return error.ExpectedMountList;
+    for (value.array.items) |*item| {
+        if (item.* == .string) {
+            const spec = Mount.short(item.string, true) catch continue;
+            var map: Map = .empty;
+            const kind: Str = if (spec.bind) "bind" else "volume";
+            try map.put(arena, "type", .{ .string = kind });
+            if (spec.source) |source| try map.put(arena, "source", .{ .string = source });
+            try map.put(arena, "target", .{ .string = spec.target });
+            if (spec.ro) try map.put(arena, "read_only", .{ .bool = true });
+            var options: Map = .empty;
+            if (spec.bind) try options.put(arena, "create_host_path", .{ .bool = true });
+            try map.put(arena, kind, .{ .object = options });
+            item.* = .{ .object = map };
+        }
+        if (item.* != .object) continue;
+        const kind = item.object.get("type") orelse continue;
+        if (kind != .string or !eq(u8, kind.string, "bind")) continue;
+        const source = item.object.getPtr("source") orelse continue;
+        if (source.* != .string) return error.InvalidVolumeSource;
+        source.string = try @import("paths.zig").resolve(arena, directory, source.string);
+    }
+}
+
+pub fn rawMountTarget(value: Value) !Str {
+    if (value == .string) {
+        const spec = Mount.short(value.string, true) catch return value.string;
+        return spec.target;
+    }
+    if (value != .object) return error.ExpectedMount;
+    return Mount.text(value.object, "target");
 }
 
 pub fn mountTarget(arena: Allocator, value: Value) !Str {
@@ -188,7 +223,7 @@ const Mount = struct {
     }
 
     fn parseRaw(arena: Allocator, value: Value) !Mount {
-        if (value == .string) return short(value.string);
+        if (value == .string) return short(value.string, false);
         if (value != .object) return error.ExpectedMount;
         const input = value.object;
         const Field = @import("compose_fields").ServiceMount;
@@ -230,19 +265,19 @@ const Mount = struct {
         return v.string;
     }
 
-    fn short(raw: Str) !Mount {
-        var parts = std.mem.splitScalar(u8, raw, ':');
-        const source = parts.first();
-        const target = parts.next() orelse return .{
+    fn short(raw: Str, template: bool) !Mount {
+        const parts = try mountParts(raw, template);
+        const source = parts[0].?;
+        const target = parts[1] orelse return .{
             .source = null,
             .target = source,
             .ro = false,
             .bind = false,
             .options = .empty,
         };
-        const mode = parts.next() orelse "rw";
+        const mode = parts[2] orelse "rw";
         const ro = eq(u8, mode, "ro");
-        if ((!ro and !eq(u8, mode, "rw")) or parts.next() != null) return error.UnsupportedMountMode;
+        if (!ro and !eq(u8, mode, "rw")) return error.UnsupportedMountMode;
         return .{
             .source = source,
             .target = target,
@@ -252,6 +287,29 @@ const Mount = struct {
         };
     }
 };
+
+// A colon inside an unresolved braced expression is part of the source or
+// target, as in ${SOURCE:-./data}:/data. Runtime mounts retain normal parsing.
+fn mountParts(raw: Str, template: bool) ![3]?Str {
+    var parts: [3]?Str = @splat(null);
+    var count: usize = 0;
+    var start: usize = 0;
+    var depth: usize = 0;
+    for (raw, 0..) |byte, i| {
+        if (template) {
+            if (byte == '{' and (depth != 0 or (i > 0 and raw[i - 1] == '$'))) depth += 1;
+            if (byte == '}' and depth != 0) depth -= 1;
+        }
+        if (byte != ':' or depth != 0) continue;
+        if (count == parts.len - 1) return error.UnsupportedMountMode;
+        parts[count] = raw[start..i];
+        count += 1;
+        start = i + 1;
+    }
+    if (depth != 0) return error.UnsupportedMountMode;
+    parts[count] = raw[start..];
+    return parts;
+}
 
 fn validName(key: Str) bool {
     for (key) |byte| {
@@ -307,6 +365,30 @@ pub fn expose(arena: Allocator, value: *Value) !void {
         count += 1;
     }
     value.array.items.len = count;
+}
+
+// Raw config also canonicalizes anonymous published ports, which do not
+// require a fixed host port. Runtime planning still uses ports().
+pub fn rawPort(arena: Allocator, item: *Value) !void {
+    if (item.* != .string) return error.ExpectedShortPort;
+    if (std.mem.findScalar(u8, item.string, ':') != null) {
+        var list = std.json.Array.init(arena);
+        try list.append(item.*);
+        try ports(arena, .{ .array = list });
+        item.* = list.items[0];
+        return;
+    }
+    var spec = std.mem.splitScalar(u8, item.string, '/');
+    const target = try port(spec.first());
+    const protocol = spec.next() orelse "tcp";
+    if (spec.next() != null) return error.UnsupportedProtocol;
+    if (!eq(u8, protocol, "tcp") and !eq(u8, protocol, "udp"))
+        return error.UnsupportedProtocol;
+    var map: Map = .empty;
+    try map.put(arena, "mode", .{ .string = "ingress" });
+    try map.put(arena, "target", .{ .integer = target });
+    try map.put(arena, "protocol", .{ .string = protocol });
+    item.* = .{ .object = map };
 }
 
 pub fn ports(arena: Allocator, value: Value) !void {

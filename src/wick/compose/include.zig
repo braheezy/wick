@@ -39,7 +39,7 @@ pub fn expand(
     for (includes.array.items) |item| {
         const spec = try Spec.parse(vars.arena, directory, item);
         var base = try self.load(resolver, spec, directory);
-        try merge.apply(vars.arena, &base, project, tags, self.diagnostic);
+        try merge.apply(vars.arena, &base, project, tags, self.diagnostic, resolver.raw_config);
         project = base;
     }
     self.diagnostic.* = .{};
@@ -109,6 +109,7 @@ fn load(self: *Loader, parent: *Resolver, spec: Spec, directory: Str) !Map {
         .budget = parent.budget,
         .remaining = parent.remaining,
         .resolve_paths = parent.resolve_paths,
+        .raw_config = parent.raw_config,
     };
     var project: Map = .empty;
     for (spec.paths, 0..) |path, i| {
@@ -133,7 +134,7 @@ fn load(self: *Loader, parent: *Resolver, spec: Spec, directory: Str) !Map {
         if (i == 0) {
             if (tags.count() != 0) return error.UnsupportedTag;
             project = layer;
-        } else try merge.apply(arena, &project, layer, &tags, self.diagnostic);
+        } else try merge.apply(arena, &project, layer, &tags, self.diagnostic, parent.raw_config);
     }
     if (resolver.external_tags.count() != 0) return error.UnsupportedTag;
     parent.remaining = resolver.remaining;
@@ -143,11 +144,11 @@ fn load(self: *Loader, parent: *Resolver, spec: Spec, directory: Str) !Map {
         spec.directory,
         parent.resolve_paths or spec.absolute_directory,
     );
-    try prepare(vars, base, &project);
+    try prepare(vars, base, &project, parent.raw_config);
     return project;
 }
 
-fn prepare(vars: *@import("Variables.zig"), directory: Str, project: *Map) !void {
+fn prepare(vars: *@import("Variables.zig"), directory: Str, project: *Map, raw_config: bool) !void {
     const arena = vars.arena;
     var index = project.count();
     while (index > 0) {
@@ -170,15 +171,19 @@ fn prepare(vars: *@import("Variables.zig"), directory: Str, project: *Map) !void
     if (services != .object) return error.ExpectedServices;
     for (services.object.values()) |*service| {
         if (service.* != .object) return error.ExpectedService;
-        if (service.object.getPtr("environment")) |env| {
+        if (!raw_config) if (service.object.getPtr("environment")) |env| {
             const entries = try dotenv.mapping(vars, env.*, false);
             env.* = .{ .object = entries };
-        }
+        };
         if (service.object.getPtr("build")) |build| {
             if (build.* == .object and !build.object.contains("context"))
                 try build.object.put(arena, "context", .{ .string = "." });
         }
-        try Resolver.rebase(arena, directory, service.object);
+        if (raw_config) {
+            try @import("raw_config.zig").rebase(arena, directory, service.object);
+        } else {
+            try Resolver.rebase(arena, directory, service.object);
+        }
     }
 }
 
