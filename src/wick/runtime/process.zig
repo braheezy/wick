@@ -313,6 +313,7 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
         .User = o.opts.user,
         .Hostname = o.hostname,
         .StopSignal = o.stop_signal,
+        .StopTimeout = metadata.stop_timeout_s,
         .WorkingDir = o.opts.directory,
         .Env = o.opts.env.items,
         .Entrypoint = o.entry,

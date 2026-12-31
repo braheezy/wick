@@ -390,15 +390,15 @@ None
 </details>
 
 <details>
-<summary>container create — 39 of 104 flags accepted</summary>
+<summary>container create — 40 of 104 flags accepted</summary>
 
 **Accepted**
 
-`--add-host`, `--annotation`, `--attach`, `--blkio-weight`, `--cap-add`, `--cap-drop`, `--cgroup-parent`, `--cpus`, `--entrypoint`, `--env`, `--env-file`, `--hostname`, `--interactive`, `--ip`, `--label`, `--label-file`, `--memory`, `--mount`, `--name`, `--net`, `--net-alias`, `--network`, `--network-alias`, `--pid`, `--pids-limit`, `--platform`, `--privileged`, `--publish`, `--pull`, `--quiet`, `--read-only`, `--restart`, `--rm`, `--stop-signal`, `--tmpfs`, `--tty`, `--user`, `--volume`, `--workdir`
+`--add-host`, `--annotation`, `--attach`, `--blkio-weight`, `--cap-add`, `--cap-drop`, `--cgroup-parent`, `--cpus`, `--entrypoint`, `--env`, `--env-file`, `--hostname`, `--interactive`, `--ip`, `--label`, `--label-file`, `--memory`, `--mount`, `--name`, `--net`, `--net-alias`, `--network`, `--network-alias`, `--pid`, `--pids-limit`, `--platform`, `--privileged`, `--publish`, `--pull`, `--quiet`, `--read-only`, `--restart`, `--rm`, `--stop-signal`, `--stop-timeout`, `--tmpfs`, `--tty`, `--user`, `--volume`, `--workdir`
 
 **Unsupported**
 
-`--cgroupns`, `--cidfile`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--cpu-shares`, `--cpuset-cpus`, `--cpuset-mems`, `--device`, `--device-cgroup-rule`, `--disable-content-trust`, `--dns`, `--dns-opt`, `--dns-option`, `--dns-search`, `--domainname`, `--expose`, `--group-add`, `--health-cmd`, `--health-interval`, `--health-retries`, `--health-start-interval`, `--health-start-period`, `--health-timeout`, `--init`, `--ip6`, `--ipc`, `--isolation`, `--kernel-memory`, `--link`, `--link-local-ip`, `--log-driver`, `--log-opt`, `--mac-address`, `--memory-reservation`, `--memory-swap`, `--memory-swappiness`, `--no-healthcheck`, `--oom-kill-disable`, `--oom-score-adj`, `--publish-all`, `--security-opt`, `--shm-size`, `--stop-timeout`, `--storage-opt`, `--sysctl`, `--ulimit`, `--umask`, `--use-api-socket`, `--userns`, `--uts`, `--volume-driver`, `--volumes-from`
+`--cgroupns`, `--cidfile`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--cpu-shares`, `--cpuset-cpus`, `--cpuset-mems`, `--device`, `--device-cgroup-rule`, `--disable-content-trust`, `--dns`, `--dns-opt`, `--dns-option`, `--dns-search`, `--domainname`, `--expose`, `--group-add`, `--health-cmd`, `--health-interval`, `--health-retries`, `--health-start-interval`, `--health-start-period`, `--health-timeout`, `--init`, `--ip6`, `--ipc`, `--isolation`, `--kernel-memory`, `--link`, `--link-local-ip`, `--log-driver`, `--log-opt`, `--mac-address`, `--memory-reservation`, `--memory-swap`, `--memory-swappiness`, `--no-healthcheck`, `--oom-kill-disable`, `--oom-score-adj`, `--publish-all`, `--security-opt`, `--shm-size`, `--storage-opt`, `--sysctl`, `--ulimit`, `--umask`, `--use-api-socket`, `--userns`, `--uts`, `--volume-driver`, `--volumes-from`
 
 **Outside Wick’s scope**
 
@@ -528,15 +528,15 @@ None
 </details>
 
 <details>
-<summary>container run — 42 of 107 flags accepted</summary>
+<summary>container run — 43 of 107 flags accepted</summary>
 
 **Accepted**
 
-`--add-host`, `--annotation`, `--attach`, `--cap-add`, `--cap-drop`, `--cgroup-parent`, `--cidfile`, `--cpus`, `--detach`, `--detach-keys`, `--entrypoint`, `--env`, `--env-file`, `--hostname`, `--interactive`, `--ip`, `--label`, `--label-file`, `--memory`, `--mount`, `--name`, `--net`, `--net-alias`, `--network`, `--network-alias`, `--pid`, `--pids-limit`, `--platform`, `--privileged`, `--publish`, `--pull`, `--quiet`, `--read-only`, `--restart`, `--rm`, `--sig-proxy`, `--stop-signal`, `--tmpfs`, `--tty`, `--user`, `--volume`, `--workdir`
+`--add-host`, `--annotation`, `--attach`, `--cap-add`, `--cap-drop`, `--cgroup-parent`, `--cidfile`, `--cpus`, `--detach`, `--detach-keys`, `--entrypoint`, `--env`, `--env-file`, `--hostname`, `--interactive`, `--ip`, `--label`, `--label-file`, `--memory`, `--mount`, `--name`, `--net`, `--net-alias`, `--network`, `--network-alias`, `--pid`, `--pids-limit`, `--platform`, `--privileged`, `--publish`, `--pull`, `--quiet`, `--read-only`, `--restart`, `--rm`, `--sig-proxy`, `--stop-signal`, `--stop-timeout`, `--tmpfs`, `--tty`, `--user`, `--volume`, `--workdir`
 
 **Unsupported**
 
-`--blkio-weight`, `--cgroupns`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--cpu-shares`, `--cpuset-cpus`, `--cpuset-mems`, `--device`, `--device-cgroup-rule`, `--disable-content-trust`, `--dns`, `--dns-opt`, `--dns-option`, `--dns-search`, `--domainname`, `--expose`, `--group-add`, `--health-cmd`, `--health-interval`, `--health-retries`, `--health-start-interval`, `--health-start-period`, `--health-timeout`, `--init`, `--ip6`, `--ipc`, `--isolation`, `--kernel-memory`, `--link`, `--link-local-ip`, `--log-driver`, `--log-opt`, `--mac-address`, `--memory-reservation`, `--memory-swap`, `--memory-swappiness`, `--no-healthcheck`, `--oom-kill-disable`, `--oom-score-adj`, `--publish-all`, `--security-opt`, `--shm-size`, `--stop-timeout`, `--storage-opt`, `--sysctl`, `--ulimit`, `--umask`, `--use-api-socket`, `--userns`, `--uts`, `--volume-driver`, `--volumes-from`
+`--blkio-weight`, `--cgroupns`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--cpu-shares`, `--cpuset-cpus`, `--cpuset-mems`, `--device`, `--device-cgroup-rule`, `--disable-content-trust`, `--dns`, `--dns-opt`, `--dns-option`, `--dns-search`, `--domainname`, `--expose`, `--group-add`, `--health-cmd`, `--health-interval`, `--health-retries`, `--health-start-interval`, `--health-start-period`, `--health-timeout`, `--init`, `--ip6`, `--ipc`, `--isolation`, `--kernel-memory`, `--link`, `--link-local-ip`, `--log-driver`, `--log-opt`, `--mac-address`, `--memory-reservation`, `--memory-swap`, `--memory-swappiness`, `--no-healthcheck`, `--oom-kill-disable`, `--oom-score-adj`, `--publish-all`, `--security-opt`, `--shm-size`, `--storage-opt`, `--sysctl`, `--ulimit`, `--umask`, `--use-api-socket`, `--userns`, `--uts`, `--volume-driver`, `--volumes-from`
 
 **Outside Wick’s scope**
 
@@ -655,15 +655,15 @@ None
 </details>
 
 <details>
-<summary>create — 39 of 104 flags accepted</summary>
+<summary>create — 40 of 104 flags accepted</summary>
 
 **Accepted**
 
-`--add-host`, `--annotation`, `--attach`, `--blkio-weight`, `--cap-add`, `--cap-drop`, `--cgroup-parent`, `--cpus`, `--entrypoint`, `--env`, `--env-file`, `--hostname`, `--interactive`, `--ip`, `--label`, `--label-file`, `--memory`, `--mount`, `--name`, `--net`, `--net-alias`, `--network`, `--network-alias`, `--pid`, `--pids-limit`, `--platform`, `--privileged`, `--publish`, `--pull`, `--quiet`, `--read-only`, `--restart`, `--rm`, `--stop-signal`, `--tmpfs`, `--tty`, `--user`, `--volume`, `--workdir`
+`--add-host`, `--annotation`, `--attach`, `--blkio-weight`, `--cap-add`, `--cap-drop`, `--cgroup-parent`, `--cpus`, `--entrypoint`, `--env`, `--env-file`, `--hostname`, `--interactive`, `--ip`, `--label`, `--label-file`, `--memory`, `--mount`, `--name`, `--net`, `--net-alias`, `--network`, `--network-alias`, `--pid`, `--pids-limit`, `--platform`, `--privileged`, `--publish`, `--pull`, `--quiet`, `--read-only`, `--restart`, `--rm`, `--stop-signal`, `--stop-timeout`, `--tmpfs`, `--tty`, `--user`, `--volume`, `--workdir`
 
 **Unsupported**
 
-`--cgroupns`, `--cidfile`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--cpu-shares`, `--cpuset-cpus`, `--cpuset-mems`, `--device`, `--device-cgroup-rule`, `--disable-content-trust`, `--dns`, `--dns-opt`, `--dns-option`, `--dns-search`, `--domainname`, `--expose`, `--group-add`, `--health-cmd`, `--health-interval`, `--health-retries`, `--health-start-interval`, `--health-start-period`, `--health-timeout`, `--init`, `--ip6`, `--ipc`, `--isolation`, `--kernel-memory`, `--link`, `--link-local-ip`, `--log-driver`, `--log-opt`, `--mac-address`, `--memory-reservation`, `--memory-swap`, `--memory-swappiness`, `--no-healthcheck`, `--oom-kill-disable`, `--oom-score-adj`, `--publish-all`, `--security-opt`, `--shm-size`, `--stop-timeout`, `--storage-opt`, `--sysctl`, `--ulimit`, `--umask`, `--use-api-socket`, `--userns`, `--uts`, `--volume-driver`, `--volumes-from`
+`--cgroupns`, `--cidfile`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--cpu-shares`, `--cpuset-cpus`, `--cpuset-mems`, `--device`, `--device-cgroup-rule`, `--disable-content-trust`, `--dns`, `--dns-opt`, `--dns-option`, `--dns-search`, `--domainname`, `--expose`, `--group-add`, `--health-cmd`, `--health-interval`, `--health-retries`, `--health-start-interval`, `--health-start-period`, `--health-timeout`, `--init`, `--ip6`, `--ipc`, `--isolation`, `--kernel-memory`, `--link`, `--link-local-ip`, `--log-driver`, `--log-opt`, `--mac-address`, `--memory-reservation`, `--memory-swap`, `--memory-swappiness`, `--no-healthcheck`, `--oom-kill-disable`, `--oom-score-adj`, `--publish-all`, `--security-opt`, `--shm-size`, `--storage-opt`, `--sysctl`, `--ulimit`, `--umask`, `--use-api-socket`, `--userns`, `--uts`, `--volume-driver`, `--volumes-from`
 
 **Outside Wick’s scope**
 
@@ -1055,15 +1055,15 @@ None
 </details>
 
 <details>
-<summary>run — 42 of 107 flags accepted</summary>
+<summary>run — 43 of 107 flags accepted</summary>
 
 **Accepted**
 
-`--add-host`, `--annotation`, `--attach`, `--cap-add`, `--cap-drop`, `--cgroup-parent`, `--cidfile`, `--cpus`, `--detach`, `--detach-keys`, `--entrypoint`, `--env`, `--env-file`, `--hostname`, `--interactive`, `--ip`, `--label`, `--label-file`, `--memory`, `--mount`, `--name`, `--net`, `--net-alias`, `--network`, `--network-alias`, `--pid`, `--pids-limit`, `--platform`, `--privileged`, `--publish`, `--pull`, `--quiet`, `--read-only`, `--restart`, `--rm`, `--sig-proxy`, `--stop-signal`, `--tmpfs`, `--tty`, `--user`, `--volume`, `--workdir`
+`--add-host`, `--annotation`, `--attach`, `--cap-add`, `--cap-drop`, `--cgroup-parent`, `--cidfile`, `--cpus`, `--detach`, `--detach-keys`, `--entrypoint`, `--env`, `--env-file`, `--hostname`, `--interactive`, `--ip`, `--label`, `--label-file`, `--memory`, `--mount`, `--name`, `--net`, `--net-alias`, `--network`, `--network-alias`, `--pid`, `--pids-limit`, `--platform`, `--privileged`, `--publish`, `--pull`, `--quiet`, `--read-only`, `--restart`, `--rm`, `--sig-proxy`, `--stop-signal`, `--stop-timeout`, `--tmpfs`, `--tty`, `--user`, `--volume`, `--workdir`
 
 **Unsupported**
 
-`--blkio-weight`, `--cgroupns`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--cpu-shares`, `--cpuset-cpus`, `--cpuset-mems`, `--device`, `--device-cgroup-rule`, `--disable-content-trust`, `--dns`, `--dns-opt`, `--dns-option`, `--dns-search`, `--domainname`, `--expose`, `--group-add`, `--health-cmd`, `--health-interval`, `--health-retries`, `--health-start-interval`, `--health-start-period`, `--health-timeout`, `--init`, `--ip6`, `--ipc`, `--isolation`, `--kernel-memory`, `--link`, `--link-local-ip`, `--log-driver`, `--log-opt`, `--mac-address`, `--memory-reservation`, `--memory-swap`, `--memory-swappiness`, `--no-healthcheck`, `--oom-kill-disable`, `--oom-score-adj`, `--publish-all`, `--security-opt`, `--shm-size`, `--stop-timeout`, `--storage-opt`, `--sysctl`, `--ulimit`, `--umask`, `--use-api-socket`, `--userns`, `--uts`, `--volume-driver`, `--volumes-from`
+`--blkio-weight`, `--cgroupns`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--cpu-shares`, `--cpuset-cpus`, `--cpuset-mems`, `--device`, `--device-cgroup-rule`, `--disable-content-trust`, `--dns`, `--dns-opt`, `--dns-option`, `--dns-search`, `--domainname`, `--expose`, `--group-add`, `--health-cmd`, `--health-interval`, `--health-retries`, `--health-start-interval`, `--health-start-period`, `--health-timeout`, `--init`, `--ip6`, `--ipc`, `--isolation`, `--kernel-memory`, `--link`, `--link-local-ip`, `--log-driver`, `--log-opt`, `--mac-address`, `--memory-reservation`, `--memory-swap`, `--memory-swappiness`, `--no-healthcheck`, `--oom-kill-disable`, `--oom-score-adj`, `--publish-all`, `--security-opt`, `--shm-size`, `--storage-opt`, `--sysctl`, `--ulimit`, `--umask`, `--use-api-socket`, `--userns`, `--uts`, `--volume-driver`, `--volumes-from`
 
 **Outside Wick’s scope**
 

@@ -21,6 +21,7 @@ annotations: std.json.ObjectMap = .empty,
 create_streams: ?CreateStreams = null,
 extra_hosts: []const Str = &.{},
 restart_policy: RestartPolicy = .{},
+stop_timeout_s: ?u8 = null,
 start_attachment: ?StartAttachment = null,
 attachment: ?Attachment = null,
 cidfile: Str = "",
@@ -67,6 +68,7 @@ pub const ProcessMetadata = struct {
     create_streams: ?CreateStreams,
     extra_hosts: []const Str,
     restart_policy: RestartPolicy,
+    stop_timeout_s: ?u8 = null,
     cidfile: Str,
     quiet_pull: bool = false,
     detach_keys: Str,
@@ -81,6 +83,7 @@ pub fn resolveMetadata(self: Invocation, arena: std.mem.Allocator, env: std.proc
         .create_streams = self.create_streams,
         .extra_hosts = self.extra_hosts,
         .restart_policy = self.restart_policy,
+        .stop_timeout_s = self.stop_timeout_s,
         .cidfile = self.cidfile,
         .quiet_pull = self.quiet_pull,
         .detach_keys = self.detach_keys,
@@ -113,6 +116,7 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
     var create_streams: ?CreateStreams = null;
     var extra_hosts: std.ArrayList(Str) = .empty;
     var restart_text: Str = "no";
+    var stop_timeout_s: ?i64 = null;
     var auto_remove = false;
     var tty = false;
     var detached = false;
@@ -145,24 +149,22 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
                 cidfile = token.value;
                 continue;
             }
+            if (id == .@"stop-timeout") {
+                stop_timeout_s = try @import("../container/stop_timeout.zig").decimal(token.value);
+                continue;
+            }
             if (id == .restart) {
                 restart_text = token.value;
                 continue;
             }
             if (id == .rm) auto_remove = true;
             if (id == .tty) tty = std.mem.eql(u8, token.value, "true");
-            if (id == .pull and (target == .run or target == .create)) {
-                if (pull_index) |index| {
-                    argv.items[index] = token.value;
-                    continue;
-                }
-                pull_index = argv.items.len + 1;
-            }
-            if (id == .@"blkio-weight") {
-                _ = @import("../container/Limits.zig").blkioWeight(token.value) catch
-                    return error.Usage;
-            }
-            try appendFlag(arena, &argv, id, token.boolean, token.value);
+            try appendFlag(arena, &argv, &pull_index, .{
+                .target = target,
+                .id = id,
+                .boolean = token.boolean,
+                .value = token.value,
+            });
         } else {
             // Never reinterpret a literal after -- as a handler flag.
             if (token.value.len > 1 and token.value[0] == '-') return error.Usage;
@@ -193,6 +195,10 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
         .create_streams = create_streams,
         .extra_hosts = extra_hosts.items,
         .restart_policy = restart_policy,
+        .stop_timeout_s = if (stop_timeout_s) |seconds|
+            try @import("../container/stop_timeout.zig").validate(seconds)
+        else
+            null,
         .cidfile = cidfile,
         .quiet_pull = quiet_pull,
         .run_sig_proxy = run_sig_proxy,
@@ -205,8 +211,25 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
     };
 }
 
-fn appendFlag(arena: std.mem.Allocator, argv: *std.ArrayList(Text), id: schema.Flag, boolean: bool, value: Text) !void {
-    if (boolean and std.mem.eql(u8, value, "false")) {
+fn appendFlag(
+    arena: std.mem.Allocator,
+    argv: *std.ArrayList(Text),
+    pull_index: *?usize,
+    option: struct { target: schema.Command, id: schema.Flag, boolean: bool, value: Text },
+) !void {
+    const id = option.id;
+    const value = option.value;
+    if (id == .pull and (option.target == .run or option.target == .create)) {
+        if (pull_index.*) |index| {
+            argv.items[index] = value;
+            return;
+        }
+        pull_index.* = argv.items.len + 1;
+    }
+    if (id == .@"blkio-weight") {
+        _ = @import("../container/Limits.zig").blkioWeight(value) catch return error.Usage;
+    }
+    if (option.boolean and std.mem.eql(u8, value, "false")) {
         try argv.append(arena, try std.fmt.allocPrintSentinel(
             arena,
             "--{s}=false",
@@ -216,7 +239,7 @@ fn appendFlag(arena: std.mem.Allocator, argv: *std.ArrayList(Text), id: schema.F
         return;
     }
     try argv.append(arena, try std.fmt.allocPrintSentinel(arena, "--{s}", .{@tagName(id)}, 0));
-    if (!boolean) try argv.append(arena, value);
+    if (!option.boolean) try argv.append(arena, value);
 }
 
 fn parseRestartPolicy(text: Str, options: struct { auto_remove: bool, tty: bool }) !RestartPolicy {
@@ -827,5 +850,26 @@ test "all Docker build paths delegate attestation options to the shared builder"
         try t.expectEqualStrings("--sbom=false", routed.args[1]);
         try t.expectEqualStrings("--provenance", routed.args[2]);
         try t.expectEqualStrings("mode=max", routed.args[3]);
+    }
+}
+
+// Docker CLI v29.10.2 opts.go distinguishes an omitted timeout and explicit zero.
+test "run and create retain stop timeout metadata through alias routing" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const omitted = try parse(a, &.{ "run", "--rm", "alpine", "--stop-timeout=guest" });
+    try t.expectEqual(@as(?u8, null), omitted.stop_timeout_s);
+    try t.expectEqualStrings("--stop-timeout=guest", omitted.args[3]);
+    const explicit = try parse(a, &.{ "container", "run", "--stop-timeout=0", "--rm", "alpine" });
+    try t.expectEqual(@as(?u8, 0), explicit.stop_timeout_s);
+    try t.expectEqualStrings("--rm", explicit.args[1]);
+    const created = try parse(a, &.{ "container", "create", "--stop-timeout", "2", "--stop-timeout=30", "alpine" });
+    try t.expectEqual(@as(?u8, 30), created.stop_timeout_s);
+    const last = try parse(a, &.{ "create", "--stop-timeout=31", "--stop-timeout=2", "alpine" });
+    try t.expectEqual(@as(?u8, 2), last.stop_timeout_s);
+    for ([_]Text{ "-1", "31", "1_0", "garbage", "" }) |value| {
+        try t.expectError(error.UnsupportedTimeout, parse(a, &.{ "create", "--stop-timeout", value, "alpine" }));
     }
 }

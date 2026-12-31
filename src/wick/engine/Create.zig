@@ -47,6 +47,7 @@ const Config = struct {
     Env: ?[]const []const u8 = null,
     Entrypoint: ?[]const []const u8 = null,
     StopSignal: ?[]const u8 = null,
+    StopTimeout: ?i64 = null,
     Healthcheck: ?@import("../container/health.zig").Config = null,
     WickSecrets: ?[]const u8 = null,
     NetworkingConfig: ?std.json.Value = null,
@@ -89,6 +90,12 @@ pub fn handle(self: *Server, fd: i32, request: Server.Request) !void {
         .image_run = image_run,
         .fixture = fixture,
         .connected = connected,
+        .detached = .{
+            .stop_timeout_s = if (value.StopTimeout) |seconds|
+                try @import("../container/stop_timeout.zig").validate(seconds)
+            else
+                null,
+        },
     };
     defer create.detached.clearMetadata();
     if (try create.authorize() != .proceed) return;

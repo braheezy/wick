@@ -6,6 +6,7 @@ const Server = @import("../server.zig");
 const protocol = @import("../transport/protocol.zig");
 
 const Lifecycle = protocol.Lifecycle;
+const stop_timeout = @import("../container/stop_timeout.zig");
 const Probe = @import("../transport/probe.zig");
 
 const mounts_api = @import("../container/mount.zig");
@@ -43,6 +44,7 @@ control_fd: i32 = -1,
 control: u8 = 0,
 pending_control: bool = false,
 stop_signal: Lifecycle.StoredSignal = .{},
+stop_timeout_s: ?u8 = null,
 stop_override: ?u8 = null,
 restart_override: ?u8 = null,
 enabled: bool = false,
@@ -600,6 +602,7 @@ pub fn inspect(
             .Image = self.image[0..self.image_len],
             .User = self.user.get(),
             .StopSignal = self.stop_signal.get(),
+            .StopTimeout = self.stop_timeout_s,
         },
         .RestartCount = self.restart_count,
         .HostConfig = .{
@@ -711,11 +714,12 @@ pub fn completeControl(self: *Detached, success: bool) void {
 
 // Engine API v1.52 ContainerStop and ContainerRestart query parameters.
 const StopOptions = struct {
-    seconds: u8 = 10,
+    seconds: u8 = stop_timeout.default_s,
     signal: ?u8 = null,
 
-    fn parse(path: []const u8) !StopOptions {
-        var result = StopOptions{};
+    fn parse(path: []const u8, default_s: u8) !StopOptions {
+        std.debug.assert(default_s <= protocol.grace_max_s);
+        var result = StopOptions{ .seconds = default_s };
         const at = std.mem.findScalar(u8, path, '?') orelse return result;
         var parts = std.mem.splitScalar(u8, path[at + 1 ..], '&');
         var timeout = false;
@@ -728,20 +732,22 @@ const StopOptions = struct {
             const raw = std.mem.cutPrefix(u8, part, "t=") orelse return error.UnsupportedTimeout;
             if (timeout) return error.UnsupportedTimeout;
             timeout = true;
-            for (raw) |byte| if (!std.ascii.isDigit(byte)) return error.UnsupportedTimeout;
-            result.seconds = std.fmt.parseInt(u8, raw, 10) catch return error.UnsupportedTimeout;
-            if (result.seconds > protocol.grace_max_s) return error.UnsupportedTimeout;
+            result.seconds = try stop_timeout.parse(raw);
         }
         return result;
     }
 };
 
 pub fn graceSeconds(path: []const u8) !u8 {
-    return (try StopOptions.parse(path)).seconds;
+    return (try StopOptions.parse(path, stop_timeout.default_s)).seconds;
+}
+
+fn stopOptions(self: *const Detached, path: []const u8) !StopOptions {
+    return StopOptions.parse(path, self.stop_timeout_s orelse stop_timeout.default_s);
 }
 
 fn queueStop(self: *Detached, fd: i32, path: []const u8, kill: bool) !void {
-    const options = if (kill) StopOptions{ .seconds = 0 } else try StopOptions.parse(path);
+    const options = if (kill) StopOptions{ .seconds = 0 } else try self.stopOptions(path);
     self.stop_override = options.signal;
     self.grace = options.seconds;
     self.stop_fd = fd;
@@ -805,7 +811,7 @@ pub fn handle(
             return true;
         }
         if (!kill and !restart and query.len != 0) return error.UnsupportedQuery;
-        const options = if (restart) try StopOptions.parse(request.path) else StopOptions{};
+        const options = if (restart) try self.stopOptions(request.path) else StopOptions{};
         self.restart_override = options.signal;
         self.control = if (kill) sig else if (restart) Lifecycle.restart + options.seconds else if (thaw) Lifecycle.unpause else Lifecycle.pause;
         self.pending_control = true;
@@ -1131,10 +1137,10 @@ test "restart notifications require ordered transitions and an enabled policy" {
 test "stop and restart accept signal and timeout in either order" {
     const t = std.testing;
     const expected = StopOptions{ .seconds = 2, .signal = 10 };
-    try t.expectEqual(expected, try StopOptions.parse("/stop?signal=SIGUSR1&t=2"));
-    try t.expectEqual(expected, try StopOptions.parse("/restart?t=2&signal=10"));
-    try t.expectError(error.UnsupportedSignal, StopOptions.parse("/stop?signal=bad"));
-    try t.expectError(error.UnsupportedSignal, StopOptions.parse("/stop?signal=2&signal=3"));
+    try t.expectEqual(expected, try StopOptions.parse("/stop?signal=SIGUSR1&t=2", 10));
+    try t.expectEqual(expected, try StopOptions.parse("/restart?t=2&signal=10", 10));
+    try t.expectError(error.UnsupportedSignal, StopOptions.parse("/stop?signal=bad", 10));
+    try t.expectError(error.UnsupportedSignal, StopOptions.parse("/stop?signal=2&signal=3", 10));
 }
 
 test "automatic restarts count toward readiness until recovery or manual reset" {
@@ -1169,4 +1175,23 @@ test "endpoint inspection includes the primary name and explicit aliases once" {
     const json = try std.json.Stringify.valueAlloc(t.allocator, aliases, .{});
     defer t.allocator.free(json);
     try t.expectEqualStrings("[\"target\",\"alpha\",\"beta\"]", json);
+}
+
+// Stop and restart overrides share the stored default without mutating it.
+test "stored timeout supplies omitted stop and restart deadlines" {
+    const t = std.testing;
+    var detached: Detached = .{ .stop_timeout_s = 2 };
+    try detached.queueStop(42, "/stop", false);
+    try t.expectEqual(@as(?u8, 2), detached.grace);
+    try detached.queueStop(42, "/stop?t=0", false);
+    try t.expectEqual(@as(?u8, 0), detached.grace);
+    try detached.queueStop(42, "/stop?signal=SIGUSR1", false);
+    try t.expectEqual(@as(?u8, 2), detached.grace);
+    try t.expectEqual(@as(?u8, 10), detached.stop_override);
+    try detached.queueStop(42, "/kill", true);
+    try t.expectEqual(@as(?u8, 0), detached.grace);
+    try t.expectEqual(@as(?u8, 2), detached.stop_timeout_s);
+    try t.expectEqual(2, (try StopOptions.parse("/restart", 2)).seconds);
+    try t.expectEqual(0, (try StopOptions.parse("/restart?t=0", 2)).seconds);
+    try t.expectError(error.UnsupportedTimeout, StopOptions.parse("/restart?t=31", 2));
 }

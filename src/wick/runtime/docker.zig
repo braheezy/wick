@@ -210,16 +210,22 @@ fn startDetached(a: A, path: Str, args: []const [:0]const u8, r: *client.Respons
     for (names.items) |name| try validateName(name);
     for (names.items) |name| {
         const route = try fmt(a, "/containers/{s}{s}", .{ name, action });
-        _ = r.request(path, "POST", route, 204) catch |err| {
+        _ = r.request(path, "POST", route, 204) catch |err| blk: {
             // ContainerStart also reports an already running container with 304.
-            if (checkpoint.len != 0 and r.status == 304) return;
-            return err;
+            if (r.status != 304) return err;
+            if (checkpoint.len != 0) return;
+            break :blk "";
         };
         if (checkpoint.len == 0) try client.writeAll(1, try fmt(a, "{s}\n", .{name}));
     }
 }
 
 fn lifecycle(a: A, path: Str, args: []const Str, r: *client.Response) !void {
+    // A stop or restart can spend the full managed grace period before
+    // the engine replies. Keep the normal response budget for cleanup.
+    if (eq(u8, args[0], "stop") or eq(u8, args[0], "restart")) {
+        r.receive_timeout_s +|= @import("../transport/protocol.zig").grace_max_s;
+    }
     var query: Str = "";
     var signal: ?Str = null;
     var names: std.ArrayList(Str) = .empty;
@@ -246,7 +252,10 @@ fn lifecycle(a: A, path: Str, args: []const Str, r: *client.Response) !void {
     if (signal) |value| query = try fmt(a, "{s}{c}signal={s}", .{ query, @as(u8, if (query.len == 0) '?' else '&'), value });
     for (names.items) |name| {
         const route = try fmt(a, "/containers/{s}/{s}{s}", .{ name, args[0], query });
-        _ = try r.request(path, "POST", route, 204);
+        _ = r.request(path, "POST", route, 204) catch |err| blk: {
+            if (!eq(u8, args[0], "stop") or r.status != 304) return err;
+            break :blk "";
+        };
         try client.writeAll(1, try fmt(a, "{s}\n", .{name}));
     }
 }

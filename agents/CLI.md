@@ -48,7 +48,7 @@ native Wick have verified the intended behavior.
 
 | Feature | Remaining work and acceptance workflow |
 | --- | --- |
-| Container startup and shutdown | Persist stop grace, expose stop defaults in inspect, and cover create/run/start/restart/stop, signal escalation and failure cleanup. |
+| Container startup and shutdown | [Stop timeout policy](#container-startup-and-shutdown) covers creation, inspection and lifecycle deadlines. Remaining work includes indefinite/extended grace, restart during attachment or exec, and broader start failure recovery. |
 | Health monitoring | Route health configuration through run/create, image defaults, inspect and health events. Exercise healthy, unhealthy, disabled and timed-out probes. |
 | Container networking | Cover DNS options, exposed ports and automatic publishing, network connect/disconnect, aliases and address allocation. Verify discovery, isolation and reconnect. |
 | Image transfer and distribution | Implement push, platform-aware pull/save/load/inspect/remove, multi-image archives, import and commit. Verify tags, digests, platform mismatch and round trips. |
@@ -61,6 +61,41 @@ native Wick have verified the intended behavior.
 
 Swarm, Windows-only controls and other [excluded features](COMPAT.md#deliberately-unsupported-features)
 remain outside the local scope. Compose has its separate [roadmap](COMPOSE.md).
+
+### Container startup and shutdown
+
+Docker CLI 29.10.2 `cli/command/container/opts.go` sends
+`Config.StopTimeout` for an explicit `--stop-timeout`. Engine API v1.52
+ContainerStop and ContainerRestart select the per-request `t` override
+before the stored timeout, following Moby v28.5.1 `daemon/stop.go` and
+`container/container.go`. Wick defaults to ten seconds when neither is set.
+
+Both `run` and `create`, including their container aliases, accept integer
+decimal timeouts from zero through 30 seconds. Inspect reports the configured
+value (null when omitted). Zero immediately escalates to SIGKILL. For a
+positive timeout, the guest delivers the stored stop signal or an explicit
+signal override before escalating at the deadline. Explicit stop/restart
+options apply to that request and preserve the creation configuration.
+Restart of a created container starts it, and an already-running start or
+already-stopped stop is successful.
+
+The managed protocol bounds timed shutdowns to 30 seconds. Docker's
+indefinite wait and longer grace periods remain unsupported. In-place
+restart still has the existing attachment, exec, mount and network
+restrictions documented in [DETACHED.md](DETACHED.md).
+
+Verified with Docker CLI 29.10.2 and Wick on a signed ReleaseSafe engine
+using the pinned stream kernel, two vCPUs and 2 GiB. The offline ARM64
+fixture accepts USR1 and ignores TERM. Both clients passed inspection,
+override precedence, timing, escalation, signal handling, idempotent
+start/stop and name reuse. Native attached auto-remove also passed.
+A 21-second stop verified the client waits beyond the normal 20-second
+response timeout.
+
+```sh
+zig build-exe src/wick/command_test.zig -target aarch64-linux -O ReleaseSmall -femit-bin=/tmp/wick-command
+python3 -B src/wick/harness/docker_stop_timeout_test.py zig-out/bin/wick /tmp/wick-command
+```
 
 ### Event streaming and replay
 
