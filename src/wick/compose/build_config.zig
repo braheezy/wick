@@ -32,18 +32,22 @@ fn validateDockerfiles(fields: Map) !void {
     }
 }
 
-pub fn normalize(arena: Allocator, directory: ?Str, value: Value, vars: *@import("Variables.zig"), check_consistency: bool) !Value {
+fn defaults(arena: Allocator, fields: *Map, normalize_defaults: bool) !void {
+    if (!fields.contains("context")) try fields.put(arena, "context", .{ .string = "." });
+    if (normalize_defaults and !fields.contains("dockerfile") and !fields.contains("dockerfile_inline")) {
+        try fields.put(arena, "dockerfile", .{ .string = "Dockerfile" });
+    }
+}
+
+pub fn normalize(arena: Allocator, directory: ?Str, value: Value, vars: *@import("Variables.zig"), behavior: model.LoadBehavior) !Value {
     var fields: Map = switch (value) {
         .string => .empty,
         .object => value.object,
         else => return error.ExpectedBuild,
     };
     if (value == .string) try fields.put(arena, "context", value);
-    if (check_consistency) try validateDockerfiles(fields);
-    if (!fields.contains("context")) try fields.put(arena, "context", .{ .string = "." });
-    if (!fields.contains("dockerfile") and !fields.contains("dockerfile_inline")) {
-        try fields.put(arena, "dockerfile", .{ .string = "Dockerfile" });
-    }
+    if (behavior.check_consistency) try validateDockerfiles(fields);
+    try defaults(arena, &fields, behavior.normalize_defaults);
     for (fields.keys(), fields.values()) |key, *v| {
         const field = std.meta.stringToEnum(@import("compose_fields").Build, key) orelse
             return error.UnknownBuildField;
@@ -59,7 +63,12 @@ pub fn normalize(arena: Allocator, directory: ?Str, value: Value, vars: *@import
             .target, .dockerfile_inline => _ = try text(v.*),
             .sbom, .provenance => try attestString(v.*),
             .args => {
-                const args = try @import("dotenv.zig").mapping(vars, v.*, true);
+                var empty = @import("Variables.zig"){ .arena = arena };
+                const args = try @import("dotenv.zig").mapping(
+                    if (behavior.normalize_defaults) vars else &empty,
+                    v.*,
+                    behavior.normalize_defaults,
+                );
                 v.* = .{ .object = args };
             },
             .labels => v.* = try model.environment(arena, v.*),

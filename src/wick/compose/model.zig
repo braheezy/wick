@@ -11,6 +11,11 @@ pub const services_max = 128;
 const Variables = @import("Variables.zig");
 const Selection = @import("profiles.zig").Selection;
 const Scope = @import("scope.zig").Scope;
+pub const LoadBehavior = struct {
+    check_consistency: bool,
+    normalize_defaults: bool,
+};
+
 const Options = struct {
     scope: Scope = .launch,
     selection: ?*Selection = null,
@@ -22,6 +27,8 @@ const Options = struct {
     // Compose v5.8.1 config --no-consistency; compose-go v2.17.0 loader/validate.go.
     check_consistency: bool = true,
     raw_config: bool = false,
+    // Compose 5.8.1: loader.Normalize injects defaults after canonical transforms.
+    normalize_defaults: bool = true,
     resolve_labels: bool = true,
     fallback: Str,
     directory: Str = "/",
@@ -31,6 +38,13 @@ const Options = struct {
 
     fn pathDirectory(self: Options) ?Str {
         return if (self.resolve_paths) self.directory else null;
+    }
+
+    fn behavior(self: Options) LoadBehavior {
+        return .{
+            .check_consistency = self.check_consistency,
+            .normalize_defaults = self.normalize_defaults,
+        };
     }
 };
 
@@ -116,11 +130,11 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
             try @import("dotenv.zig").service(vars, &service.object, path_directory, options.resolve_files);
         }
         diagnostic.field = "networks";
-        try @import("network.zig").collect(arena, &networks, declarations, name, service.object, options.check_consistency);
+        try @import("network.zig").collect(arena, &networks, declarations, name, service.object, options.behavior());
         diagnostic.* = .{};
     }
     try validateGraphs(selected, selection, options.check_consistency);
-    try @import("secrets.zig").normalize(arena, &project, path_directory, options.check_consistency);
+    try @import("secrets.zig").normalize(arena, &project, path_directory, options.behavior());
     try @import("resources.zig").normalize(
         arena,
         &project,
@@ -128,7 +142,7 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
         vars.host,
         diagnostic,
         options.run_volumes,
-        options.check_consistency,
+        options.behavior(),
     );
     if (networks.count() != 0) try project.put(arena, "networks", .{ .object = networks });
     return .{ .object = project };
@@ -256,13 +270,13 @@ fn string(v: Value) !Str {
     return v.string;
 }
 
-fn pullPolicy(service: *const Map, value: *Value) !void {
+fn pullPolicy(service: *const Map, value: *Value, normalize_defaults: bool) !void {
     const raw = try string(value.*);
     const policy = @import("startup_pull.zig").Policy.parse(raw) catch return error.UnsupportedPullPolicy;
     if (policy == .build and !service.contains("build")) {
         return error.MissingBuild;
     }
-    value.* = .{ .string = @tagName(policy) };
+    if (normalize_defaults) value.* = .{ .string = @tagName(policy) };
 }
 
 fn validateProcessField(field: fields.Service, value: Value) !void {
@@ -306,11 +320,11 @@ fn normalizeService(
             .secrets => try @import("secrets.zig").serviceGrants(arena, v.*),
             .build => {
                 if (scope != .pull and scope != .images)
-                    v.* = try @import("build_config.zig").normalize(arena, directory, v.*, vars, options.check_consistency);
+                    v.* = try @import("build_config.zig").normalize(arena, directory, v.*, vars, options.behavior());
             },
             .container_name => try @import("wire.zig").validateContainerName(try string(v.*)),
             .platform => try @import("build_config.zig").platform(v.*),
-            .pull_policy => try pullPolicy(service, v),
+            .pull_policy => try pullPolicy(service, v, options.normalize_defaults),
             .image => try validateImage(v.*, options.check_consistency),
             .command, .entrypoint => v.* = try @import("command.zig").normalize(arena, v.*),
             .extra_hosts => v.* = try @import("network.zig").normalize(arena, v.*),
@@ -390,7 +404,7 @@ fn finishService(arena: Allocator, service: *Map, diagnostic: *Diagnostic, optio
     }
     if (service.get("pid")) |pid| {
         diagnostic.field = "pid";
-        try normalizePid(arena, service, pid.string);
+        if (options.normalize_defaults) try normalizePid(arena, service, pid.string);
     }
     diagnostic.field = "scale";
     try @import("replicas.zig").normalize(service, options.check_consistency);
@@ -408,7 +422,12 @@ fn finishService(arena: Allocator, service: *Map, diagnostic: *Diagnostic, optio
     if (options.check_consistency and options.scope.needsImage() and !service.contains("image") and !service.contains("build")) return error.MissingImage;
     if (!service.contains("command")) try service.put(arena, "command", .null);
     if (!service.contains("entrypoint")) try service.put(arena, "entrypoint", .null);
-    if (!service.contains("network_mode") and !service.contains("networks")) {
+    if (service.get("networks")) |networks| {
+        if (networks.object.count() == 0) _ = service.orderedRemove("networks");
+    }
+    if (options.normalize_defaults and !service.contains("network_mode") and
+        !service.contains("networks"))
+    {
         try service.put(arena, "networks", try defaultNetwork(arena, .null));
     }
 }

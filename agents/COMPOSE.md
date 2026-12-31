@@ -1613,10 +1613,9 @@ to parse, interpolate, merge, and normalize the project. The flag accepts explic
 `--lock-image-digests`. Service-name listing and selected service dependency
 expansion still require referenced services to exist.
 
-Wick retains its existing field, type, path, and resource limits. The
-normalization bypass, ordinary positional config selection with interpolation
-and consistency checks enabled, and unsupported model fields remain separate
-compatibility gaps.
+Wick retains its existing field, type, path, and resource limits. Ordinary
+positional config selection with interpolation and consistency checks enabled,
+and unsupported model fields remain separate compatibility gaps.
 The flag applies only to the offline config loader. Container operations retain
 their existing validation and command scopes.
 
@@ -1628,13 +1627,25 @@ are available through `--format`. Service arguments are ignored with a warning,
 and `-o` leaves the inventory on stdout. Resource and hash selectors take
 precedence over the inventory. The inventory accepts explicit boolean values
 and the companion `--no-interpolate`, `--no-normalize`, `--no-path-resolution`
-and `--resolve-image-digests` switches. Ordinary rendered config also supports
-`--no-path-resolution` and `--no-interpolate`. The other two switches apply only to the inventory.
+and `--resolve-image-digests` switches. Ordinary rendered config also supports `--no-normalize`,
+`--no-path-resolution` and `--no-interpolate`. The `--resolve-image-digests`
+switch applies only to the inventory.
 With `--no-normalize` the inventory includes
 references in the top-level name. No image digests are fetched during inventory.
 Wick retains its existing YAML, file, merge and depth limits. Static
 include and extends paths are supported; variable-dependent paths are
 subject to the raw loader's existing local path constraints.
+
+`config --no-normalize` skips implicit default networks, generated resource
+names, implicit PID dependency edges, build Dockerfile defaults, and pull
+policy alias rewriting. Bare build arguments remain null and long-syntax volume targets
+retain their original spelling. Canonical short syntax, interpolation, path
+resolution and environment resolution still apply. Consistency validation
+remains enabled unless `--no-consistency` is also supplied.
+Use `--no-normalize=false` to restore the default behavior. The flag applies
+only to config, including its resource selectors and hashes. Unsupported
+Compose fields and independent options such as `--no-path-resolution` retain
+their existing compatibility limits.
 
 Interpolation applies to YAML values before normalization, including image
 tags, paths, commands and build arguments. Mapping keys stay literal. Use
@@ -1660,8 +1671,8 @@ Wick renders the untyped configuration as JSON, including when requested as
 `--format yaml` (JSON is valid YAML). Supported path and shorthand forms are
 canonicalized offline, including included and inherited service definitions.
 Full upstream schema validation and canonicalization of fields outside Wick's
-supported subset remain incomplete. The independent `--no-normalize`
-and `--variables` flags remain open.
+supported subset remain incomplete. Combining `--no-normalize` with untyped
+`--no-interpolate` rendering remains open.
 
 | Expression | Behavior |
 | --- | --- |

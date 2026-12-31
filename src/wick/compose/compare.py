@@ -18,6 +18,28 @@ services:
 """
 
 CASES = {
+    "no-normalize": """name: demo
+services:
+  app:
+    image: alpine
+    command: echo hello
+    pull_policy: if_not_present
+    build: {args: [WICK_TEST_SHELL, WICK_TEST_ABSENT, FIXED=value]}
+    env_file: service.env
+    environment: [WICK_TEST_SHELL]
+    volumes: [data:/data/, './foo:/foo', {type: volume, source: data, target: /long/}]
+    secrets: [token]
+  db:
+    image: alpine
+    pid: service:app
+    networks: [custom]
+  empty:
+    image: alpine
+    networks: []
+volumes: {data: {}}
+networks: {custom: {}}
+secrets: {token: {environment: WICK_TEST_SHELL}}
+""",
     "image-pull-policies": """name: demo
 services:
   fresh: {image: alpine, pull_policy: always}
@@ -838,6 +860,15 @@ def compare_output(docker, wick, directory):
             assert invoke(cli, [*dry, "--format", "json", "-o", destination.name], cwd) == ""
             assert json.loads(destination.read_text()) == expected
         invoke(cli, ["config", "--dry-run=invalid"], cwd, invalid=True)
+        invoke(cli, ["config", "--no-normalize=invalid"], cwd, invalid=True)
+        raw = ["config", "--no-normalize", "--format", "json"]
+        unnormalized = json.loads(invoke(cli, raw, cwd))
+        assert "networks" not in unnormalized
+        assert invoke(cli, [*raw, "-o", destination.name], cwd) == ""
+        assert json.loads(destination.read_text()) == unnormalized
+        default_raw = invoke(cli, ["config", "--no-normalize"], cwd)
+        assert invoke(cli, ["config", "--no-normalize", "-o", destination.name], cwd) == ""
+        assert destination.read_text() == default_raw
         for flags in (["--output", destination.name], ["-o", str(destination)],
                       [f"--output={destination.name}"], [f"-o{destination.name}"]):
             destination.write_text(original)
@@ -1019,7 +1050,8 @@ def compare_environment(docker, wick, directory):
     assert "VALUE=x=y $Z\n" in output and "UNUSED=yes\n" in output
     assert "SERVICE_ONLY=" not in output
     for flags in (["--environment=true"], ["--environment", "--format", "json"],
-                  ["--dry-run", "--environment"], ["--environment", "app"],
+                  ["--dry-run", "--environment"], ["--environment", "--no-normalize"],
+                  ["--environment", "app"],
                   ["--environment", "-o", "unused.txt"]):
         assert check([], flags) == output
     assert not (cwd / "unused.txt").exists()
@@ -1038,6 +1070,8 @@ def compare_environment(docker, wick, directory):
     (cwd / "service.env").unlink()
     check([], ["--environment"], invalid=True)
     assert check([], ["--environment", "--no-env-resolution"]) == output
+    check([], ["--environment", "--no-normalize"], invalid=True)
+    assert check([], ["--environment", "--no-normalize", "--no-env-resolution"]) == output
     project.write_text("services: [")
     check([], ["--environment"], invalid=True)
     project.write_text("name: demo\nservices: {app: {image: alpine, depends_on: [db]}, db: {image: alpine}}\n")
@@ -1339,6 +1373,15 @@ second'
                 "profiles-env": ["--env-file", "profiles.env"],
                 "profiles-override": ["--env-file", "profiles.env", "--profile", "dev"],
             }.get(name, [])
+        if name == "no-normalize":
+            modes.extend([["--format", "json", "--no-normalize"],
+                          ["--format", "json", "--no-normalize=false"],
+                          ["--format", "json", "--no-normalize", "--no-env-resolution"],
+                          ["--format", "json", "--no-normalize", "--no-env-resolution=false"],
+                          ["--format", "json", "--no-normalize", "--no-normalize=false"]])
+            modes.extend([mode + ["--no-normalize"] for mode in modes[:7]
+                          if mode[0] != "--format"])
+            modes.append(["--profiles", "--no-normalize"])
         if name == "image-pull-policies":
             modes.append(["--format", "json", "--dry-run"])
         if name in ("variables", "labels", "develop"):
@@ -1362,6 +1405,14 @@ second'
                 services = json.loads(outputs[0]).get("services", {})
                 evidence["projects"][name]["service_fields"] = sorted({
                     key for service in services.values() for key in service})
+    # The default network is only valid without normalization if declared.
+    file.write_text("name: demo\nservices: {app: {image: alpine, networks: [default]}}\n")
+    for cli in (docker, wick):
+        for selector in ("-q", "--services", "--networks", "--volumes", "--images"):
+            invoke(cli, ["config", "--no-normalize", selector], cwd, invalid=True)
+        invoke(cli, ["config", "--no-normalize=false", "-q"], cwd)
+    evidence["rejected"].append("config-no-normalize-undefined-default")
+
     # Hash selection validates every requested name before writing stdout.
     file.write_text("""name: demo
 services:
@@ -1548,7 +1599,8 @@ services:
     file.write_text("services:\n  app: {image: alpine:3@sha256:" + "a" * 64 +
                     "}\n  build: {build: .}\n  dev: {profiles: [dev], image: alpine:3@sha256:" +
                     "b" * 64 + "}\n")
-    for flags in ([], ["app"], ["build"], ["--no-interpolate"], ["--no-interpolate", "app"]):
+    for flags in ([], ["app"], ["build"], ["--no-interpolate"], ["--no-interpolate", "app"],
+                  ["--no-normalize"], ["--no-normalize", "app"]):
         args = ["config", "--lock-image-digests", "--format", "json", *flags]
         expected, actual = [json.loads(invoke(cli, args, cwd)) for cli in (docker, wick)]
         assert expected == actual, (args, expected, actual)

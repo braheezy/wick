@@ -66,11 +66,11 @@ pub fn declared(arena: Allocator, value: Value, location: *Diagnostic) !Definiti
     return definitions;
 }
 
-fn definition(arena: Allocator, project: Str, key: Str, spec: Declaration) !Value {
+fn definition(arena: Allocator, project: Str, key: Str, spec: Declaration, normalize_defaults: bool) !Value {
     const id = spec.name orelse if (spec.external) key else try std.fmt.allocPrint(arena, "{s}_{s}", .{ project, key });
     try wire.validateNetwork(id);
     var config: Map = .empty;
-    try config.put(arena, "name", .{ .string = id });
+    if (normalize_defaults or spec.name != null) try config.put(arena, "name", .{ .string = id });
     if (spec.driver) |driver| try config.put(arena, "driver", .{ .string = driver });
     if (spec.external) try config.put(arena, "external", .{ .bool = true });
     if (spec.external and spec.ipam_value != null) return error.UnsupportedIPAM;
@@ -78,17 +78,17 @@ fn definition(arena: Allocator, project: Str, key: Str, spec: Declaration) !Valu
     return .{ .object = config };
 }
 
-pub fn collect(arena: Allocator, used: *Map, definitions: Definitions, project: Str, service: Map, check_consistency: bool) !void {
+pub fn collect(arena: Allocator, used: *Map, definitions: Definitions, project: Str, service: Map, behavior: @import("model.zig").LoadBehavior) !void {
     if (service.contains("network_mode")) return;
     const memberships = service.get("networks") orelse return;
     for (memberships.object.keys()) |key| {
         if (used.contains(key)) continue;
         const spec = definitions.get(key) orelse blk: {
-            if (std.mem.eql(u8, key, "default")) break :blk Declaration{};
-            if (check_consistency) return error.UndefinedNetwork;
+            if (behavior.normalize_defaults and std.mem.eql(u8, key, "default")) break :blk Declaration{};
+            if (behavior.check_consistency) return error.UndefinedNetwork;
             continue;
         };
-        try used.put(arena, key, try definition(arena, project, key, spec));
+        try used.put(arena, key, try definition(arena, project, key, spec, behavior.normalize_defaults));
     }
 }
 
@@ -128,7 +128,6 @@ pub fn membership(arena: Allocator, value: Value) !Value {
         },
         else => return error.ExpectedNetworkMembership,
     }
-    if (map.count() == 0) try map.put(arena, "default", .null);
     return .{ .object = map };
 }
 

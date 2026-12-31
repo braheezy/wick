@@ -79,7 +79,7 @@ fn normalizeGrants(arena: Allocator, value: Value, service: bool) !void {
     }
 }
 
-pub fn normalize(arena: Allocator, project: *Map, directory: ?Str, check_consistency: bool) !void {
+pub fn normalize(arena: Allocator, project: *Map, directory: ?Str, behavior: @import("model.zig").LoadBehavior) !void {
     const definitions = project.get("secrets") orelse Value{ .object = .empty };
     if (definitions != .object) return error.ExpectedSecrets;
     for (definitions.object.keys(), definitions.object.values()) |key, *definition| {
@@ -113,14 +113,14 @@ pub fn normalize(arena: Allocator, project: *Map, directory: ?Str, check_consist
         if (config.contains("file") == config.contains("environment")) {
             return error.InvalidSecretSource;
         }
-        if (!config.contains("name")) {
+        if (behavior.normalize_defaults and !config.contains("name")) {
             const project_name = project.get("name").?.string;
             if (project_name.len > 256) return error.InvalidProjectName;
             const name = try std.fmt.allocPrint(arena, "{s}_{s}", .{ project_name, key });
             try config.put(arena, "name", .{ .string = name });
         }
     }
-    const used = try usedSecrets(arena, project.*, definitions.object, check_consistency);
+    const used = try usedSecrets(arena, project.*, definitions.object, behavior.check_consistency);
     if (used.count() != 0) {
         try project.put(arena, "secrets", .{ .object = used });
     } else {

@@ -87,12 +87,12 @@ const Invocation = struct {
     check_consistency: bool = true,
     resolve_paths: bool = true,
     interpolate: bool = true,
+    normalize_defaults: bool = true,
     output: Output = .json,
     output_path: Str = "",
     lock_digests: bool = false,
     config_json: bool = false,
     variable_format: @import("variable_report.zig").Format = .table,
-    variable_names: bool = false,
     hash_services: Str = "",
     preview: @import("preview.zig").Options = .{},
 
@@ -187,6 +187,7 @@ const Invocation = struct {
             .up, .run, .plan => .launch,
         };
         if (!self.interpolate and !self.rawConfig()) return .config;
+        if (!self.normalize_defaults and self.check_consistency) return .config;
         return switch (self.output) {
             .services => if (self.check_consistency) .inspect else .service_names,
             .profiles => if (self.selection.mode == .config_target) .service_names else .inspect,
@@ -281,7 +282,7 @@ const Invocation = struct {
                 .@"lock-image-digests" => self.lock_digests = enabled,
                 .environment => config_flags.environment = enabled,
                 .variables => config_flags.variables = enabled,
-                .@"no-normalize" => self.variable_names = enabled,
+                .@"no-normalize" => self.normalize_defaults = !enabled,
                 .@"no-path-resolution" => self.resolve_paths = !enabled,
                 .@"no-interpolate" => self.interpolate = !enabled,
                 .@"resolve-image-digests" => {
@@ -332,7 +333,6 @@ const Invocation = struct {
                 else => {},
             }
         }
-        if (self.variable_names) return error.NotYetSupported;
         var companions = flags.companions;
         var companion = companions.iterator();
         while (companion.next()) |entry| if (entry.value.*) return error.NotYetSupported;
@@ -355,7 +355,7 @@ const Invocation = struct {
         // resolving service env files.
         switch (self.output) {
             .services, .networks, .volumes => self.resolve_files = false,
-            .profiles => if (self.interpolate) {
+            .profiles => if (self.interpolate and self.normalize_defaults) {
                 self.resolve_files = false;
             },
             else => {},
@@ -601,12 +601,13 @@ pub fn run(
         .selection = selection,
         .variables = &vars,
         .list_variables = options.output == .variables,
-        .variable_names = options.variable_names,
+        .variable_names = !options.normalize_defaults,
         .resolve_labels = (command == null and options.pull == null) or selection.mode == .startup,
         .resolve_files = options.resolve_files,
         .check_consistency = options.check_consistency,
         .resolve_paths = options.resolve_paths,
         .raw_config = options.rawConfig(),
+        .normalize_defaults = options.normalize_defaults,
         .fallback = fallback,
         .directory = std.mem.span(absolute),
         .override = options.project,

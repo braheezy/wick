@@ -1580,9 +1580,9 @@ See the [image process policy](DETACHED.md#image-process-policy) for capability 
 
 ## What we tested
 
-The [comparison suite](../src/wick/compose/compare.py) matched 41 projects across
-305 configuration comparisons. Both tools rejected
-41 invalid inputs. Error wording can differ. These fixtures do not test VM startup.
+The [comparison suite](../src/wick/compose/compare.py) matched 42 projects across
+324 configuration comparisons. Both tools rejected
+42 invalid inputs. Error wording can differ. These fixtures do not test VM startup.
 See [recorded cases and output fields](../src/wick/compat/compose/evidence.json).
 
 ## Reproduce

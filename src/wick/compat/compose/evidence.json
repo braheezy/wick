@@ -353,6 +353,42 @@
         "--hash *"
       ]
     },
+    "no-normalize": {
+      "fields": [
+        "build",
+        "command",
+        "depends_on",
+        "entrypoint",
+        "environment",
+        "image",
+        "networks",
+        "pid",
+        "pull_policy",
+        "secrets",
+        "volumes"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *",
+        "--format json --no-normalize",
+        "--format json --no-normalize=false",
+        "--format json --no-normalize --no-env-resolution",
+        "--format json --no-normalize --no-env-resolution=false",
+        "--format json --no-normalize --no-normalize=false",
+        "--services --no-normalize",
+        "--images --no-normalize",
+        "--volumes --no-normalize",
+        "--networks --no-normalize",
+        "-q --no-normalize",
+        "--hash * --no-normalize",
+        "--profiles --no-normalize"
+      ]
+    },
     "override": {
       "fields": [
         "command",
@@ -781,6 +817,7 @@
     "config-no-interpolate-boolean",
     "config-no-interpolate-invalid-shape",
     "config-no-interpolate-unknown-field",
+    "config-no-normalize-undefined-default",
     "cycle",
     "duplicate",
     "invalid-labels",
@@ -813,5 +850,5 @@
     "watch-path",
     "watch-target"
   ],
-  "suite_sha256": "065ef0cb4d7afaca8200a569e6439306f5713df2186c287dd7c7b70911f3963a"
+  "suite_sha256": "4967745f0a16deae2080c877296e7b0f1181e7fcef395ca60816297e626ae379"
 }
