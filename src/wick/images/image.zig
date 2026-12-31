@@ -389,6 +389,9 @@ pub const Store = struct {
         prepared: ?*Prepared,
     ) !void {
         const digest = try self.resolve(name);
+        if (process.expected_manifest) |expected| {
+            if (!eq(&digest, &expected)) return error.ImageChanged;
+        }
         if (prepared) |cache| {
             if (!cache.matches(digest)) return error.UnpreparedImage;
         }

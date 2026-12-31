@@ -8,6 +8,7 @@ const protocol = @import("../transport/protocol.zig");
 const Lifecycle = protocol.Lifecycle;
 const stop_timeout = @import("../container/stop_timeout.zig");
 const Probe = @import("../transport/probe.zig");
+const exposed_ports = @import("../network/exposed.zig");
 
 const mounts_api = @import("../container/mount.zig");
 // Container metadata outlives request storage. Keep only the relative
@@ -91,6 +92,9 @@ alias: [63]u8 = undefined,
 alias_len: usize = 0,
 network_aliases: @import("../network/discovery.zig").Aliases = .{},
 endpoint: ?@import("../network/ipam.zig").Endpoint = null,
+exposed: exposed_ports.Set = .{},
+publish_all: bool = false,
+explicit_binding_count: usize = 0,
 hostname: [64]u8 = @splat(0),
 hostname_len: usize = 0,
 name: [64]u8 = undefined,
@@ -379,6 +383,29 @@ pub fn list(self: *const Detached, server: *Server, fd: i32, path: []const u8) !
     try Server.respond(fd, "200 OK", result.buffered());
 }
 
+fn listPorts(
+    self: *const Detached,
+    server: *const Server,
+    ports: *@import("../network/publish.zig").PortRows,
+) usize {
+    if (server.state != .running) return 0;
+    for (server.bindings.slice(), 0..) |binding, i| {
+        ports[i] = .{
+            .Type = @tagName(binding.protocol),
+            .IP = binding.address.text(),
+            .PublicPort = binding.host,
+            .PrivatePort = binding.guest,
+        };
+    }
+    var count = server.bindings.len;
+    for (self.exposed.slice()) |target| {
+        if (server.bindings.hasTarget(target)) continue;
+        ports[count] = .{ .Type = @tagName(target.protocol), .IP = "", .PrivatePort = target.number };
+        count += 1;
+    }
+    return count;
+}
+
 pub fn writeEntry(self: *const Detached, server: *const Server, writer: *std.Io.Writer) !void {
     const id: []const u8 = &server.identity;
     var full: [65]u8 = undefined;
@@ -393,10 +420,8 @@ pub fn writeEntry(self: *const Detached, server: *const Server, writer: *std.Io.
     }
     var network_buffer: [network_max]u8 = undefined;
     const publish = @import("../network/publish.zig");
-    var ports: [publish.per_service]publish.ListPort = undefined;
-    for (server.bindings.slice(), 0..) |binding, i| {
-        ports[i] = .{ .Type = @tagName(binding.protocol), .IP = binding.address.text(), .PublicPort = binding.host, .PrivatePort = binding.guest };
-    }
+    var ports: publish.PortRows = undefined;
+    const count = self.listPorts(server, &ports);
     try std.json.Stringify.value(.{
         .Mounts = volumes[0..self.mount_count],
         .Id = id,
@@ -407,7 +432,7 @@ pub fn writeEntry(self: *const Detached, server: *const Server, writer: *std.Io.
         .Created = self.created_s,
         .Labels = self.labels.view(self.identity),
         .HostConfig = .{ .Annotations = self.annotations },
-        .Ports = ports[0..if (server.state == .running) server.bindings.len else 0],
+        .Ports = ports[0..count],
         .State = self.listState(server),
         .Status = switch (server.state) {
             .running => self.runningStatus(),
@@ -527,6 +552,16 @@ const Networks = struct {
     }
 };
 
+fn configuredBindings(
+    self: *const Detached,
+    server: *const Server,
+) []const @import("../network/publish.zig").Binding {
+    const bindings = server.requested_bindings.slice();
+    if (!self.publish_all) return bindings;
+    std.debug.assert(self.explicit_binding_count <= bindings.len);
+    return bindings[0..self.explicit_binding_count];
+}
+
 pub fn inspect(
     self: *const Detached,
     server: *const Server,
@@ -603,13 +638,15 @@ pub fn inspect(
             .User = self.user.get(),
             .StopSignal = self.stop_signal.get(),
             .StopTimeout = self.stop_timeout_s,
+            .ExposedPorts = self.exposed,
         },
         .RestartCount = self.restart_count,
         .HostConfig = .{
             .Annotations = self.annotations,
             .RestartPolicy = self.policy.wire(),
             .AutoRemove = server.automatic,
-            .PortBindings = @import("../network/publish.zig").Ports{ .bindings = server.requested_bindings.slice() },
+            .PublishAllPorts = self.publish_all,
+            .PortBindings = @import("../network/publish.zig").Ports{ .bindings = self.configuredBindings(server) },
             .ExtraHosts = self.extra_hosts,
             .NetworkMode = if (self.host_network) "host" else if (self.private) endpoints.name else if (server.online) "default" else "none",
             .PidMode = pid_mode,
@@ -627,6 +664,7 @@ pub fn inspect(
         },
         .NetworkSettings = .{ .Networks = endpoints, .Ports = @import("../network/publish.zig").Ports{
             .bindings = if (server.state == .running) server.bindings.slice() else &.{},
+            .targets = if (server.state == .running) self.exposed.slice() else &.{},
         } },
         .State = .{
             .Pid = self.guest_pid,

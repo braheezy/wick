@@ -24,6 +24,7 @@ external: bool = false,
 private: bool = false,
 online: bool = false,
 bindings: publish.Set = .{},
+expected_manifest: ?@import("../images/image.zig").Digest = null,
 selected: mounts.List = .{},
 mount_tags: [mounts.limit][10]u8 = @splat(@splat(0)),
 monitored: bool = false,
@@ -49,6 +50,7 @@ const Config = struct {
     StopSignal: ?[]const u8 = null,
     StopTimeout: ?i64 = null,
     Healthcheck: ?@import("../container/health.zig").Config = null,
+    ExposedPorts: ?std.json.Value = null,
     WickSecrets: ?[]const u8 = null,
     NetworkingConfig: ?std.json.Value = null,
     WickNetworkAliases: []const []const u8 = &.{},
@@ -212,21 +214,62 @@ fn network(ctx: *Create) !Progress {
         return reject(ctx.fd, "400 Bad Request", message);
     };
     if (!image_run and limits.enabled()) return error.UnsupportedLimits;
-    const bindings = publish.parse(value.HostConfig, can_publish) catch
-        return reject(ctx.fd, "400 Bad Request", "{\"message\":\"unsupported port mapping\"}");
+    if (try ctx.resolvePorts(can_publish) != .proceed) return .replied;
     const online = can_publish or ctx.detached.host_network;
-    if (value.WickVIP != 0) {
-        if (!private or value.WickCompose == null or bindings.contains(0)) return error.InvalidServiceVIP;
-        if (bindings.len > 1 or (bindings.len == 1 and (bindings.entries[0].protocol != .tcp or bindings.entries[0].guest != value.WickVIP))) return error.InvalidServiceVIP;
-    }
+    try ctx.validateVIP(private);
     ctx.external = external;
     ctx.private = private;
     ctx.online = online;
-    ctx.bindings = bindings;
     ctx.detached.limits = limits;
     // Moby v25.0.0-rc.2 daemon/daemon_unix.go checks controller availability
     // before the weight range. The pinned guest lacks BFQ and IOCOST.
     ctx.detached.blkio_weight_discarded = value.HostConfig.BlkioWeight != 0;
+    return .proceed;
+}
+
+fn validateVIP(ctx: *const Create, private: bool) !void {
+    const value = ctx.value;
+    const bindings = ctx.bindings;
+    if (value.WickVIP == 0) return;
+    if (!private or value.WickCompose == null or bindings.contains(0)) return error.InvalidServiceVIP;
+    if (bindings.len > 1 or (bindings.len == 1 and
+        (bindings.entries[0].protocol != .tcp or bindings.entries[0].guest != value.WickVIP)))
+        return error.InvalidServiceVIP;
+}
+
+fn resolvePorts(ctx: *Create, allowed: bool) !Progress {
+    const host = ctx.value.HostConfig;
+    const detached = &ctx.detached;
+    ctx.bindings = publish.parse(host, allowed) catch
+        return reject(ctx.fd, "400 Bad Request", "{\"message\":\"unsupported port mapping\"}");
+    try detached.exposed.mergeMap(ctx.value.ExposedPorts);
+    for (ctx.bindings.slice()) |binding| try detached.exposed.add(binding.target());
+    detached.publish_all = host.PublishAllPorts;
+    detached.explicit_binding_count = ctx.bindings.len;
+    if (host.PublishAllPorts) {
+        // Read only verified image metadata before reserving listeners.
+        // Bind the later launch to this manifest so a tag change cannot
+        // alter the port grants between admission and image preparation.
+        const store = ctx.slot.image_store orelse return error.MissingStore;
+        const digest = store.resolve(ctx.value.Image) catch |err| {
+            if (err == error.FileNotFound)
+                return reject(ctx.fd, "404 Not Found", "{\"message\":\"No such image\"}");
+            return err;
+        };
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const image = @import("../images/image.zig");
+        const catalog = @import("../images/catalog.zig");
+        const manifest = try catalog.manifest(store, a, digest);
+        const bytes = try catalog.metadata(store, a, try image.key(manifest.config.digest));
+        const config = try std.json.parseFromSliceLeaky(image.Config, a, bytes, .{
+            .ignore_unknown_fields = true,
+        });
+        if (config.config) |defaults| try detached.exposed.mergeMap(defaults.ExposedPorts);
+        try ctx.bindings.publishAll(&detached.exposed, allowed);
+        ctx.expected_manifest = digest;
+    }
     return .proceed;
 }
 
@@ -491,6 +534,9 @@ fn prepareImage(ctx: *Create) !Progress {
                 return reject(ctx.fd, "404 Not Found", "{\"message\":\"No such image\"}");
             return err;
         };
+        if (ctx.expected_manifest) |expected| {
+            if (!std.mem.eql(u8, &digest, &expected)) return error.ImageChanged;
+        }
         if (self.pool) |pool| {
             if (self.preparation != null) {
                 if (!self.imageBase().matches(digest)) return error.ImageChanged;
@@ -574,6 +620,8 @@ fn stage(ctx: *Create, a: std.mem.Allocator) !Progress {
             .extra_hosts = host.ExtraHosts orelse &.{},
             .vip_port = value.WickVIP,
             .bindings = routes.slice(),
+            .exposed = &detached.exposed,
+            .expected_manifest = ctx.expected_manifest,
             .egress = ctx.online and self.pool != null,
             .probe = value.Healthcheck,
             .resolved = if (self.pool != null) &detached.probe else null,

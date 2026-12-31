@@ -100,6 +100,7 @@ pub const Settings = struct {
 pub const Defaults = struct {
     StopSignal: ?Str = null,
     Healthcheck: ?health.Config = null,
+    ExposedPorts: ?std.json.Value = null,
     Entrypoint: ?[]const Str = null,
     Cmd: ?[]const Str = null,
     Env: ?[]const Str = null,
@@ -124,6 +125,8 @@ pub const Overrides = struct {
     extra_hosts: []const Str = &.{},
     egress: bool = false,
     bindings: []const @import("../network/publish.zig").Binding = &.{},
+    exposed: ?*@import("../network/exposed.zig").Set = null,
+    expected_manifest: ?[64]u8 = null,
     vip_port: u16 = 0,
     probe: ?health.Config = null,
     stored_command: ?*Command = null,
@@ -180,6 +183,7 @@ pub const Builder = struct {
 
     pub fn start(self: *Builder, defaults: Defaults, layers: usize) !void {
         const override = self.overrides;
+        if (override.exposed) |ports| try ports.mergeMap(defaults.ExposedPorts);
         const entrypoint = effectiveEntrypoint(override.entrypoint, defaults.Entrypoint);
         const cmd: ?[]const Str = if (override.clear_cmd or override.cmd.len > 0)
             override.cmd

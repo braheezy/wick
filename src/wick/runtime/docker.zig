@@ -415,25 +415,98 @@ fn imageDigests(
 
 const ListPort = @import("../network/publish.zig").ListPort;
 
-// Engine v1.52 ContainerList.Ports. Only published ports have a host endpoint.
-fn formatPorts(out: *std.Io.Writer, ports: []const ListPort) !void {
-    for (ports, 0..) |port, index| {
-        if (index != 0) try out.writeAll(", ");
-        if (port.PublicPort != 0) try out.print("{s}:{d}->", .{ port.IP, port.PublicPort });
-        try out.print("{d}/{s}", .{ port.PrivatePort, port.Type });
+// Docker CLI v29.10.2 cli/command/formatter/container.go DisplayablePorts.
+const PortGroup = struct {
+    ip: Str,
+    kind: Str,
+    first: u16,
+    last: u16,
+};
+
+fn lessPort(_: void, left: ListPort, right: ListPort) bool {
+    if (left.PrivatePort != right.PrivatePort) return left.PrivatePort < right.PrivatePort;
+    const left_ip = if (left.PublicPort == 0) "" else left.IP;
+    const right_ip = if (right.PublicPort == 0) "" else right.IP;
+    const order = std.mem.order(u8, left_ip, right_ip);
+    if (order != .eq) return order == .lt;
+    if (left.PublicPort != right.PublicPort) return left.PublicPort < right.PublicPort;
+    return std.mem.order(u8, left.Type, right.Type) == .lt;
+}
+
+fn portSeparator(out: *std.Io.Writer, emitted: *bool) !void {
+    if (emitted.*) try out.writeAll(", ");
+    emitted.* = true;
+}
+
+fn writePortRange(out: *std.Io.Writer, group: PortGroup) !void {
+    try out.print("{d}", .{group.first});
+    if (group.first != group.last) try out.print("-{d}", .{group.last});
+}
+
+fn writePortGroup(out: *std.Io.Writer, group: PortGroup, emitted: *bool) !void {
+    try portSeparator(out, emitted);
+    if (group.ip.len != 0) {
+        try out.print("{s}:", .{group.ip});
+        try writePortRange(out, group);
+        try out.writeAll("->");
+    }
+    try writePortRange(out, group);
+    try out.print("/{s}", .{group.kind});
+}
+
+fn formatPorts(a: A, out: *std.Io.Writer, ports: []const ListPort) !void {
+    const ordered = try a.dupe(ListPort, ports);
+    defer a.free(ordered);
+    std.mem.sort(ListPort, ordered, {}, lessPort);
+    const groups = try a.alloc(PortGroup, ports.len);
+    defer a.free(groups);
+    var count: usize = 0;
+    var emitted = false;
+    for (ordered) |port| {
+        if (port.PublicPort != 0 and port.PublicPort != port.PrivatePort) continue;
+        const ip = if (port.PublicPort == 0) "" else port.IP;
+        const group = PortGroup{
+            .ip = ip,
+            .kind = port.Type,
+            .first = port.PrivatePort,
+            .last = port.PrivatePort,
+        };
+        for (groups[0..count]) |*previous| {
+            if (!eq(u8, previous.ip, ip) or !eq(u8, previous.kind, port.Type)) continue;
+            if (@as(u32, previous.last) + 1 == port.PrivatePort) {
+                previous.last = port.PrivatePort;
+            } else {
+                try writePortGroup(out, previous.*, &emitted);
+                previous.* = group;
+            }
+            break;
+        } else {
+            groups[count] = group;
+            count += 1;
+        }
+    }
+    for (groups[0..count]) |group| try writePortGroup(out, group, &emitted);
+    for (ordered) |port| {
+        if (port.PublicPort == 0 or port.PublicPort == port.PrivatePort) continue;
+        try portSeparator(out, &emitted);
+        try out.print("{s}:{d}->{d}/{s}", .{ port.IP, port.PublicPort, port.PrivatePort, port.Type });
     }
 }
 
-test "ps ports distinguish published and exposed ports" {
-    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+test "ps ports group exposed ranges before dynamic host mappings" {
+    const a = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
-    try formatPorts(&out.writer, &.{});
+    try formatPorts(a, &out.writer, &.{});
     try std.testing.expectEqualStrings("", out.written());
-    try formatPorts(&out.writer, &.{
+    try formatPorts(a, &out.writer, &.{
         .{ .PublicPort = 51001, .PrivatePort = 8080 },
         .{ .PrivatePort = 53, .Type = "udp" },
+        .{ .PrivatePort = 82 },
+        .{ .PrivatePort = 80 },
+        .{ .PrivatePort = 81 },
     });
-    try std.testing.expectEqualStrings("127.0.0.1:51001->8080/tcp, 53/udp", out.written());
+    try std.testing.expectEqualStrings("53/udp, 80-82/tcp, 127.0.0.1:51001->8080/tcp", out.written());
 }
 
 fn renderRows(a: A, data: Str, images: bool, quiet: bool, full: bool, template: ?Str, size: bool) !void {
@@ -450,7 +523,7 @@ fn renderRows(a: A, data: Str, images: bool, quiet: bool, full: bool, template: 
     };
     const rows = try std.json.parseFromSliceLeaky([]Row, a, data, .{ .ignore_unknown_fields = true });
     var out: std.Io.Writer.Allocating = .init(a);
-    if (!quiet and template == null) try out.writer.writeAll(if (images) "IMAGE ID      REPOSITORY:TAG\n" else if (size) "CONTAINER ID  IMAGE  STATUS  NAMES  SIZE\n" else "CONTAINER ID  IMAGE  STATUS  NAMES\n");
+    if (!quiet and template == null) try out.writer.writeAll(if (images) "IMAGE ID      REPOSITORY:TAG\n" else if (size) "CONTAINER ID  IMAGE  STATUS  PORTS  NAMES  SIZE\n" else "CONTAINER ID  IMAGE  STATUS  PORTS  NAMES\n");
     for (rows) |row| {
         const id = if (!full and std.mem.startsWith(u8, row.Id, "sha256:")) row.Id[7..] else row.Id;
         const short = if (full) id else id[0..@min(id.len, 12)];
@@ -464,7 +537,7 @@ fn renderRows(a: A, data: Str, images: bool, quiet: bool, full: bool, template: 
             if (!images and std.mem.indexOf(u8, pattern, "{{.Ports}}") != null) {
                 var ports: std.Io.Writer.Allocating = .init(a);
                 defer ports.deinit();
-                try formatPorts(&ports.writer, row.Ports orelse &.{});
+                try formatPorts(a, &ports.writer, row.Ports orelse &.{});
                 text = try std.mem.replaceOwned(u8, a, text, "{{.Ports}}", ports.written());
             }
             if (!images and std.mem.indexOf(u8, pattern, "{{.Size}}") != null) {
@@ -478,7 +551,11 @@ fn renderRows(a: A, data: Str, images: bool, quiet: bool, full: bool, template: 
         if (!quiet) {
             if (images) {
                 for (row.RepoTags orelse &.{}) |tag| try out.writer.print("  {s}", .{tag});
-            } else try out.writer.print("  {s}  {s}  {s}", .{ row.Image, row.Status, if (row.Names.len == 0) "" else std.mem.trimStart(u8, row.Names[0], "/") });
+            } else {
+                try out.writer.print("  {s}  {s}  ", .{ row.Image, row.Status });
+                try formatPorts(a, &out.writer, row.Ports orelse &.{});
+                try out.writer.print("  {s}", .{if (row.Names.len == 0) "" else std.mem.trimStart(u8, row.Names[0], "/")});
+            }
         }
         if (!quiet and size) try out.writer.print("  {s}", .{try listSize(a, row.SizeRw, row.SizeRootFs)});
         try out.writer.writeByte('\n');

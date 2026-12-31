@@ -11,6 +11,7 @@ const RestartPolicy = @import("../container/restart.zig");
 const Annotations = @import("../container/Annotations.zig");
 const HealthOptions = @import("health_options.zig");
 const HealthConfig = @import("../container/health.zig").Config;
+const Exposed = @import("../network/exposed.zig").Set;
 const Args = []const Text;
 const Invocation = @This();
 
@@ -25,6 +26,8 @@ extra_hosts: []const Str = &.{},
 restart_policy: RestartPolicy = .{},
 stop_timeout_s: ?u8 = null,
 healthcheck: ?HealthConfig = null,
+exposed: Exposed = .{},
+publish_all: bool = false,
 start_attachment: ?StartAttachment = null,
 attachment: ?Attachment = null,
 cidfile: Str = "",
@@ -73,6 +76,8 @@ pub const ProcessMetadata = struct {
     restart_policy: RestartPolicy,
     stop_timeout_s: ?u8 = null,
     healthcheck: ?HealthConfig = null,
+    exposed: Exposed = .{},
+    publish_all: bool = false,
     cidfile: Str,
     quiet_pull: bool = false,
     detach_keys: Str,
@@ -89,6 +94,8 @@ pub fn resolveMetadata(self: Invocation, arena: std.mem.Allocator, env: std.proc
         .restart_policy = self.restart_policy,
         .stop_timeout_s = self.stop_timeout_s,
         .healthcheck = self.healthcheck,
+        .exposed = self.exposed,
+        .publish_all = self.publish_all,
         .cidfile = self.cidfile,
         .quiet_pull = self.quiet_pull,
         .detach_keys = self.detach_keys,
@@ -99,6 +106,14 @@ pub fn resolveMetadata(self: Invocation, arena: std.mem.Allocator, env: std.proc
 pub fn parse(arena: std.mem.Allocator, args: Args) !Invocation {
     return parseReporting(arena, args, null);
 }
+
+const MetadataOptions = struct {
+    environment: kv.Input = .{},
+    labels: kv.Input = .{},
+    health: HealthOptions = .{},
+    exposed: Exposed = .{},
+    publish_all: bool = false,
+};
 
 pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@import("Diagnostic.zig")) !Invocation {
     const matched = try Scanner.resolve(.global, args, diagnostic);
@@ -115,24 +130,18 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
     var quiet_pull = false;
     var process_keys: Str = "";
     var run_sig_proxy = true;
-    var environment: kv.Input = .{};
-    var labels: kv.Input = .{};
+    var metadata = MetadataOptions{};
     var annotations: std.json.ObjectMap = .empty;
     var create_streams: ?CreateStreams = null;
     var extra_hosts: std.ArrayList(Str) = .empty;
     var restart_text: Str = "no";
     var stop_timeout_s: ?i64 = null;
-    var health_options = HealthOptions{};
     var auto_remove = false;
     var tty = false;
     var detached = false;
     while (try scanner.next()) |token| {
         if (token.id) |id| {
-            if (try collectMetadata(arena, target, id, token.value, .{
-                .environment = &environment,
-                .labels = &labels,
-                .health = &health_options,
-            })) continue;
+            if (try collectMetadata(arena, target, id, token.value, &metadata)) continue;
             if (id == .annotation) {
                 try Annotations.append(arena, &annotations, token.value);
                 continue;
@@ -199,8 +208,8 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
         .handler = matched.handler,
         .target = target,
         .args = argv.items,
-        .environment = environment,
-        .labels = labels,
+        .environment = metadata.environment,
+        .labels = metadata.labels,
         .annotations = annotations,
         .create_streams = create_streams,
         .extra_hosts = extra_hosts.items,
@@ -209,7 +218,9 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
             try @import("../container/stop_timeout.zig").validate(seconds)
         else
             null,
-        .healthcheck = try health_options.config(arena),
+        .healthcheck = try metadata.health.config(arena),
+        .exposed = metadata.exposed,
+        .publish_all = metadata.publish_all,
         .cidfile = cidfile,
         .quiet_pull = quiet_pull,
         .run_sig_proxy = run_sig_proxy,
@@ -338,10 +349,10 @@ fn collectMetadata(
     target: schema.Command,
     id: schema.Flag,
     value: Str,
-    options: struct { environment: *kv.Input, labels: *kv.Input, health: *HealthOptions },
+    options: *MetadataOptions,
 ) !bool {
-    const environment = options.environment;
-    const labels = options.labels;
+    const environment = &options.environment;
+    const labels = &options.labels;
     if (id == .env or id == .@"env-file") {
         if (id == .env) {
             try environment.flags.append(arena, value);
@@ -356,6 +367,14 @@ fn collectMetadata(
         } else {
             try labels.files.append(arena, value);
         }
+        return true;
+    }
+    if (id == .expose) {
+        try options.exposed.addSpec(value);
+        return true;
+    }
+    if (id == .@"publish-all") {
+        options.publish_all = std.mem.eql(u8, value, "true");
         return true;
     }
     return options.health.collect(id, value);
@@ -927,4 +946,24 @@ test "health flags retain shell command and nanosecond configuration" {
     try t.expectError(error.InvalidHealthNumber, parse(a, &.{
         "create", "--health-retries=65536", "alpine",
     }));
+}
+
+test "Docker exposure and publish-all aliases preserve guest arguments" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const result = try parse(a, &.{
+        "container", "run",    "-P",            "--expose=80-82", "--expose", "53/udp",
+        "--rm",      "alpine", "--publish-all",
+    });
+    try t.expect(result.publish_all);
+    try t.expectEqual(4, result.exposed.len);
+    try t.expectEqualStrings("--publish-all", result.args[3]);
+    const create = try parse(a, &.{
+        "container", "create", "-P", "--publish-all=false", "--expose=123/sctp", "alpine",
+    });
+    try t.expect(!create.publish_all);
+    try t.expectEqual(1, create.exposed.len);
+    try t.expectError(error.TooManyExposedPorts, parse(a, &.{ "run", "--expose=1-65535", "alpine" }));
 }

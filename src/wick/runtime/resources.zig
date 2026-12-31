@@ -330,14 +330,26 @@ fn container(o: Options, names: []const Str) !void {
     const value = try o.call(if (cmd == .wait or cmd == .rename) "POST" else "GET", route, "");
     if (cmd == .wait) return o.render(u.get(value, "StatusCode") orelse return error.InvalidStatus);
     if (cmd != .port) return o.render(value);
+    // Docker CLI v29.10.2 cli/command/container/port.go defaults to TCP.
+    if (names.len > 2) return error.InvalidArguments;
     const net = u.get(value, "NetworkSettings") orelse return error.MissingNetwork;
     const ports = try u.map(u.get(net, "Ports") orelse return error.MissingPorts);
+    const selected: ?Str = if (names.len == 2)
+        if (std.mem.findScalar(u8, names[1], '/') != null)
+            names[1]
+        else
+            try fmt(o.a, "{s}/tcp", .{names[1]})
+    else
+        null;
+    var found = false;
     for (ports.keys(), ports.values()) |port, bindings| {
-        if (names.len > 1 and !u.is(names[1], port, std.mem.sliceTo(port, '/'))) continue;
+        if (selected) |target| if (!eq(u8, target, port)) continue;
         if (bindings == .null) continue;
         for (try u.items(bindings)) |b| {
-            const prefix = if (names.len == 1) try fmt(o.a, "{s} -> ", .{port}) else "";
+            const prefix = if (selected == null) try fmt(o.a, "{s} -> ", .{port}) else "";
             try u.line(o.a, try fmt(o.a, "{s}{s}:{s}", .{ prefix, try u.field(b, "HostIp"), try u.field(b, "HostPort") }));
+            found = true;
         }
     }
+    if (selected != null and !found) return error.NoPublishedPort;
 }

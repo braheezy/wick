@@ -93,12 +93,12 @@ MISSING = """NetworkConnect NetworkDisconnect ContainerUpdate ContainerAttachWeb
 # Only for POST /containers/create. Do not transfer these judgments to inspect.
 CREATE = {
     "ContainerConfig": {
-        "partial": "Image Cmd Entrypoint Env User Hostname WorkingDir Healthcheck Labels StopSignal StopTimeout Tty OpenStdin AttachStdin AttachStdout AttachStderr",
+        "partial": "Image Cmd Entrypoint Env User Hostname WorkingDir Healthcheck ExposedPorts Labels StopSignal StopTimeout Tty OpenStdin AttachStdin AttachStdout AttachStderr",
         "unsupported": "Volumes",
     },
     "HostConfig": {
         "partial": """NetworkMode RestartPolicy ExtraHosts Binds Mounts CapAdd CapDrop SecurityOpt
-            ReadonlyRootfs AutoRemove PortBindings PidMode Tmpfs Memory NanoCpus PidsLimit Annotations BlkioWeight CgroupParent""",
+            ReadonlyRootfs AutoRemove PortBindings PublishAllPorts PidMode Tmpfs Memory NanoCpus PidsLimit Annotations BlkioWeight CgroupParent""",
         "excluded": """CpuCount CpuPercent IOMaximumBandwidth IOMaximumIOps Runtime
             BlkioWeightDevice BlkioDeviceReadBps BlkioDeviceReadIOps BlkioDeviceWriteBps BlkioDeviceWriteIOps""",
         "unsupported": """Privileged GroupAdd Devices DeviceRequests DeviceCgroupRules

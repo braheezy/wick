@@ -152,9 +152,10 @@ alone does not establish engine support.
    `python3 src/wick/harness/container_latest_test.py zig-out/bin/wick`
    compares latest flag routing and precedence with the pinned Docker CLI using
    a disposable socket. Name and ID patterns
-   handle substrings, anchors and `.*`. Full regex syntax, image ancestry
-   beyond the recorded image and exposed ports without published bindings
-   remain open.
+   handle substrings, anchors and `.*`. Full regex syntax and image ancestry
+   beyond the recorded image remain open.
+   Verify exposed and automatic published ports with
+   `python3 src/wick/harness/docker_exposure_test.py zig-out/bin/wick`.
    Context and login use Docker's configuration. Context selection does
    not change Wick's managed engine routing.
 3. Verify [local Bake plans and exports](BUILDER.md#local-bake) with

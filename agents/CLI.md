@@ -50,7 +50,7 @@ native Wick have verified the intended behavior.
 | --- | --- |
 | Container startup and shutdown | [Stop timeout policy](#container-startup-and-shutdown) covers creation, inspection and lifecycle deadlines. Remaining work includes indefinite/extended grace, restart during attachment or exec, and broader start failure recovery. |
 | Health monitoring | [Health configuration](#container-health-monitoring) covers run/create, image inheritance, inspect and bounded probe execution. Remaining work includes Docker-compatible probe result history, output, elapsed timestamps and custom image shells. |
-| Container networking | Cover DNS options, exposed ports and automatic publishing, network connect/disconnect, aliases and address allocation. Verify discovery, isolation and reconnect. |
+| Container networking | [Port exposure and automatic publishing](#container-port-exposure-and-publishing) covers declarations, image defaults and dynamic listeners. Remaining work includes DNS options, network connect/disconnect, aliases and address allocation. Verify discovery, isolation and reconnect. |
 | Image transfer and distribution | Implement push, platform-aware pull/save/load/inspect/remove, multi-image archives, import and commit. Verify tags, digests, platform mismatch and round trips. |
 | Resource configuration | Extend CPU, memory, PID and I/O budgets and container update. Verify effective guest limits and inspection before and after update. |
 | Process and mount configuration | Cover supplementary groups, init, shared memory, tmpfs options, ulimits, security and namespace options within the managed isolation policy. Verify effective process and filesystem behavior. |
@@ -130,6 +130,48 @@ python3 -B src/wick/harness/docker_health_test.py zig-out/bin/wick
 
 An optional second argument supplies an offline Docker archive tagged
 `alpine:latest` instead of pulling from Docker Hub.
+
+### Container port exposure and publishing
+
+Both Docker CLI and Wick `run` and `create` accept `--expose` and
+`--publish-all` (`-P`), including container aliases and explicit false.
+Exposed ports merge image defaults, explicit declarations and published
+targets, following Moby v28.5.1 `daemon/commit.go`. Exposed declarations
+including ranges are limited to 64 unique ports per container. They
+are metadata and do not request host listeners.
+
+Automatic publishing creates a dynamic IPv4 wildcard binding for each
+exposed TCP or UDP port without an explicit mapping. Explicit mappings
+take precedence according to Moby v28.5.1 `daemon/container_operations.go`.
+The existing eight-listener container and 32-listener pool budgets
+apply to generated and explicit mappings together. Image metadata is
+verified before listener admission, and the launch checks the same
+manifest digest. Isolated networks reject automatic publication.
+SCTP declarations can be inspected, but SCTP host forwarding is unsupported.
+
+Inspect preserves `Config.ExposedPorts`, `HostConfig.PublishAllPorts` and
+explicit port bindings. Running network settings distinguish unpublished
+ports (null mappings) from resolved host listeners. Docker and Wick list
+ports and apply expose/publish filters. Native `port` uses TCP for a bare
+target number and reports missing public bindings. The runtime continues
+to release dynamic listeners when a container stops.
+
+Remaining networking work includes published-port range syntax,
+IPv6, DNS settings and network attachment changes.
+
+Verified with Docker CLI 29.10.2 and Wick on a signed ReleaseSafe
+runtime using the pinned stream kernel, two vCPUs, 2 GiB and the Linux
+ARM64 `python:3-alpine` image. Both clients passed image and explicit
+exposure, list filters, port inspection, real TCP and UDP transfer,
+fixed-port conflict rollback, dynamic reallocation after restart, and
+listener release. The native attached auto-remove path also passed.
+
+```sh
+python3 -B src/wick/harness/docker_exposure_test.py zig-out/bin/wick
+```
+
+An optional second argument supplies a Docker archive tagged
+`python:3-alpine` instead of pulling from Docker Hub.
 
 ### Event streaming and replay
 

@@ -188,6 +188,7 @@ fn createRun(host: Str, argv: []const [:0]const u8, environ: std.process.Environ
         .Cmd = args,
         .StopTimeout = metadata.stop_timeout_s,
         .Healthcheck = metadata.healthcheck,
+        .ExposedPorts = metadata.exposed,
         .Env = metadata.environment.items,
         .Labels = std.json.Value{ .object = metadata.labels },
         .AttachStdout = true,
@@ -195,6 +196,7 @@ fn createRun(host: Str, argv: []const [:0]const u8, environ: std.process.Environ
         .HostConfig = .{
             .NetworkMode = if (isolated) @as(Str, "none") else "default",
             .AutoRemove = true,
+            .PublishAllPorts = metadata.publish_all,
             .ExtraHosts = metadata.extra_hosts,
             .RestartPolicy = metadata.restart_policy.wire(),
         },
