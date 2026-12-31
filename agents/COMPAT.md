@@ -45,6 +45,7 @@ Wick handles some forms. The list of restrictions is not exhaustive.
 - `cap_drop` — Only ALL.
 - `cgroup_parent` — Managed pool cgroupfs paths, up to 96 bytes and four components.
 - `depends_on` — Optional dependencies and restart propagation are unsupported.
+- `image` — Config digest resolution uses Docker Hub or GitLab.com service images.
 - `network_mode` — Only host and none.
 - `stdin_open` — Service stdin uses pipes. Compose run overrides this field with --interactive and supports CLI terminal allocation.
 - `tmpfs` — Only /tmp without options, limited to 16 MiB per container.

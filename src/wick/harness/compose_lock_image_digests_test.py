@@ -1,4 +1,4 @@
-"""Compare digest locks with pinned Compose on a disposable Engine socket."""
+"""Compare full digest resolution and locks with pinned Compose on a disposable Engine socket."""
 import base64
 import json
 import os
@@ -81,6 +81,34 @@ with tempfile.TemporaryDirectory(dir="/tmp") as temp:
             assert server.seen == (["/distribution/docker.io/library/alpine:3/json"]
                                    if not targets or targets == ["app"] else [])
 
+        for targets in ([], ["app"], ["pinned", "tagged"], ["build"]):
+            flags = ["--resolve-image-digests", "--format", "json", *targets]
+            expected = json.loads(invoke(reference, *flags).replace("/private/tmp/", "/tmp/"))
+            actual = json.loads(invoke(native, *flags).replace("/private/tmp/", "/tmp/"))
+            assert actual == expected, (actual, expected)
+            assert server.seen == (["/distribution/docker.io/library/alpine:3/json"]
+                                   if not targets or targets == ["app"] else [])
+        assert invoke(native, "--resolve-image-digests=false", "--format", "json")
+        assert server.seen == []
+        for selector in ("--images", "--services", "--profiles", "--hash=*", "--environment"):
+            invoke(native, "--resolve-image-digests", selector, "--format", "json")
+            assert server.seen == [], selector
+            assert invoke(native, "--resolve-image-digests", selector, "-q") == ""
+            assert server.seen == [], selector
+        assert invoke(native, "--resolve-image-digests", "-q") == ""
+        assert len(server.seen) == 1
+        assert invoke(native, "--resolve-image-digests", "-o", "resolved.yaml") == ""
+        previous = (root / "resolved.yaml").read_bytes()
+        assert b"name: " in previous and b"services:" in previous
+        assert invoke(native, "--resolve-image-digests", "-o", "resolved.yaml", "disabled",
+                      fail=True) == ""
+        assert (root / "resolved.yaml").read_bytes() == previous
+        server.bad_digest = True
+        assert invoke(native, "--resolve-image-digests", "-o", "resolved.yaml", fail=True) == ""
+        assert (root / "resolved.yaml").read_bytes() == previous
+        server.bad_digest = False
+        assert invoke(native, "--resolve-image-digests=bad", fail=True) == ""
+        assert server.seen == []
         assert invoke(native, "--lock-image-digests", "--format", "yaml", "-o", "lock.yaml") == ""
         merged = subprocess.run([*native, "-f", "compose.yaml", "-f", "lock.yaml",
                                  "config", "--format", "json"], cwd=root, env=env,
@@ -106,12 +134,13 @@ with tempfile.TemporaryDirectory(dir="/tmp") as temp:
         (config / "config.json").write_text(json.dumps({"auths": {
             "https://index.docker.io/v1/": {"auth": base64.b64encode(b"fixture:dummy").decode()}
         }}))
-        invoke(native, "--lock-image-digests", "app")
-        credentials = json.loads(base64.urlsafe_b64decode(server.auth))
-        assert credentials == {"username": "fixture", "password": "dummy",
-                               "serveraddress": "https://index.docker.io/v1/"}
+        for flag in ("--lock-image-digests", "--resolve-image-digests"):
+            invoke(native, flag, "app")
+            credentials = json.loads(base64.urlsafe_b64decode(server.auth))
+            assert credentials == {"username": "fixture", "password": "dummy",
+                                   "serveraddress": "https://index.docker.io/v1/"}
         assert invoke(native, "--lock-image-digests=bad", fail=True) == ""
         assert server.seen == []
         server.shutdown()
     assert not (root / ".wick").exists()
-print("Compose digest locks match the pinned client on a disposable socket")
+print("Compose digest resolution and locks match the pinned client on a disposable socket")

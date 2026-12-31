@@ -153,10 +153,9 @@ YAML
 `wick compose config --format json --output FILE` (or `-o FILE`) writes the
 normalized JSON to a host file relative to the current working directory,
 replacing existing content after successful configuration. Resource selectors
-and `--quiet` keep their usual behavior and do not write the file. Wick's
-configuration renderer supports JSON only. As in Docker Compose 5.8.1,
+and `--quiet` keep their usual behavior and do not write the file. Wick also supports explicit `--format yaml`. As in Docker Compose 5.8.1,
 `config --dry-run` performs normal configuration rendering and validation,
-including selectors and explicit output files, without contacting the engine.
+including selectors and explicit output files. Digest flags may contact the engine.
 
 \`config --no-path-resolution\` keeps the supplied paths for supported bind
 mounts, build contexts, additional contexts, watch rules, secret sources and
@@ -2351,7 +2350,14 @@ start. The VM owner now checks the same readiness condition as the console
 before taking a pending command. Only completed runs after this change
 contribute to the table.
 
-### Image digest locks
+### Image digest resolution and locks
+
+`wick compose config --resolve-image-digests` renders the full normalized project
+with selected service images pinned to registry digests. The default for digest
+resolution is YAML, with `--format json` available. It retains service commands,
+dependencies, builds, networks and volumes. Resource selectors bypass digest
+resolution, and quiet validation still resolves images. Both digest flags accept
+explicit booleans, with the last occurrence taking effect for each flag.
 
 `wick compose config --lock-image-digests` writes a service-only YAML override.
 Use `--format json` for JSON or `-o FILE` to save the lock. Active profiles and
@@ -2362,6 +2368,8 @@ The Engine v1.52 `DistributionInspect` route fetches only the manifest root
 from Docker Hub or GitLab.com. Platform inventory is currently empty and other
 registries remain unsupported by the local engine. A failed lookup leaves the
 output destination untouched. The lock can be supplied as a second Compose file.
+Compose jobs, pre-start hooks, image mounts, raw config and OCI application publishing
+remain unsupported. See Compose 5.8.1 `cmd/compose/config.go` and `cmd/compose/publish.go`.
 
 Run `python3 -B src/wick/harness/compose_lock_image_digests_test.py zig-out/bin/wick`
 with Docker Compose 5.8.1 to compare the override against a disposable socket.

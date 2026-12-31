@@ -1,5 +1,5 @@
 // Docker Compose v5.8.1 cmd/compose/config.go and pkg/compose/resolve.go.
-// The lock is an override containing only service image references.
+// Resolve service image references once for full config or a lock override.
 const std = @import("std");
 const c = @import("c");
 const Ref = @import("../images/reference.zig").Ref;
@@ -9,25 +9,22 @@ const Map = std.json.ObjectMap;
 const Str = []const u8;
 const A = std.mem.Allocator;
 const Options = struct {
-    environ: std.process.Environ,
     json: bool,
     interpolate: bool,
     quiet: bool,
     path: Str,
 };
 
-pub fn run(a: A, project: std.json.Value, options: Options, out: *std.Io.Writer) !void {
-    var lock: Map = .empty;
+pub fn resolveProject(a: A, project: std.json.Value, environ: std.process.Environ) !void {
     var cache: Map = .empty;
     var socket: ?Str = null;
-    var threaded = std.Io.Threaded.init(a, .{ .environ = options.environ });
+    var threaded = std.Io.Threaded.init(a, .{ .environ = environ });
     defer threaded.deinit();
     const io = threaded.io();
     var config: ?registry = null;
     const services = project.object.get("services").?.object;
-    for (services.keys(), services.values()) |name, service| {
-        var entry: Map = .empty;
-        if (service.object.get("image")) |value| {
+    for (services.values()) |*service| {
+        if (service.object.getPtr("image")) |value| {
             const canonical = try canonicalName(a, value.string);
             const cached = try cache.getOrPut(a, canonical);
             if (!cached.found_existing) {
@@ -35,30 +32,42 @@ pub fn run(a: A, project: std.json.Value, options: Options, out: *std.Io.Writer)
                     canonical
                 else blk: {
                     if (socket == null) {
-                        const host = options.environ.getPosix("DOCKER_HOST") orelse
-                            try @import("../runtime/local.zig").manage(a, options.environ, .start);
+                        const host = environ.getPosix("DOCKER_HOST") orelse
+                            try @import("../runtime/local.zig").manage(a, environ, .start);
                         if (!std.mem.startsWith(u8, host, "unix:///"))
                             return error.ExpectedWickSocket;
                         socket = host["unix://".len..];
-                        config = try registry.load(a, io, options.environ);
+                        config = try registry.load(a, io, environ);
                     }
                     break :blk try resolve(a, config.?, socket.?, canonical);
                 };
                 cached.value_ptr.* = .{ .string = locked };
             }
-            try entry.put(a, "image", cached.value_ptr.*);
+            value.* = cached.value_ptr.*;
         }
+    }
+}
+
+pub fn renderLock(a: A, project: std.json.Value, options: Options, out: *std.Io.Writer) !void {
+    if (options.quiet) return;
+    var lock: Map = .empty;
+    const services = project.object.get("services").?.object;
+    for (services.keys(), services.values()) |name, service| {
+        var entry: Map = .empty;
+        if (service.object.get("image")) |value| try entry.put(a, "image", value);
         try lock.put(a, name, .{ .object = entry });
     }
-    if (options.quiet) return;
     var buffered: std.Io.Writer.Allocating = .init(a);
     const writer = if (options.path.len == 0) out else &buffered.writer;
     try render(a, lock, options, writer);
-    if (options.path.len != 0) try std.Io.Dir.cwd().writeFile(io, .{
-        .sub_path = options.path,
-        .data = buffered.written(),
-        .flags = .{ .permissions = .fromMode(0o644) },
-    });
+    if (options.path.len != 0) try std.Io.Dir.cwd().writeFile(
+        std.Io.Threaded.global_single_threaded.io(),
+        .{
+            .sub_path = options.path,
+            .data = buffered.written(),
+            .flags = .{ .permissions = .fromMode(0o644) },
+        },
+    );
 }
 
 fn canonicalName(a: A, raw: Str) !Str {

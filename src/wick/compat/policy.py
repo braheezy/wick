@@ -55,6 +55,7 @@ LIMITS = {
     "stdin_open": "Service stdin uses pipes. Compose run overrides this field with --interactive and supports CLI terminal allocation.",
     "depends_on": "Optional dependencies and restart propagation are unsupported.",
     "volumes": "Up to eight mounts per container.",
+    "image": "Config digest resolution uses Docker Hub or GitLab.com service images.",
     "user": "Explicit UID zero is rejected.",
 }
 

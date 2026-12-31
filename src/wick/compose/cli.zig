@@ -92,8 +92,11 @@ const Invocation = struct {
     output: Output = .json,
     output_path: Str = "",
     lock_digests: bool = false,
+    resolve_digests: bool = false,
+    config_yaml: bool = false,
     config_json: bool = false,
     variable_format: @import("variable_report.zig").Format = .table,
+    config_quiet: bool = false,
     hash_services: Str = "",
     preview: @import("preview.zig").Options = .{},
 
@@ -267,7 +270,6 @@ const Invocation = struct {
         environment: bool = false,
         format: Str = "",
         variables: bool = false,
-        companions: std.EnumMap(ComposeFlag, bool) = .{},
     };
 
     fn config(self: *Invocation, arena: Allocator, flags: Args) !void {
@@ -286,9 +288,7 @@ const Invocation = struct {
                 .@"no-normalize" => self.normalize_defaults = !enabled,
                 .@"no-path-resolution" => self.resolve_paths = !enabled,
                 .@"no-interpolate" => self.interpolate = !enabled,
-                .@"resolve-image-digests" => {
-                    config_flags.companions.put(flag, enabled);
-                },
+                .@"resolve-image-digests" => self.resolve_digests = enabled,
                 // Compose v5.8.1 renders config in dry-run mode.
                 .@"dry-run" => {},
                 .@"no-consistency" => self.check_consistency = !enabled,
@@ -334,15 +334,11 @@ const Invocation = struct {
                 else => {},
             }
         }
-        var companions = flags.companions;
-        var companion = companions.iterator();
-        while (companion.next()) |entry| if (entry.value.*) return error.NotYetSupported;
-        if (!flags.variables and flags.selected and flags.format.len != 0) return error.Usage;
-        if (flags.quiet and self.output == .json) self.output = .quiet;
-        if (!flags.variables and flags.format.len != 0 and !self.config_json) {
-            if (!eq(u8, flags.format, "yaml") or (!self.lock_digests and !flags.quiet and self.interpolate)) {
-                return error.Usage;
-            }
+        self.config_quiet = flags.quiet;
+        self.resolve_digests = self.resolve_digests or self.lock_digests;
+        if (!flags.variables and flags.format.len != 0) {
+            self.config_yaml = eq(u8, flags.format, "yaml");
+            if (!self.config_json and !self.config_yaml) return error.Usage;
         }
         if (self.hash_services.len != 0) {
             switch (self.output) {
@@ -352,6 +348,7 @@ const Invocation = struct {
             self.selection.targets = .empty;
         }
         try self.selectConfigTargets(flags.environment, flags.variables);
+        if (flags.quiet and self.output == .json) self.output = .quiet;
         // Compose v5.8.1 cmd/compose/config.go loads resource lists without
         // resolving service env files.
         switch (self.output) {
@@ -371,7 +368,7 @@ const Invocation = struct {
                 else => {},
             }
         }
-        // Resource selectors and quiet take precedence over environment output.
+        // Selectors bypass digest resolution even in quiet mode.
         if (environment and self.output == .json) self.output = .environment;
         if (self.selection.targets.count() != 0 and self.rawConfig()) {
             if (self.output != .services) std.log.warn(
@@ -381,7 +378,7 @@ const Invocation = struct {
             self.selection.targets = .empty;
         }
         if (self.selection.targets.count() != 0) {
-            if (self.interpolate and !variables and !environment and !self.lock_digests and
+            if (self.interpolate and !variables and !environment and !self.resolve_digests and
                 self.check_consistency) return error.Usage;
             self.selection.mode = if (self.check_consistency) .startup else .config_target;
         }
@@ -681,14 +678,17 @@ pub fn run(
         }
         return execute.run(arena, result.object, execution, out);
     }
-    if (options.lock_digests and (options.output == .json or options.output == .quiet)) {
-        return @import("lock_images.zig").run(arena, result, .{
-            .environ = environ,
-            .json = options.config_json,
-            .interpolate = options.interpolate,
-            .quiet = options.output == .quiet,
-            .path = options.output_path,
-        }, out);
+    if (options.resolve_digests and (options.output == .json or options.output == .quiet)) {
+        const digests = @import("lock_images.zig");
+        try digests.resolveProject(arena, result, environ);
+        if (options.lock_digests) {
+            return digests.renderLock(arena, result, .{
+                .json = options.config_json,
+                .interpolate = options.interpolate,
+                .quiet = options.config_quiet,
+                .path = options.output_path,
+            }, out);
+        }
     }
     return renderConfig(arena, &options, &vars, &result, out);
 }
@@ -700,12 +700,16 @@ fn renderConfig(
     result: *std.json.Value,
     out: *std.Io.Writer,
 ) !void {
+    if (options.config_quiet) return;
     const selection = &options.selection;
     switch (options.output) {
         .profiles => for (selection.declared.keys()) |key| try out.print("{s}\n", .{key}),
         .json => {
             try vars.transform(result, true);
-            try writeConfig(arena, result.*, options.output_path, out);
+            // Raw models retain JSON rendering to preserve explicit values.
+            const yaml = options.interpolate and
+                (options.config_yaml or (options.resolve_digests and !options.config_json));
+            try writeConfig(arena, result.*, options.output_path, yaml, out);
         },
         .volumes, .networks => {
             const resources = result.object.get(@tagName(options.output)) orelse return;
@@ -740,11 +744,15 @@ fn renderConfig(
 
 // Compose v5.8.1 cmd/compose/config.go writes only rendered projects to
 // the output path. Selectors and validation bypass this destination.
-fn writeConfig(arena: Allocator, result: std.json.Value, path: Str, out: *std.Io.Writer) !void {
+fn writeConfig(arena: Allocator, result: std.json.Value, path: Str, yaml: bool, out: *std.Io.Writer) !void {
     var file_output: std.Io.Writer.Allocating = .init(arena);
     const writer = if (path.len == 0) out else &file_output.writer;
-    try std.json.Stringify.value(result, .{ .whitespace = .indent_2 }, writer);
-    try writer.writeByte('\n');
+    if (yaml) {
+        try @import("config_yaml.zig").write(result, writer);
+    } else {
+        try std.json.Stringify.value(result, .{ .whitespace = .indent_2 }, writer);
+        try writer.writeByte('\n');
+    }
     if (path.len == 0) return;
     const io = std.Io.Threaded.global_single_threaded.io();
     try std.Io.Dir.cwd().writeFile(io, .{

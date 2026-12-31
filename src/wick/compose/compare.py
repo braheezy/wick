@@ -1626,6 +1626,41 @@ services:
         assert expected == actual, (args, expected, actual)
     for cli in (docker, wick):
         invoke(cli, ["config", "--lock-image-digests=invalid"], cwd, invalid=True)
+    # Full resolution retains the normalized model, including dependencies,
+    # build-only services and escaped command values, without a daemon for pins.
+    pin = "sha256:" + "a" * 64
+    file.write_text(f"""name: demo
+services:
+  app:
+    image: alpine:3@{pin}
+    command: [echo, "$$HOME"]
+    depends_on: [build]
+  build: {{build: .}}
+  disabled: {{image: missing, profiles: [dev]}}
+""")
+    for flags in ([], ["app"], ["build"], ["--lock-image-digests"],
+                  ["--lock-image-digests", "--resolve-image-digests=false"],
+                  ["--no-consistency", "app"], ["--resolve-image-digests=false"],
+                  ["--resolve-image-digests=false", "--resolve-image-digests"]):
+        args = ["config", "--resolve-image-digests", "--format", "json", *flags]
+        expected, actual = [json.loads(invoke(cli, args, cwd).replace("/private/var/", "/var/"))
+                            for cli in (docker, wick)]
+        assert expected == actual, (args, expected, actual)
+    for flags in ([], ["--format", "yaml"]):
+        args = ["config", "--resolve-image-digests", *flags, "-o", "resolved.yaml"]
+        models = []
+        for cli in (docker, wick):
+            assert not invoke(cli, args, cwd)
+            assert (cwd / "resolved.yaml").read_text().startswith("name: demo")
+            rendered = invoke(docker, ["-f", "resolved.yaml", "config", "--format", "json"], cwd)
+            models.append(json.loads(rendered.replace("/private/var/", "/var/")))
+        assert models[0] == models[1], models
+    for cli in (docker, wick):
+        assert not invoke(cli, ["config", "--resolve-image-digests", "-q"], cwd)
+        invoke(cli, ["config", "--resolve-image-digests=invalid"], cwd, invalid=True)
+        invoke(cli, ["config", "--resolve-image-digests", "unknown"], cwd, invalid=True)
+    assert sorted(invoke(docker, ["config", "--resolve-image-digests", "--images"], cwd).splitlines()) == sorted(
+        invoke(wick, ["config", "--resolve-image-digests", "--images"], cwd).splitlines())
     compare_layers(docker, wick, cwd)
     compare_extends(docker, wick, cwd)
     compare_include(docker, wick, cwd)
