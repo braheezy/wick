@@ -24,6 +24,8 @@ subnet: ?Str = null,
 gateway: ?Str = null,
 file: Str = "-",
 template: ?Str = null,
+since: ?Str = null,
+until: ?Str = null,
 all: bool = false,
 force: bool = false,
 quiet: bool = false,
@@ -55,7 +57,7 @@ pub fn run(a: A, env: std.process.Environ, path: Str, argv: []const Str, r: *cli
     }
     if (eq(u8, o.cmd, "events")) {
         if (names.len != 0) return error.InvalidArguments;
-        return archive.stream(io, path, try o.query("/events", o.filters), "-", r);
+        return o.events();
     }
     if (eq(u8, o.cmd, "load")) return archive.load(io, path, o.file, .{ .quiet = o.quiet, .show_result = true });
     if (eq(u8, o.cmd, "stats")) return o.stats(names);
@@ -133,6 +135,9 @@ fn parse(o: *Options, args: *u.Args) !void {
             try o.names.append(a, arg);
         } else if (eq(u8, k, "--format")) {
             o.template = try args.value(arg);
+        } else if (u.is(k, "--since", "--until")) {
+            const target = if (eq(u8, k, "--since")) &o.since else &o.until;
+            target.* = try @import("docker.zig").instant(a, try args.value(arg));
         } else if (u.is(k, "-d", "--driver")) {
             o.driver = try args.value(arg);
         } else if (u.is(k, "--subnet", "--gateway")) {
@@ -188,6 +193,20 @@ fn query(o: Options, route: Str, filters: V) !Str {
     if (filters.object.count() == 0) return route;
     return fmt(o.a, "{s}?filters={s}", .{ route, try u.encode(o.a, try u.json(o.a, filters)) });
 }
+// Docker CLI v29.10.2 cli/command/system/events.go.
+fn events(o: Options) !void {
+    var route = try o.query("/events", o.filters);
+    for ([_]?Str{ o.since, o.until }, [_]Str{ "since", "until" }) |value, key| {
+        if (value) |instant| {
+            route = try fmt(o.a, "{s}{s}{s}={s}", .{
+                route, if (std.mem.indexOfScalar(u8, route, '?') == null) "?" else "&",
+                key,   try u.encode(o.a, instant),
+            });
+        }
+    }
+    return @import("events.zig").stream(o.path, route, o.r, o.template);
+}
+
 fn list(o: Options, base: Str) !void {
     const data = try o.call("GET", try o.query(if (eq(u8, o.group, "image")) "/images/json" else base, o.filters), "");
     const rows = u.get(data, "Volumes") orelse data;

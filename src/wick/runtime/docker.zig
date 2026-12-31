@@ -552,7 +552,7 @@ fn logs(a: A, path: Str, args: []const Str, r: *client.Response) !void {
     try stream.duplex(fd, &decoder, null, false, r);
 }
 
-fn instant(a: A, v: Str) !Str {
+pub fn instant(a: A, v: Str) !Str {
     if (v.len == 0) return error.MissingValue;
     if (v.len == 20 and v[19] == 'Z') {
         var tm = std.mem.zeroes(c.struct_tm);

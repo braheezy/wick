@@ -14,8 +14,9 @@ paths, including groups with only some subcommands routed.
 
 ## Working on compatibility
 
-Use the same cycle for Docker and Compose command gaps. Start with the
-workflow in [PLAN.md](PLAN.md#choosing-the-next-compose-feature).
+Start Docker CLI work with the [feature workflow](PLAN.md#choosing-the-next-docker-cli-feature).
+Use the separate [Compose workflow](PLAN.md#choosing-the-next-compose-feature)
+for Compose requests.
 
 ```sh
 python3 -B src/wick/compat/inventory.py --command run
@@ -36,6 +37,61 @@ zig build wick-quality
 Run the relevant disposable runtime harness to verify the command reaches
 the container and check cleanup. For Compose file changes, also update the
 configuration parity fixtures and recorded evidence as described below.
+
+## Docker feature work items
+
+Prioritize the following local Docker CLI workflows. The pinned
+[command reference](COMPAT.md#command-reference) and Engine inventory
+supply detailed command, flag and API coverage. A feature can require more
+than one pass. Close it only when the stock Docker CLI against Wick and
+native Wick have verified the intended behavior.
+
+| Feature | Remaining work and acceptance workflow |
+| --- | --- |
+| Container startup and shutdown | Persist stop grace, expose stop defaults in inspect, and cover create/run/start/restart/stop, signal escalation and failure cleanup. |
+| Health monitoring | Route health configuration through run/create, image defaults, inspect and health events. Exercise healthy, unhealthy, disabled and timed-out probes. |
+| Container networking | Cover DNS options, exposed ports and automatic publishing, network connect/disconnect, aliases and address allocation. Verify discovery, isolation and reconnect. |
+| Image transfer and distribution | Implement push, platform-aware pull/save/load/inspect/remove, multi-image archives, import and commit. Verify tags, digests, platform mismatch and round trips. |
+| Resource configuration | Extend CPU, memory, PID and I/O budgets and container update. Verify effective guest limits and inspection before and after update. |
+| Process and mount configuration | Cover supplementary groups, init, shared memory, tmpfs options, ulimits, security and namespace options within the managed isolation policy. Verify effective process and filesystem behavior. |
+| Container inspection and observability | Extend logs configuration, streaming stats, list and inspect rendering, event coverage and template parity. Verify output in scripts and live streams. |
+| Lifecycle targeting and cleanup | Cover multiple targets, wait order, removal and pruning filters, anonymous volume ownership and error aggregation. Verify side effects and partial failures. |
+| Registry discovery and client configuration | Implement search and remaining context operations, test credentials, endpoint selection and global option precedence against disposable configuration. |
+| Build and image publication | Track Buildx and Bake capabilities in [BUILDER.md](BUILDER.md), including registry exports, caches and multi-platform builds. |
+
+Swarm, Windows-only controls and other [excluded features](COMPAT.md#deliberately-unsupported-features)
+remain outside the local scope. Compose has its separate [roadmap](COMPOSE.md).
+
+### Event streaming and replay
+
+Both `wick events` and `wick system events` accept filters, since/until
+time bounds, JSON output and field templates. The managed engine retains
+256 recent container events and four live subscribers. A timed subscription
+ends even if containers are silent. Time bounds support Unix seconds
+with optional fractional seconds, whole-second UTC RFC3339 timestamps
+and simple integer hour, minute or second durations. The default output
+uses local timestamps and sorted actor attributes. Use `--format json` for
+newline-delimited JSON.
+
+Remaining event work includes full Docker date/duration syntax,
+general Go templates, HTTP chunked streams from
+external engines, and events for image, volume, network and other container
+operations. Run the offline socket regression:
+
+```sh
+python3 -B src/wick/harness/events_filter_test.py zig-out/bin/wick
+```
+
+The offline fixture compares default output, field templates and time-bound
+requests with Docker CLI 29.10.2. The engine's pure tests exercise replay
+selection and expiration. The signed ReleaseSafe runtime with the pinned
+stream kernel, two vCPUs and 2 GiB also passed create/start/die/destroy
+replay, quiet expiration, cancellation and subsequent subscription
+admission with both clients using the offline ARM64 image fixture.
+
+```sh
+python3 -B src/wick/harness/events_runtime_test.py PATH_TO_WICK PATH_TO_ARM64_FIXTURE
+```
 
 ### Context listing formats
 

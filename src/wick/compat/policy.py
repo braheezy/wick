@@ -62,7 +62,7 @@ LIMITS = {
 
 # An endpoint here has a handler, not necessarily all Docker options or responses.
 # Paths point at dispatch or the responsible implementation.
-# SystemEvents streams container events only, including filtered replay.
+# SystemEvents streams container events, including filtered, time-bounded replay.
 HANDLERS = {
     "server.zig": """ContainerCreate ContainerList ContainerStart ContainerDelete
         ContainerWait ContainerAttach ContainerExec ContainerRename ImageCreate

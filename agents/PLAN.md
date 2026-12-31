@@ -25,6 +25,25 @@ only for compilation checks without kernels.
   repeated service names. Verify two projects with default networks and
   distinct Mac bind mounts can start and stop independently.
 
+## Choosing the next Docker CLI feature
+
+Docker CLI compatibility is the primary compatibility backlog. Use the
+[Docker feature work items](CLI.md#docker-feature-work-items) to select a
+coherent workflow. The generated [inventory](COMPAT.md#command-reference)
+provides the command and flag details for each feature.
+
+1. Prioritize a reported failing Docker workflow, then the next open feature
+   in the backlog. Include aliases and related commands in the same pass.
+2. Compare behavior with pinned Docker CLI 29.10.2 and Engine API v1.52.
+   Trace both the native Wick command and the stock Docker CLI against
+   Wick's engine socket. Identify existing support before adding behavior.
+3. Implement and validate the feature, including malformed values,
+   combinations, output, and cleanup. Use offline socket fixtures and a
+   disposable managed runtime as appropriate. Record runtime paths that
+   still need verification.
+4. Update the registrations, generate the reports, run the relevant quality
+   checks, and update the feature's remaining work in CLI.md.
+
 ## Choosing the next Compose feature
 
 For parallel Docker CLI and Compose work, run `task compat:queue` to open

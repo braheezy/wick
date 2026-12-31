@@ -1684,10 +1684,10 @@ pub const tables = [_]Table{
         .children = &.{},
         .flags = &.{
             .{ .id = .filter, .kind = .many, .handled = true, .short = 'f' },
-            .{ .id = .format },
+            .{ .id = .format, .handled = true },
             .{ .id = .help, .kind = .boolean, .short = 'h' },
-            .{ .id = .since },
-            .{ .id = .until },
+            .{ .id = .since, .handled = true },
+            .{ .id = .until, .handled = true },
         },
     },
     .{
@@ -3361,10 +3361,10 @@ pub const tables = [_]Table{
         .children = &.{},
         .flags = &.{
             .{ .id = .filter, .kind = .many, .handled = true, .short = 'f' },
-            .{ .id = .format },
+            .{ .id = .format, .handled = true },
             .{ .id = .help, .kind = .boolean, .short = 'h' },
-            .{ .id = .since },
-            .{ .id = .until },
+            .{ .id = .since, .handled = true },
+            .{ .id = .until, .handled = true },
         },
     },
     .{
