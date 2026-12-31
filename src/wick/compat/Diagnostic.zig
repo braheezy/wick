@@ -99,6 +99,7 @@ fn failure(out: *std.Io.Writer, err: anyerror) !void {
         error.UnsupportedPullPlatform => " supports only linux/arm64 and linux/arm64/v8 pulls.",
         error.InvalidReadOnly => " requires read_only to be true or false.",
         error.InvalidStdinOpen => " requires stdin_open to be true or false.",
+        error.InvalidAttach => " requires attach to be true or false.",
         error.InvalidBuildRetries => " requires WICK_BUILD_RETRIES to be an integer from 0 to 5.",
         error.RegistryManifestUnavailable => " could not fetch the base image manifest. The registry returned a server error.",
         error.InvalidSubnet => " needs an aligned IPv4 subnet with a prefix from /8 to /30.",

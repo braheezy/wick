@@ -67,8 +67,11 @@ shutdown. The flag conflicts with `--detach` and `--wait`. Combining it
 with `--watch` remains unsupported. With explicit startup services,
 `--attach-dependencies` includes their dependency logs, and conflicts with
 `--attach`. Repeat `--no-attach SERVICE` to hide service output while preserving
-startup and shutdown selection. The Compose YAML `attach` setting remains
-unsupported.
+startup and shutdown selection. Set `attach: false` on a service to hide
+its logs by default, including with `--attach-dependencies`. Explicit
+`--attach SERVICE` overrides the YAML setting and `--no-attach SERVICE`
+takes precedence over both. The setting leaves `compose logs` and
+`compose attach` available.
 
 `attach --dry-run` selects a running replica and then reports that interactive
 attachment is unavailable in dry-run mode, even with `--no-stdin`.

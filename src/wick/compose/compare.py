@@ -40,6 +40,13 @@ volumes: {data: {}}
 networks: {custom: {}}
 secrets: {token: {environment: WICK_TEST_SHELL}}
 """,
+    "service-attach": """name: demo
+services:
+  normal: {image: alpine}
+  silent: {image: alpine, attach: false}
+  loud: {image: alpine, attach: "${WICK_TEST_ATTACH:-true}"}
+  background: {image: alpine, attach: 'off'}
+""",
     "service-terminals": """name: demo
 services:
   plain: {image: alpine, tty: false}
@@ -516,6 +523,8 @@ services:
 INVALID = {
     "build-ssh-scalar": "services: {app: {build: {ssh: default}}}",
     "build-ssh-bare-id": "services: {app: {build: {ssh: [named]}}}",
+    "attach-invalid": "services: {app: {image: alpine, attach: invalid}}",
+    "attach-numeric": "services: {app: {image: alpine, attach: 1}}",
     "read-only": "services: {app: {image: alpine, read_only: invalid}}",
     "watch-action": "services: {app: {image: alpine, develop: {watch: [{path: ., action: run}]}}}",
     "watch-target": "services: {app: {image: alpine, develop: {watch: [{path: ., action: sync}]}}}",
@@ -586,6 +595,7 @@ services:
   app:
     image: alpine
     command: [echo, original]
+    attach: true
     tmpfs: /tmp
     read_only: true
     entrypoint: [sh, -c]
@@ -605,6 +615,7 @@ volumes: {data: {}}
 services:
   app:
     command: [echo, "$$USER", "$WICK_TEST_SHELL"]
+    attach: false
     entrypoint: []
     environment: {A: local, B: added}
     tmpfs: [/tmp]

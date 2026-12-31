@@ -736,6 +736,24 @@
         "--hash *"
       ]
     },
+    "service-attach": {
+      "fields": [
+        "attach",
+        "command",
+        "entrypoint",
+        "image",
+        "networks"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
     "service-fragments": {
       "fields": [
         "command",
@@ -863,6 +881,8 @@
     "alias-nonmapping",
     "alias-recursive",
     "alias-undefined",
+    "attach-invalid",
+    "attach-numeric",
     "bad-interpolation",
     "both-files",
     "both-networks",
@@ -905,5 +925,5 @@
     "watch-path",
     "watch-target"
   ],
-  "suite_sha256": "98cfdd576ac6c2f9bad0f3336b6c944b0eaa5cfbddf7fc87ca692fc0704fa856"
+  "suite_sha256": "1657da8078a25597323ab3892b9cbce98be73956a606f2121df1ef8220e3edc1"
 }

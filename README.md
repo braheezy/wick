@@ -33,7 +33,7 @@ Median latency on a warm VM, lower is better.
 
 | File format | Fields |
 | --- | ---: |
-| Compose YAML · all declared keys | 34% (114/333) |
+| Compose YAML · all declared keys | 35% (115/333) |
 | Bake HCL/JSON · target attributes | 68% (21/31) |
 
 Counts include partial support and retain deliberately unsupported features in the totals. Flags count per command. [See what works and where support stops](agents/COMPAT.md).

@@ -26,17 +26,16 @@ PROJECT = {
     "unsupported": "jobs configs",
     "excluded": "models",
 }
-# The up --attach CLI registration is independent of the unsupported YAML attach field.
 SERVICE = {
     "partial": """
-        build cap_add cap_drop cgroup_parent command container_name cpus depends_on develop
+        attach build cap_add cap_drop cgroup_parent command container_name cpus depends_on develop
         entrypoint env_file environment expose extends extra_hosts healthcheck
         hostname image label_file labels mem_limit network_mode networks pid
         pids_limit platform ports profiles pull_policy restart scale secrets
         read_only tmpfs stdin_open stop_grace_period stop_signal tty user volumes working_dir
     """,
     "unsupported": """
-        annotations attach cgroup configs cpu_period cpu_quota cpu_rt_period cpu_rt_runtime cpu_shares
+        annotations cgroup configs cpu_period cpu_quota cpu_rt_period cpu_rt_runtime cpu_shares
         cpuset device_cgroup_rules devices dns dns_opt dns_search
         domainname external_links group_add init ipc isolation links logging
         mac_address mem_reservation mem_swappiness memswap_limit oom_kill_disable
@@ -47,6 +46,7 @@ SERVICE = {
     "excluded": "blkio_config cpu_count cpu_percent credential_spec deploy gpus models runtime",
 }
 LIMITS = {
+    "attach": "Foreground up log selection. Explicit --attach overrides the service default and --no-attach wins.",
     "cgroup_parent": "Managed pool cgroupfs paths, up to 96 bytes and four components.",
     "tmpfs": "Only /tmp without options, limited to 16 MiB per container.",
     "cap_add": "Only NET_ADMIN, NET_BIND_SERVICE, SYS_NICE and SYS_TIME.",

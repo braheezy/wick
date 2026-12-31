@@ -41,6 +41,7 @@ Inspection commands can skip service settings they don’t need.
 These classifications apply to configuration and launch. Partial means
 Wick handles some forms. The list of restrictions is not exhaustive.
 
+- `attach` — Foreground up log selection. Explicit --attach overrides the service default and --no-attach wins.
 - `cap_add` — Only NET_ADMIN, NET_BIND_SERVICE, SYS_NICE and SYS_TIME.
 - `cap_drop` — Only ALL.
 - `cgroup_parent` — Managed pool cgroupfs paths, up to 96 bytes and four components.
@@ -71,11 +72,11 @@ Wick handles some forms. The list of restrictions is not exhaustive.
 
 **Unsupported service fields**
 
-`annotations`, `attach`, `cgroup`, `configs`, `cpu_period`, `cpu_quota`, `cpu_rt_period`, `cpu_rt_runtime`, `cpu_shares`, `cpuset`, `device_cgroup_rules`, `devices`, `dns`, `dns_opt`, `dns_search`, `domainname`, `external_links`, `group_add`, `init`, `ipc`, `isolation`, `links`, `logging`, `mac_address`, `mem_reservation`, `mem_swappiness`, `memswap_limit`, `oom_kill_disable`, `oom_score_adj`, `post_start`, `pre_start`, `pre_stop`, `privileged`, `provider`, `pull_refresh_after`, `security_opt`, `shm_size`, `storage_opt`, `sysctls`, `ulimits`, `umask`, `use_api_socket`, `userns_mode`, `uts`, `volumes_from`
+`annotations`, `cgroup`, `configs`, `cpu_period`, `cpu_quota`, `cpu_rt_period`, `cpu_rt_runtime`, `cpu_shares`, `cpuset`, `device_cgroup_rules`, `devices`, `dns`, `dns_opt`, `dns_search`, `domainname`, `external_links`, `group_add`, `init`, `ipc`, `isolation`, `links`, `logging`, `mac_address`, `mem_reservation`, `mem_swappiness`, `memswap_limit`, `oom_kill_disable`, `oom_score_adj`, `post_start`, `pre_start`, `pre_stop`, `privileged`, `provider`, `pull_refresh_after`, `security_opt`, `shm_size`, `storage_opt`, `sysctls`, `ulimits`, `umask`, `use_api_socket`, `userns_mode`, `uts`, `volumes_from`
 
 **Partially supported service fields**
 
-`build`, `cap_add`, `cap_drop`, `cgroup_parent`, `command`, `container_name`, `cpus`, `depends_on`, `develop`, `entrypoint`, `env_file`, `environment`, `expose`, `extends`, `extra_hosts`, `healthcheck`, `hostname`, `image`, `label_file`, `labels`, `mem_limit`, `network_mode`, `networks`, `pid`, `pids_limit`, `platform`, `ports`, `profiles`, `pull_policy`, `read_only`, `restart`, `scale`, `secrets`, `stdin_open`, `stop_grace_period`, `stop_signal`, `tmpfs`, `tty`, `user`, `volumes`, `working_dir`
+`attach`, `build`, `cap_add`, `cap_drop`, `cgroup_parent`, `command`, `container_name`, `cpus`, `depends_on`, `develop`, `entrypoint`, `env_file`, `environment`, `expose`, `extends`, `extra_hosts`, `healthcheck`, `hostname`, `image`, `label_file`, `labels`, `mem_limit`, `network_mode`, `networks`, `pid`, `pids_limit`, `platform`, `ports`, `profiles`, `pull_policy`, `read_only`, `restart`, `scale`, `secrets`, `stdin_open`, `stop_grace_period`, `stop_signal`, `tmpfs`, `tty`, `user`, `volumes`, `working_dir`
 
 </details>
 
@@ -1595,9 +1596,9 @@ See the [image process policy](DETACHED.md#image-process-policy) for capability 
 
 ## What we tested
 
-The [comparison suite](../src/wick/compose/compare.py) matched 45 projects across
-345 configuration comparisons. Both tools rejected
-44 invalid inputs. Error wording can differ. These fixtures do not test VM startup.
+The [comparison suite](../src/wick/compose/compare.py) matched 46 projects across
+352 configuration comparisons. Both tools rejected
+46 invalid inputs. Error wording can differ. These fixtures do not test VM startup.
 See [recorded cases and output fields](../src/wick/compat/compose/evidence.json).
 
 ## Reproduce

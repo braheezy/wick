@@ -530,7 +530,7 @@ fn foreground(
     const targets = &options.selection.targets;
     if (!Signals.stopping.load(.acquire)) {
         const stream = @import("stream.zig");
-        const sources = try logSources(arena, active, options);
+        const sources = try logSources(arena, active, options, project.get("services").?.object);
         events.sources = sources;
         var watch = @import("watch.zig").Interactive{ .project = project, .config = options, .engine = engine };
         watch.config.watch_entries = active;
@@ -591,14 +591,18 @@ fn logSources(
     arena: std.mem.Allocator,
     active: []const Entry,
     options: Options,
+    services: std.json.ObjectMap,
 ) ![]const @import("stream.zig").LogSource {
     const sources = try arena.alloc(@import("stream.zig").LogSource, active.len);
     const targets = options.selection.targets;
     var count: usize = 0;
     for (active) |*entry| {
         const selected = targets.count() == 0 or targets.contains(entry.service);
+        // Compose v5.8.1 cmd/compose/up.go attachedServices: explicit
+        // --attach overrides the YAML default, then --no-attach wins.
+        const setting = services.get(entry.service).?.object.get("attach");
         const included = if (options.attach.count() == 0)
-            selected or options.attach_dependencies
+            (selected or options.attach_dependencies) and (setting == null or setting.?.bool)
         else
             options.attach.contains(entry.service);
         const visible = included and !options.no_attach.contains(entry.service);

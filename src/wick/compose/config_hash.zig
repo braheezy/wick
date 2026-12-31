@@ -61,7 +61,7 @@ const Shape = enum {
 
     fn fields(self: Shape) Str {
         return switch (self) {
-            .service => "develop cap_add cap_drop cgroup_parent cpus command container_name entrypoint" ++
+            .service => "develop attach cap_add cap_drop cgroup_parent cpus command container_name entrypoint" ++
                 " environment env_file expose extra_hosts healthcheck hostname image labels" ++
                 " label_file mem_limit network_mode networks pid pids_limit platform ports" ++
                 " read_only restart secrets stdin_open stop_grace_period stop_signal tmpfs tty" ++
@@ -158,6 +158,7 @@ fn omit(shape: Shape, key: Str, value: Value) bool {
     const eq = std.mem.eql;
     if (eq(u8, key, "command") or eq(u8, key, "entrypoint")) return false;
     if (shape == .service and eq(u8, key, "mem_limit")) return eq(u8, value.string, "0");
+    if (shape == .service and eq(u8, key, "attach")) return false;
     if (shape == .health and eq(u8, key, "retries")) return false;
     if (shape == .secret and eq(u8, key, "mode")) return false;
     if (shape == .network and eq(u8, key, "use_service_name_alias")) return false;

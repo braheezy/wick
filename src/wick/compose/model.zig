@@ -302,16 +302,7 @@ fn normalizeService(
     options: Options,
 ) !void {
     const scope = options.scope;
-    // Compose spec 2109aa20513b6aa60c40c994b7b1496911734187, 11-extension.md.
-    // Keep Wick's explicit secret grant extension for runtime validation.
-    var index = service.count();
-    while (index != 0) {
-        index -= 1;
-        const key = service.keys()[index];
-        if (std.mem.startsWith(u8, key, "x-") and !std.mem.eql(u8, key, "x-wick-secret-env")) {
-            service.orderedRemoveAt(index);
-        }
-    }
+    removeServiceExtensions(service);
     for (service.keys(), service.values()) |key, *v| {
         diagnostic.field = key;
         if (std.mem.eql(u8, key, "x-wick-secret-env")) continue;
@@ -333,7 +324,7 @@ fn normalizeService(
                 v.* = try normalizeMembership(arena, service.*, v.*, options.check_consistency);
             },
             .network_mode, .cap_add, .cap_drop => try securityOption(field, v.*),
-            .stdin_open, .read_only, .tty => {
+            .attach, .stdin_open, .read_only, .tty => {
                 const enabled = try serviceBool(field, v.*);
                 v.* = .{ .bool = enabled };
             },
@@ -342,16 +333,29 @@ fn normalizeService(
             .hostname, .user, .working_dir, .stop_signal => try validateProcessField(field, v.*),
             .expose => try @import("resources.zig").expose(arena, v),
             .ports => try @import("resources.zig").ports(arena, v.*),
-            .volumes, .tmpfs => {},
             .develop => try @import("develop.zig").normalize(arena, directory, v, vars, options.check_consistency),
             .healthcheck => try @import("healthcheck.zig").normalize(arena, v.*, options.check_consistency),
             .stop_grace_period => v.* = .{ .string = try @import("lifecycle.zig").normalize(arena, try string(v.*)) },
             .depends_on => v.* = try dependencies(arena, v.*),
-            .labels, .label_file, .profiles, .environment, .env_file, .scale, .mem_limit, .cpus, .pids_limit, .cgroup_parent => {},
+            .volumes, .tmpfs, .labels, .label_file, .profiles, .environment, .env_file => {},
+            .scale, .mem_limit, .cpus, .pids_limit, .cgroup_parent => {},
             else => return error.UnsupportedServiceField,
         }
     }
     try finishService(arena, service, diagnostic, options);
+}
+
+fn removeServiceExtensions(service: *Map) void {
+    // Compose spec 2109aa20513b6aa60c40c994b7b1496911734187, 11-extension.md.
+    // Keep Wick's explicit secret grant extension for runtime validation.
+    var index = service.count();
+    while (index != 0) {
+        index -= 1;
+        const key = service.keys()[index];
+        if (std.mem.startsWith(u8, key, "x-") and !std.mem.eql(u8, key, "x-wick-secret-env")) {
+            service.orderedRemoveAt(index);
+        }
+    }
 }
 
 fn normalizeMembership(arena: Allocator, service: Map, value: Value, check_consistency: bool) !Value {
@@ -365,8 +369,23 @@ fn validateImage(value: Value, check_consistency: bool) !void {
     if (image.len == 0 or std.mem.findAny(u8, image, " \r\n\t") != null) return error.InvalidImage;
 }
 
+// Compose v5.8.1 config decodes the optional attach boolean after interpolation.
+// Numeric strings are invalid here, and explicit false survives normalization.
+fn attachValue(value: Value) !bool {
+    if (value == .bool) return value.bool;
+    if (value != .string) return error.InvalidAttach;
+    for ([_]Str{ "true", "yes", "on", "y" }) |word| {
+        if (std.ascii.eqlIgnoreCase(value.string, word)) return true;
+    }
+    for ([_]Str{ "false", "no", "off", "n" }) |word| {
+        if (std.ascii.eqlIgnoreCase(value.string, word)) return false;
+    }
+    return error.InvalidAttach;
+}
+
 fn serviceBool(field: fields.Service, value: Value) !bool {
     const invalid = switch (field) {
+        .attach => return attachValue(value),
         .read_only => error.InvalidReadOnly,
         .stdin_open => error.InvalidStdinOpen,
         .tty => error.InvalidTTY,
@@ -578,6 +597,26 @@ test "normalize a two-service project without Docker" {
     try std.testing.expect(db.get("required").?.bool);
     const env = web.get("environment").?.object;
     try std.testing.expectEqualStrings("a=b", env.get("KEY").?.string);
+}
+
+test "attach defaults stay absent and explicit booleans survive overrides" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const project = try normalizeFiles(arena, &.{
+        "services: {app: {image: alpine, attach: true}, db: {image: redis}}",
+        "services: {app: {attach: 'OFF'}}",
+    }, .{ .fallback = "demo" });
+    const services = project.object.get("services").?.object;
+    try t.expect(!services.get("app").?.object.get("attach").?.bool);
+    try t.expect(!services.get("db").?.object.contains("attach"));
+    const enabled = try normalize(arena, "services: {web: {image: alpine, attach: 'yes'}}", .{ .fallback = "demo" });
+    try t.expect(enabled.object.get("services").?.object.get("web").?.object.get("attach").?.bool);
+    for ([_]Str{ "null", "1", "'0'", "invalid", "[]", "{}" }) |bad| {
+        const yaml = try std.fmt.allocPrint(arena, "services: {{app: {{image: alpine, attach: {s}}}}}", .{bad});
+        try t.expectError(error.InvalidAttach, normalize(arena, yaml, .{ .fallback = "demo" }));
+    }
 }
 
 test "reject malformed, ambiguous and unsupported Compose inputs" {

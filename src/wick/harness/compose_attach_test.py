@@ -36,6 +36,7 @@ def definition(worker="worker"):
     stop_grace_period: 1s
   worker:
     image: {IMAGE}
+    attach: false
     command: ["sh", "-ec", "echo {worker}-log >&2; exec sleep 300"]
     stop_grace_period: 1s
 """
@@ -74,24 +75,30 @@ def mock(binary, home):
         listener.bind(str(home / "sock"))
         listener.settimeout(5)
         listener.listen()
-        for flags, followers, visible, stopping in (
-            (["--attach=web", "--attach", "worker", "--attach=web"],
+        (home / "quiet.yaml").write_text("services: {db: {attach: false}, web: {attach: true}}\n")
+        quiet = [*command[:-1], "-f", "compose.yaml", "-f", "quiet.yaml", "up"]
+        for prefix, flags, followers, visible, stopping in (
+            (command, [], (0, 1, 2), (0, 1, 2), (3, 2, 1, 0)),
+            (quiet, ["--attach-dependencies", "web"], (1, 2), (1, 2), (2, 1, 0)),
+            (command, ["--attach=web", "--attach=worker", "--no-attach=worker"], (1, 2), (1, 2), ()),
+            (command, ["--attach=web", "--attach", "worker", "--attach=web"],
              (1, 2, 3), (1, 2, 3), (3, 2, 1, 0)),
-            (["--attach", "db", "web"], (0, 1, 2), (0,), (2, 1, 0)),
-            (["--attach=worker"], (3,), (3,), ()),
-            (["web"], (1, 2), (1, 2), (2, 1, 0)),
-            (["--attach-dependencies", "web"], (0, 1, 2), (0, 1, 2), (2, 1, 0)),
-            (["--no-attach=web", "--no-attach=worker"], (0,), (0,), ()),
-            (["--attach=web", "--attach=worker", "--no-attach=web"], (3,), (3,), ()),
+            (command, ["--attach", "db", "web"], (0, 1, 2), (0,), (2, 1, 0)),
+            (command, ["--attach=worker"], (3,), (3,), ()),
+            (command, ["worker"], (3,), (), (3,)),
+            (command, ["web"], (1, 2), (1, 2), (2, 1, 0)),
+            (command, ["--attach-dependencies", "web"], (0, 1, 2), (0, 1, 2), (2, 1, 0)),
+            (command, ["--no-attach=web", "--no-attach=worker"], (0,), (0,), ()),
+            (command, ["--attach=web", "--attach=worker", "--no-attach=web"], (3,), (3,), ()),
         ):
             capture = home / "mock-output"
             with capture.open("w") as log, subprocess.Popen(
-                command + ["--no-recreate", *flags], env=env, cwd=home,
+                prefix + ["--no-recreate", *flags], env=env, cwd=home,
                 stdout=log, stderr=subprocess.STDOUT,
             ) as proc, ExitStack() as streams:
                 try:
                     with respond(listener, b"/wick/compose/v1?images=") as conn:
-                        count = 2 if flags[-1] == "web" else 3
+                        count = {"web": 2, "worker": 1}.get(flags[-1] if flags else None, 3)
                         conn.sendall(json.dumps(dict(snapshot, images=snapshot["images"][:count])).encode())
                     for index in followers:
                         record = containers[index]

@@ -16,7 +16,7 @@ EXCEPTIONS = {
     "agent.zig:serve": (83, 120),
     "command_test.zig:main": (123, 198),
     "compose/build_config.zig:normalize": (54, 120),
-    "compose/model.zig:normalizeService": (56, 120),
+    "compose/model.zig:normalizeService": (53, 120),
     "engine/Detached.zig:handle": (59, 120),
     "engine/Session.zig:process": (55, 120),
     "fixture.zig:main": (66, 120),
