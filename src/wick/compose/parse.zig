@@ -23,6 +23,7 @@ pub const Tags = std.AutoHashMapUnmanaged([*]const u8, enum { reset, override })
 pub const Scalars = std.AutoHashMapUnmanaged([*]const u8, Value);
 pub const Budget = struct {
     scalars: ?*Scalars = null,
+    list_variables: bool = false,
     events: u16 = 8192,
     copies: u16 = 32768,
     bytes: usize = 4 * 1024 * 1024,
@@ -68,7 +69,7 @@ pub fn parse(
     // Docker Compose 5.8.1 requires a string for service.user. Preserve
     // scalar provenance across YAML aliases without changing numeric
     // environment entries or treating interpolated strings as numbers.
-    if (result == .object) {
+    if (!budget.list_variables and result == .object) {
         if (result.object.get("services")) |services| {
             if (services == .object) for (services.object.values()) |service| {
                 if (service != .object) continue;

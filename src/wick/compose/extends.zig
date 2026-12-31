@@ -15,6 +15,7 @@ budget: *parser.Budget,
 remaining: usize,
 resolve_paths: bool = true,
 raw_config: bool = false,
+list_variables: bool = false,
 files: Map = .empty,
 external_tags: parser.Tags = .empty,
 active: [16]*Value = undefined,
@@ -24,6 +25,12 @@ const Document = struct {
     directory: Str,
     tags: *parser.Tags,
 };
+
+pub fn mergeMode(self: *const Resolver) merge.Mode {
+    if (self.list_variables) return .variables;
+    if (self.raw_config) return .raw_config;
+    return .normal;
+}
 
 pub fn apply(
     self: *Resolver,
@@ -71,7 +78,7 @@ fn resolve(self: *Resolver, doc: Document, service: *Value, depth: usize, diagno
     const parent = source.services.getPtr(key) orelse return error.UnknownExtendedService;
     try self.resolve(source, parent, depth + 1, diagnostic);
     var result = try parser.duplicate(self.vars.arena, self.budget, parent.*);
-    if (file != null) {
+    if (file != null and !self.list_variables) {
         const directory = try @import("paths.zig").rebaseDirectory(
             self.vars.arena,
             doc.directory,
@@ -86,7 +93,7 @@ fn resolve(self: *Resolver, doc: Document, service: *Value, depth: usize, diagno
     }
     const removed = service.object.orderedRemove("extends");
     std.debug.assert(removed);
-    try merge.inherit(self.vars.arena, &result.object, service.object, doc.tags, diagnostic, self.raw_config);
+    try merge.inherit(self.vars.arena, &result.object, service.object, doc.tags, diagnostic, self.mergeMode());
     service.* = result;
 }
 
@@ -116,7 +123,7 @@ fn load(self: *Resolver, directory: Str, file: Str) !Document {
         var entries = root.object.get("services") orelse return error.MissingServices;
         if (entries != .object) return error.ExpectedServices;
         if (entries.object.count() > model.services_max) return error.TooManyServices;
-        try self.vars.transform(&entries, false);
+        if (!self.list_variables) try self.vars.transform(&entries, false);
         try self.files.putNoClobber(arena, path, entries);
         break :blk entries;
     };

@@ -90,6 +90,8 @@ def commands(info, label):
             omitted = item.get("excluded_flags", [])
             table += fold(f'{title} — {flags(item)} flags accepted', [
                 "**Accepted**", "", names(item["accepted"], "--"), "",
+                *([f"- `--{key}`: {value}" for key, value in item["flag_limits"].items()]
+                  + [""] if item.get("flag_limits") else []),
                 "**Unsupported**", "", names(set(item["unsupported"]) - set(omitted), "--"),
                 *(["", "**Outside Wick’s scope**", "", names(omitted, "--")] if omitted else [])])
     if excluded:

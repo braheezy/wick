@@ -137,15 +137,18 @@ even when the group itself has no direct handler.
 </details>
 
 <details>
-<summary>config — 16 of 20 flags accepted</summary>
+<summary>config — 19 of 20 flags accepted</summary>
 
 **Accepted**
 
-`--dry-run`, `--environment`, `--format`, `--hash`, `--images`, `--lock-image-digests`, `--networks`, `--no-consistency`, `--no-env-resolution`, `--no-interpolate`, `--no-path-resolution`, `--output`, `--profiles`, `--quiet`, `--services`, `--volumes`
+`--dry-run`, `--environment`, `--format`, `--hash`, `--images`, `--lock-image-digests`, `--networks`, `--no-consistency`, `--no-env-resolution`, `--no-interpolate`, `--no-normalize`, `--no-path-resolution`, `--output`, `--profiles`, `--quiet`, `--resolve-image-digests`, `--services`, `--variables`, `--volumes`
+
+- `--no-normalize`: Variable inventory mode only.
+- `--resolve-image-digests`: Variable inventory mode only; no registry requests.
 
 **Unsupported**
 
-`--no-normalize`, `--resolve-image-digests`, `--variables`
+None
 
 **Outside Wick’s scope**
 

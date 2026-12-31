@@ -1620,6 +1620,22 @@ compatibility gaps.
 The flag applies only to the offline config loader. Container operations retain
 their existing validation and command scopes.
 
+`wick compose config --variables` lists referenced interpolation variables and
+their declared default, alternate and required attributes. It loads and merges
+Compose files without substituting values, selecting profiles or resolving
+service environment files. Table rows are sorted by name in Wick. JSON and YAML
+are available through `--format`. Service arguments are ignored with a warning,
+and `-o` leaves the inventory on stdout. Resource and hash selectors take
+precedence over the inventory. The inventory accepts explicit boolean values
+and the companion `--no-interpolate`, `--no-normalize`, `--no-path-resolution`
+and `--resolve-image-digests` switches. Ordinary rendered config also supports
+`--no-path-resolution` and `--no-interpolate`. The other two switches apply only to the inventory.
+With `--no-normalize` the inventory includes
+references in the top-level name. No image digests are fetched during inventory.
+Wick retains its existing YAML, file, merge and depth limits. Static
+include and extends paths are supported; variable-dependent paths are
+subject to the raw loader's existing local path constraints.
+
 Interpolation applies to YAML values before normalization, including image
 tags, paths, commands and build arguments. Mapping keys stay literal. Use
 list form for variable names that need substitution. Both `$NAME` and

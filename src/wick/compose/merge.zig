@@ -44,8 +44,10 @@ const Scope = enum {
     }
 };
 
-pub fn apply(arena: Allocator, base: *Map, layer: Map, tags: *parser.Tags, location: *Location, raw: bool) !void {
-    try mappings(arena, base, layer, .project, tags, 0, location, raw);
+pub const Mode = enum { normal, raw_config, variables };
+
+pub fn apply(arena: Allocator, base: *Map, layer: Map, tags: *parser.Tags, location: *Location, mode: Mode) !void {
+    try mappings(arena, base, layer, .project, tags, 0, location, mode);
     if (tags.count() != 0) return error.UnsupportedTag;
 }
 
@@ -65,8 +67,8 @@ fn clearsList(scope: Scope, key: Str, value: Value) bool {
         eq(key, "label_file");
 }
 
-pub fn inherit(arena: Allocator, inherited: *Map, child: Map, tags: *parser.Tags, location: *Location, raw: bool) !void {
-    try mappings(arena, inherited, child, .service, tags, 2, location, raw);
+pub fn inherit(arena: Allocator, inherited: *Map, child: Map, tags: *parser.Tags, location: *Location, mode: Mode) !void {
+    try mappings(arena, inherited, child, .service, tags, 2, location, mode);
 }
 
 fn mappings(
@@ -77,7 +79,7 @@ fn mappings(
     tags: *parser.Tags,
     depth: u8,
     location: *Location,
-    raw: bool,
+    mode: Mode,
 ) anyerror!void {
     if (depth >= 16) return error.TooDeep;
     for (layer.keys(), layer.values()) |key, value| {
@@ -108,8 +110,12 @@ fn mappings(
         var left = previous orelse Value.null;
         var right = value;
         if (left != .null and right != .null) {
-            if (raw and child == .pairs) {
+            if (mode == .raw_config and child == .pairs) {
                 try base.put(arena, key, try rawPairs(arena, scope, key, left, right));
+                continue;
+            }
+            if (mode == .variables and child == .pairs and (left == .array or right == .array)) {
+                try base.put(arena, key, try inventoryPairs(arena, left, right));
                 continue;
             }
             left = try canonical(arena, scope, key, left);
@@ -117,10 +123,10 @@ fn mappings(
         }
         if (right == .object) {
             var merged: Map = if (left == .object) left.object else .empty;
-            try mappings(arena, &merged, right.object, child, tags, depth + 1, location, raw);
+            try mappings(arena, &merged, right.object, child, tags, depth + 1, location, mode);
             right = .{ .object = merged };
         } else if (left == .array and right == .array) {
-            right = try sequence(arena, scope, key, left.array, right.array, location, raw);
+            right = try sequence(arena, scope, key, left.array, right.array, location, mode == .raw_config);
         }
         try base.put(arena, key, right);
     }
@@ -151,6 +157,38 @@ fn rawPairs(arena: Allocator, scope: Scope, key: Str, left: Value, right: Value)
         try list.append(.{ .string = text });
     }
     return .{ .array = list };
+}
+
+// Preserve list-form keys as strings for inventory.  Mapping-form keys remain
+// literal, even when merged with list-form entries for the same field.
+fn inventoryPairs(arena: Allocator, left: Value, right: Value) !Value {
+    var indexed: Map = .empty;
+    try indexRawPairs(arena, &indexed, left);
+    try indexRawPairs(arena, &indexed, right);
+    var result = std.json.Array.init(arena);
+    try result.appendSlice(indexed.values());
+    return .{ .array = result };
+}
+
+fn indexRawPairs(arena: Allocator, indexed: *Map, value: Value) !void {
+    switch (value) {
+        .object => |object| for (object.keys(), object.values()) |key, item| {
+            var pair: Map = .empty;
+            try pair.put(arena, key, item);
+            try indexed.put(arena, key, .{ .object = pair });
+        },
+        .array => |array| for (array.items) |item| {
+            switch (item) {
+                .string => |text| try indexed.put(arena, std.mem.sliceTo(text, '='), item),
+                .object => |object| {
+                    if (object.count() != 1) return error.InvalidEnvironment;
+                    try indexed.put(arena, object.keys()[0], item);
+                },
+                else => return error.InvalidEnvironment,
+            }
+        },
+        else => return error.InvalidEnvironment,
+    }
 }
 
 // Convert shorthand only at a merge boundary. In particular a bare

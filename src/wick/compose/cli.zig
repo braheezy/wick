@@ -38,7 +38,18 @@ const ComposeFlag = @import("../compat/compose/flags.zig").Flag;
 const Args = []const [:0]const u8;
 const Allocator = std.mem.Allocator;
 const report = @import("../progress/report.zig");
-const Output = enum { json, profiles, services, images, volumes, networks, quiet, environment, hash };
+const Output = enum {
+    json,
+    profiles,
+    services,
+    images,
+    volumes,
+    networks,
+    quiet,
+    environment,
+    hash,
+    variables,
+};
 
 // Arguments and parsed strings borrow argv or the invocation arena.
 // Complete validation before project discovery, environment reads or I/O.
@@ -80,6 +91,8 @@ const Invocation = struct {
     output_path: Str = "",
     lock_digests: bool = false,
     config_json: bool = false,
+    variable_format: @import("variable_report.zig").Format = .table,
+    variable_names: bool = false,
     hash_services: Str = "",
     preview: @import("preview.zig").Options = .{},
 
@@ -180,7 +193,7 @@ const Invocation = struct {
             .images => .images,
             .volumes => .volumes,
             .networks => .networks,
-            .json, .quiet, .environment, .hash => .config,
+            .json, .quiet, .environment, .hash, .variables => .config,
         };
     }
 
@@ -246,74 +259,90 @@ const Invocation = struct {
         return error.Usage;
     }
 
+    const ConfigFlags = struct {
+        selected: bool = false,
+        quiet: bool = false,
+        environment: bool = false,
+        format: Str = "",
+        variables: bool = false,
+        companions: std.EnumMap(ComposeFlag, bool) = .{},
+    };
+
     fn config(self: *Invocation, arena: Allocator, flags: Args) !void {
-        var selected = false;
-        var quiet = false;
-        var environment = false;
-        var yaml_format = false;
+        var config_flags = ConfigFlags{};
         var scanner = Scanner.init(.config, flags).reportTo(self.diagnostic);
         while (try scanner.next()) |token| {
             const flag = token.id orelse {
                 try self.selection.targets.put(arena, token.value, .null);
                 continue;
             };
-            if (flag == .@"lock-image-digests") {
-                self.lock_digests = eq(u8, token.value, "true");
-                continue;
+            const enabled = eq(u8, token.value, "true");
+            switch (flag) {
+                .@"lock-image-digests" => self.lock_digests = enabled,
+                .environment => config_flags.environment = enabled,
+                .variables => config_flags.variables = enabled,
+                .@"no-normalize" => self.variable_names = enabled,
+                .@"no-path-resolution" => self.resolve_paths = !enabled,
+                .@"no-interpolate" => self.interpolate = !enabled,
+                .@"resolve-image-digests" => {
+                    config_flags.companions.put(flag, enabled);
+                },
+                // Compose v5.8.1 renders config in dry-run mode.
+                .@"dry-run" => {},
+                .@"no-consistency" => self.check_consistency = !enabled,
+                .@"no-env-resolution" => self.resolve_files = !enabled,
+                .hash => self.hash_services = token.value,
+                .quiet => config_flags.quiet = enabled,
+                .output => self.output_path = token.value,
+                .format => {
+                    config_flags.format = token.value;
+                    self.config_json = eq(u8, config_flags.format, "json");
+                },
+                else => {
+                    if (config_flags.selected) return error.Usage;
+                    config_flags.selected = true;
+                    self.output = switch (flag) {
+                        .services => .services,
+                        .profiles => .profiles,
+                        .images => .images,
+                        .volumes => .volumes,
+                        .networks => .networks,
+                        else => return error.NotYetSupported,
+                    };
+                },
             }
-            if (flag == .environment) {
-                environment = eq(u8, token.value, "true");
-                continue;
-            }
-            // Compose v5.8.1 cmd/compose/config.go renders config in dry-run mode.
-            if (flag == .@"dry-run") continue;
-            if (flag == .@"no-consistency") {
-                self.check_consistency = !eq(u8, token.value, "true");
-                continue;
-            }
-            if (flag == .@"no-interpolate") {
-                self.interpolate = !eq(u8, token.value, "true");
-                continue;
-            }
-            if (flag == .@"no-env-resolution") {
-                self.resolve_files = !eq(u8, token.value, "true");
-                continue;
-            }
-            if (flag == .@"no-path-resolution") {
-                self.resolve_paths = !eq(u8, token.value, "true");
-                continue;
-            }
-            if (flag == .hash) {
-                self.hash_services = token.value;
-                continue;
-            }
-            if (flag == .quiet) {
-                quiet = eq(u8, token.value, "true");
-                continue;
-            }
-            if (flag == .output) {
-                self.output_path = token.value;
-                continue;
-            }
-            if (selected) return error.Usage;
-            selected = true;
-            if (flag == .format) {
-                self.config_json = eq(u8, token.value, "json");
-                yaml_format = eq(u8, token.value, "yaml");
-                if (!self.config_json and !yaml_format) return error.Usage;
-            }
-            self.output = switch (flag) {
-                .format => .json,
-                .services => .services,
-                .profiles => .profiles,
-                .images => .images,
-                .volumes => .volumes,
-                .networks => .networks,
-                else => return error.NotYetSupported,
-            };
         }
-        if (quiet and self.output == .json) self.output = .quiet;
-        if (yaml_format and !self.lock_digests and !quiet and self.interpolate) return error.Usage;
+        try self.finishConfig(config_flags);
+    }
+
+    fn finishConfig(self: *Invocation, flags: ConfigFlags) !void {
+        if (flags.variables and self.output == .json and self.hash_services.len == 0) {
+            self.variable_format = if (flags.format.len == 0) .table else std.meta.stringToEnum(@import("variable_report.zig").Format, flags.format) orelse
+                return error.Usage;
+            if (self.selection.targets.count() != 0) {
+                std.log.warn("service filtering is not applied with --variables", .{});
+            }
+            self.selection.targets = .empty;
+            self.output = .variables;
+            return;
+        }
+        if (flags.variables) {
+            switch (self.output) {
+                .services, .networks, .volumes => self.selection.targets = .empty,
+                else => {},
+            }
+        }
+        if (self.variable_names) return error.NotYetSupported;
+        var companions = flags.companions;
+        var companion = companions.iterator();
+        while (companion.next()) |entry| if (entry.value.*) return error.NotYetSupported;
+        if (!flags.variables and flags.selected and flags.format.len != 0) return error.Usage;
+        if (flags.quiet and self.output == .json) self.output = .quiet;
+        if (!flags.variables and flags.format.len != 0 and !self.config_json) {
+            if (!eq(u8, flags.format, "yaml") or (!self.lock_digests and !flags.quiet and self.interpolate)) {
+                return error.Usage;
+            }
+        }
         if (self.hash_services.len != 0) {
             switch (self.output) {
                 .services, .networks, .volumes => {},
@@ -321,7 +350,7 @@ const Invocation = struct {
             }
             self.selection.targets = .empty;
         }
-        try self.selectConfigTargets(environment);
+        try self.selectConfigTargets(flags.environment, flags.variables);
         // Compose v5.8.1 cmd/compose/config.go loads resource lists without
         // resolving service env files.
         switch (self.output) {
@@ -333,7 +362,7 @@ const Invocation = struct {
         }
     }
 
-    fn selectConfigTargets(self: *Invocation, environment: bool) !void {
+    fn selectConfigTargets(self: *Invocation, environment: bool, variables: bool) !void {
         if (!self.check_consistency) {
             // Compose v5.8.1 config lists these resources before service selection.
             switch (self.output) {
@@ -351,7 +380,7 @@ const Invocation = struct {
             self.selection.targets = .empty;
         }
         if (self.selection.targets.count() != 0) {
-            if (self.interpolate and !environment and !self.lock_digests and
+            if (self.interpolate and !variables and !environment and !self.lock_digests and
                 self.check_consistency) return error.Usage;
             self.selection.mode = if (self.check_consistency) .startup else .config_target;
         }
@@ -571,6 +600,8 @@ pub fn run(
         .scope = options.scope(),
         .selection = selection,
         .variables = &vars,
+        .list_variables = options.output == .variables,
+        .variable_names = options.variable_names,
         .resolve_labels = (command == null and options.pull == null) or selection.mode == .startup,
         .resolve_files = options.resolve_files,
         .check_consistency = options.check_consistency,
@@ -582,6 +613,7 @@ pub fn run(
         .diagnostic = &diagnostic.location,
         .run_volumes = run_volumes,
     });
+    if (options.output == .variables) return renderConfig(arena, &options, &vars, &result, out);
     // Compose v5.8.1 cmd/compose/up.go attachedServices validates against
     // the selected project, including runtime dependencies, before startup.
     for (options.attach.keys()) |service| {
@@ -688,6 +720,12 @@ fn renderConfig(
         ),
         .environment => try vars.writeEnvironment(out),
         .quiet => {},
+        .variables => try @import("variable_report.zig").render(
+            arena,
+            result.*,
+            options.variable_format,
+            out,
+        ),
     }
 }
 
@@ -1062,6 +1100,10 @@ fn checkFlag(command: @import("../compat/compose/flags.zig").Command, spec: @imp
     const arena = storage.allocator();
     if (command != .global) try argv.append(arena, @tagName(command));
     if (command == .run and spec.id != .rm) try argv.append(arena, "--rm");
+    if (command == .config) switch (spec.id) {
+        .@"no-normalize", .@"resolve-image-digests" => try argv.append(arena, "--variables"),
+        else => {},
+    };
     try argv.append(arena, spelling);
     if (spec.kind != .boolean) try argv.append(arena, switch (spec.id) {
         .format, .progress => "json",

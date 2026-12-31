@@ -4,6 +4,12 @@
 SWARM_GROUPS = {"config", "node", "secret", "service", "stack", "swarm"}
 SWARM_PATHS = {"configs", "nodes", "secrets", "services", "swarm", "tasks"}
 EXCLUDED_COMPOSE_FLAGS = {"models"}
+COMPOSE_FLAG_LIMITS = {
+    "config": {
+        "no-normalize": "Variable inventory mode only.",
+        "resolve-image-digests": "Variable inventory mode only; no registry requests.",
+    },
+}
 EXCLUDED_NESTED = ("deployment.", "model.", "container_spec.models.")
 EXCLUDED_FLAGS = set("""
     cpu-count cpu-percent io-maxbandwidth io-maxiops gpus runtime

@@ -3,6 +3,7 @@
 import difflib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -1049,6 +1050,97 @@ def compare_environment(docker, wick, directory):
     print("Matched config environment, precedence, selection and errors")
 
 
+def compare_variables(docker, wick, directory):
+    cwd = directory / "variable-report"
+    cwd.mkdir()
+    (cwd / "compose.yaml").write_text("""
+name: ${PROJECT_NAME:-demo}
+x-extra: "$EXTENSION"
+include: [included.yaml]
+services:
+  app:
+    extends: {file: base.yaml, service: base}
+    image: "${REPLACED:-alpine}"
+    environment:
+      - PLAIN=$PLAIN
+      - REQUIRED=${REQUIRED:?set $MESSAGE}
+      - DUP=$REQUIRED
+      - NEST=${OUTER:-${INNER:-fallback}}
+      - ALT=${ALTERNATE:+yes}
+      - ESCAPED=$$ESCAPED
+      - PASS
+      - "$LIST_KEY=value"
+      - OVERRIDE=$OLD
+    env_file: missing.env
+  hidden: {image: "$PROFILE", profiles: [dev]}
+""")
+    (cwd / "base.yaml").write_text('services: {base: {command: "$INHERITED"}}')
+    (cwd / "included.yaml").write_text('x-extra: "$IGNORED"\nservices: {included: {image: "$INCLUDED"}}')
+    (cwd / "override.yaml").write_text(
+        'services: {app: {image: "${IMAGE:-busybox}", environment: ["OVERRIDE=$NEW"]}}')
+    (cwd / ".env").write_text("PLAIN=actual\nUNUSED=unused\n")
+    args = ["-f", "compose.yaml", "-f", "override.yaml", "config", "--variables"]
+
+    def check(flags=(), invalid=False):
+        results = [subprocess.run([*cli, *args, *flags], cwd=cwd, capture_output=True,
+                                  text=True, timeout=15) for cli in (docker, wick)]
+        if invalid:
+            assert all(r.returncode > 0 and not r.stdout for r in results), results
+        else:
+            assert all(r.returncode == 0 for r in results), results
+        return results
+
+    def table_rows(output):
+        lines = output.splitlines()
+        assert lines[0].split() == ["NAME", "REQUIRED", "DEFAULT", "VALUE", "ALTERNATE", "VALUE"]
+        return sorted(re.split(r" {2,}", line.rstrip()) for line in lines[1:])
+
+    baseline = check()
+    assert table_rows(baseline[0].stdout) == table_rows(baseline[1].stdout), baseline
+    for flags in (["--variables=true"], ["--format", "table"], ["unknown"],
+                  ["-q"], ["-o", "unused"], ["--dry-run"], ["--environment"],
+                  ["--no-interpolate"], ["--no-path-resolution"], ["--no-env-resolution"],
+                  ["--no-consistency"], ["--lock-image-digests"], ["--resolve-image-digests"]):
+        results = check(flags)
+        assert all(table_rows(r.stdout) == table_rows(baseline[0].stdout) for r in results), results
+    assert not (cwd / "unused").exists()
+    results = check(["--format", "json"])
+    expected, actual = (json.loads(r.stdout) for r in results)
+    assert expected == actual, results
+    assert set(actual) == {"EXTENSION", "INCLUDED", "INHERITED", "IMAGE", "PLAIN",
+                           "REQUIRED", "MESSAGE", "OUTER", "INNER", "ALTERNATE", "PROFILE",
+                           "LIST_KEY", "NEW"}
+    assert actual["REQUIRED"]["Required"]
+    assert actual["OUTER"]["DefaultValue"] == "${INNER:-fallback}"
+    assert actual["ALTERNATE"]["PresenceValue"] == "yes"
+    results = check(["--format", "json", "--no-normalize"])
+    assert json.loads(results[0].stdout) == json.loads(results[1].stdout), results
+    assert "PROJECT_NAME" in json.loads(results[1].stdout)
+    check(["--format", "bogus"], invalid=True)
+    check(["--variables=invalid"], invalid=True)
+    check(["--services"], invalid=True)
+    (cwd / "compose.yaml").write_text('services: {app: {image: "${IMAGE:-alpine}"}}')
+    (cwd / "override.yaml").write_text("services: {}")
+    results = check(["--format", "yaml"])
+    assert results[0].stdout == ('IMAGE:\n    name: IMAGE\n    defaultvalue: alpine\n'
+                                 '    presencevalue: ""\n    required: false\n')
+    assert results[1].stdout == ('"IMAGE":\n    name: "IMAGE"\n    defaultvalue: "alpine"\n'
+                                 '    presencevalue: ""\n    required: false\n')
+    for flags in (["--services"], ["--services", "unknown"], ["--images"],
+                  ["--images", "app"], ["--networks"], ["--volumes"], ["--profiles"]):
+        results = check(flags)
+        assert results[0].stdout == results[1].stdout, results
+    (cwd / "compose.yaml").write_text("services: {app: {image: alpine}}")
+    (cwd / "override.yaml").write_text("services: {}")
+    results = check(["--format", "json"])
+    assert all(json.loads(r.stdout) == {} for r in results)
+    results = check(["--variables=false", "--format", "json"])
+    assert json.loads(results[0].stdout) == json.loads(results[1].stdout), results
+    (cwd / "compose.yaml").write_text("services: [")
+    check(invalid=True)
+    print("Matched config variables, merged templates, output formats, selectors and errors")
+
+
 def compare_consistency(docker, wick, directory):
     cwd = directory / "consistency"
     cwd.mkdir()
@@ -1467,6 +1559,7 @@ services:
     compare_include(docker, wick, cwd)
     compare_output(docker, wick, cwd)
     compare_environment(docker, wick, cwd)
+    compare_variables(docker, wick, cwd)
     compare_consistency(docker, wick, cwd)
     compare_path_resolution(docker, wick, cwd)
     compare_no_interpolate(docker, wick, cwd, evidence)

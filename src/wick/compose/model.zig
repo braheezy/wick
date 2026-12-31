@@ -17,6 +17,8 @@ const Options = struct {
     variables: ?*Variables = null,
     resolve_files: bool = true,
     resolve_paths: bool = true,
+    list_variables: bool = false,
+    variable_names: bool = false,
     // Compose v5.8.1 config --no-consistency; compose-go v2.17.0 loader/validate.go.
     check_consistency: bool = true,
     raw_config: bool = false,
@@ -47,6 +49,10 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
     const vars = options.variables orelse &empty;
     var scalars: @import("parse.zig").Scalars = .empty;
     var project = try loadProject(arena, inputs, options, vars, &scalars, diagnostic);
+    if (options.list_variables) {
+        if (!options.variable_names) _ = project.orderedRemove("name");
+        return .{ .object = project };
+    }
     const name = vars.project_name.?;
     var defaults: Selection = .{};
     const selection = options.selection orelse &defaults;
@@ -164,7 +170,10 @@ fn loadProject(
     if (inputs.len == 0 or inputs.len > merge.files_max) return error.InvalidFileCount;
     var documents: [merge.files_max]Map = undefined;
     var directives: [merge.files_max]parser.Tags = @splat(.empty);
-    var budget: parser.Budget = .{ .scalars = if (options.raw_config) scalars else null };
+    var budget: parser.Budget = .{
+        .scalars = if (options.raw_config) scalars else null,
+        .list_variables = options.list_variables,
+    };
     var bytes_left: usize = parser.bytes_max;
     var declared = options.fallback;
     for (inputs, 0..) |input, i| {
@@ -174,11 +183,36 @@ fn loadProject(
         const raw = try parser.parse(arena, input, &budget, tags);
         if (raw != .object) return error.ExpectedProject;
         documents[i] = raw.object;
-        if (raw.object.get("name")) |v| {
-            declared = try string(v);
-            if (vars.interpolate) declared = try vars.expand(declared, .{});
+        if (!options.list_variables) {
+            if (raw.object.get("name")) |v| {
+                declared = try string(v);
+                if (vars.interpolate) declared = try vars.expand(declared, .{});
+            }
         }
     }
+    if (!options.list_variables) try resolveName(arena, vars, declared, options);
+    var resolver = @import("extends.zig"){
+        .vars = vars,
+        .budget = &budget,
+        .remaining = bytes_left,
+        .resolve_paths = options.resolve_paths,
+        .raw_config = options.raw_config,
+        .list_variables = options.list_variables,
+    };
+    var loader = @import("include.zig"){ .diagnostic = diagnostic };
+    var project: Map = .empty;
+    for (documents[0..inputs.len], 0..) |doc, i| {
+        const layer = try loader.expand(&resolver, doc, options.directory, &directives[i]);
+        if (i == 0) {
+            if (directives[i].count() != 0) return error.UnsupportedTag;
+            project = layer;
+        } else try merge.apply(arena, &project, layer, &directives[i], diagnostic, resolver.mergeMode());
+    }
+    if (resolver.external_tags.count() != 0) return error.UnsupportedTag;
+    return project;
+}
+
+fn resolveName(arena: Allocator, vars: *Variables, declared: Str, options: Options) !void {
     const override = options.override orelse vars.lookup("COMPOSE_PROJECT_NAME");
     const normalized = try projectName(arena, declared);
     const name = override orelse if (normalized.len == 0 and !vars.interpolate)
@@ -191,24 +225,6 @@ fn loadProject(
             byte != '-' and byte != '_') return error.InvalidProjectName;
     }
     vars.project_name = name;
-    var resolver = @import("extends.zig"){
-        .vars = vars,
-        .budget = &budget,
-        .remaining = bytes_left,
-        .resolve_paths = options.resolve_paths,
-        .raw_config = options.raw_config,
-    };
-    var loader = @import("include.zig"){ .diagnostic = diagnostic };
-    var project: Map = .empty;
-    for (documents[0..inputs.len], 0..) |doc, i| {
-        const layer = try loader.expand(&resolver, doc, options.directory, &directives[i]);
-        if (i == 0) {
-            if (directives[i].count() != 0) return error.UnsupportedTag;
-            project = layer;
-        } else try merge.apply(arena, &project, layer, &directives[i], diagnostic, options.raw_config);
-    }
-    if (resolver.external_tags.count() != 0) return error.UnsupportedTag;
-    return project;
 }
 
 fn projectFields(arena: Allocator, project: Map, diagnostic: *Diagnostic) !@import("network.zig").Definitions {

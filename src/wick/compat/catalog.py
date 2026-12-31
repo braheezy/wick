@@ -38,6 +38,11 @@ def cli(compose):
             if item["handler"] != "unsupported":
                 raise ValueError(f"Review Swarm command: {path}")
             item["scope"] = "excluded"
+        limits = policy.COMPOSE_FLAG_LIMITS.get(path, {}) if compose else {}
+        if limits:
+            if not limits.keys() <= set(item["accepted"]):
+                raise ValueError(f"Review limited flags: {path}")
+            item["flag_limits"] = limits
         excluded = flags & (policy.EXCLUDED_COMPOSE_FLAGS if compose else policy.EXCLUDED_FLAGS)
         if excluded:
             if not excluded.issubset(item["unsupported"]):

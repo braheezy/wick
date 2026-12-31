@@ -26,8 +26,10 @@ pub fn expand(
     tags: *parser.Tags,
 ) anyerror!Map {
     const vars = resolver.vars;
-    for (doc.keys(), doc.values()) |key, *value| {
-        if (!std.mem.eql(u8, key, "name")) try vars.transform(value, false);
+    if (!resolver.list_variables) {
+        for (doc.keys(), doc.values()) |key, *value| {
+            if (!std.mem.eql(u8, key, "name")) try vars.transform(value, false);
+        }
     }
     try resolver.apply(doc, directory, self.diagnostic, tags);
     var project = doc;
@@ -39,7 +41,7 @@ pub fn expand(
     for (includes.array.items) |item| {
         const spec = try Spec.parse(vars.arena, directory, item);
         var base = try self.load(resolver, spec, directory);
-        try merge.apply(vars.arena, &base, project, tags, self.diagnostic, resolver.raw_config);
+        try merge.apply(vars.arena, &base, project, tags, self.diagnostic, resolver.mergeMode());
         project = base;
     }
     self.diagnostic.* = .{};
@@ -98,7 +100,7 @@ fn load(self: *Loader, parent: *Resolver, spec: Spec, directory: Str) !Map {
     const depth = vars.defaults.len;
     std.debug.assert(depth < self.defaults.len);
     const previous = vars.defaults;
-    self.defaults[depth] = try dotenv.defaults(vars, spec.directory, spec.env);
+    self.defaults[depth] = if (parent.list_variables) .empty else try dotenv.defaults(vars, spec.directory, spec.env);
     vars.defaults = self.defaults[0 .. depth + 1];
     defer vars.defaults = previous;
 
@@ -110,6 +112,7 @@ fn load(self: *Loader, parent: *Resolver, spec: Spec, directory: Str) !Map {
         .remaining = parent.remaining,
         .resolve_paths = parent.resolve_paths,
         .raw_config = parent.raw_config,
+        .list_variables = parent.list_variables,
     };
     var project: Map = .empty;
     for (spec.paths, 0..) |path, i| {
@@ -134,21 +137,21 @@ fn load(self: *Loader, parent: *Resolver, spec: Spec, directory: Str) !Map {
         if (i == 0) {
             if (tags.count() != 0) return error.UnsupportedTag;
             project = layer;
-        } else try merge.apply(arena, &project, layer, &tags, self.diagnostic, parent.raw_config);
+        } else try merge.apply(arena, &project, layer, &tags, self.diagnostic, resolver.mergeMode());
     }
     if (resolver.external_tags.count() != 0) return error.UnsupportedTag;
     parent.remaining = resolver.remaining;
-    const base = try @import("paths.zig").rebaseDirectory(
+    const base = if (parent.list_variables) spec.directory else try @import("paths.zig").rebaseDirectory(
         arena,
         directory,
         spec.directory,
         parent.resolve_paths or spec.absolute_directory,
     );
-    try prepare(vars, base, &project, parent.raw_config);
+    try prepare(vars, base, &project, parent.raw_config, parent.list_variables);
     return project;
 }
 
-fn prepare(vars: *@import("Variables.zig"), directory: Str, project: *Map, raw_config: bool) !void {
+fn prepare(vars: *@import("Variables.zig"), directory: Str, project: *Map, raw_config: bool, list_variables: bool) !void {
     const arena = vars.arena;
     var index = project.count();
     while (index > 0) {
@@ -157,6 +160,7 @@ fn prepare(vars: *@import("Variables.zig"), directory: Str, project: *Map, raw_c
         if (std.mem.eql(u8, key, "name") or std.mem.eql(u8, key, "version") or
             std.mem.startsWith(u8, key, "x-")) project.orderedRemoveAt(index);
     }
+    if (list_variables) return;
     if (project.get("secrets")) |secrets| {
         if (secrets != .object) return error.ExpectedSecrets;
         for (secrets.object.values()) |secret| {
