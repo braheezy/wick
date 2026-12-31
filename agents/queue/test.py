@@ -11,6 +11,75 @@ from server import Queue, feature_prompt, git, session_id, task_key, work_key, w
 
 
 class WorkerCommandTest(unittest.TestCase):
+    def test_worker_and_resolver_return_to_review_without_verification(self):
+        for conflict in (False, True):
+            with self.subTest(conflict=conflict), tempfile.TemporaryDirectory() as tmp:
+                q = Queue(Path(tmp) / "repo")
+                self.addCleanup(q.guard.close)
+                job = dict(id="feature", title="feature: ssh", path=tmp, base="base",
+                           conflict=conflict, unverified=conflict, cancelled=False,
+                           model="test", effort="medium", session="existing")
+                q.finish = Mock()
+                q.verify_worktree = Mock()
+
+                def reply(*args, **kwargs):
+                    prefix = "" if conflict else "REVIEW_UNVERIFIED\n"
+                    (q.home / "feature.txt").write_text(prefix + "feat: ssh\nNotes")
+
+                def simulate(tree, command, *args):
+                    if command == "rev-parse":
+                        return "base"
+                    return "changed" if "--name-only" in args else ""
+
+                with patch("server.git", side_effect=simulate), patch("server.subprocess.Popen") as agent, \
+                        patch("server.subprocess.run") as run:
+                    agent.return_value.communicate.side_effect = reply
+                    agent.return_value.returncode = 0
+                    q.work(job)
+                    self.assertEqual(q.finish.call_args.args[1], "Review")
+                    self.assertTrue(q.finish.call_args.kwargs["unverified"])
+                    q.verify_worktree.assert_not_called()
+                    commands = [call.args[0] for call in run.call_args_list]
+                    self.assertEqual(commands, [["task", "compat:generate"]] if conflict else [])
+
+    def test_clean_rebase_and_accept_use_only_git(self):
+        for approved in (False, True):
+            with self.subTest(approved=approved), tempfile.TemporaryDirectory() as tmp:
+                queue = Queue(Path(tmp) / "repo")
+                self.addCleanup(queue.guard.close)
+                job = dict(id="feature", path=tmp, base="old", commit="feature",
+                           unverified=True, offline="feature")
+                queue.finish = Mock()
+                queue.verify_worktree = Mock()
+                revisions = {"HEAD": "feature", "HEAD^": "old"}
+
+                def simulate(tree, command, *args):
+                    if command == "rev-parse":
+                        return revisions[args[0]]
+                    if command == "commit":
+                        revisions.update({"HEAD": "rebased", "HEAD^": "new"})
+                    return ""
+
+                with patch("server.git", side_effect=simulate) as commands, \
+                        patch("server.clean_main", return_value="new"), patch("server.subprocess.run") as run:
+                    if approved:
+                        queue.land(job)
+                        commands.assert_any_call(queue.root, "merge", "--ff-only", "rebased")
+                        queue.finish.assert_called_once_with(job, "Merged")
+                    else:
+                        queue.rebase(job, "new")
+                        queue.finish.assert_called_once_with(job, "Review", error="")
+                    self.assertEqual(job["commit"], "rebased")
+                    self.assertNotEqual(job["offline"], job["commit"])
+                    self.assertTrue(job["unverified"])
+                    queue.verify_worktree.assert_not_called()
+                    run.assert_not_called()
+
+    def test_feature_prompt_requests_targeted_tests(self):
+        prompt = feature_prompt("feature: ssh", ["docker build --ssh"])
+        self.assertIn("only focused regression tests", prompt)
+        self.assertNotIn("task compat:check", prompt)
+
     def test_auto_rebase_default_and_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
             for expected in (True, False, True):
@@ -49,7 +118,8 @@ class WorkerCommandTest(unittest.TestCase):
             q.verify_worktree(job, True)
             commands = [call.args[0] for call in run.call_args_list]
             self.assertIn("--record", commands[2])
-            self.assertEqual(commands[-1], ("task", "compat:check"))
+            self.assertEqual(commands[-1], ("zig", "build", "check", "wick-compat-check"))
+            self.assertNotIn(("task", "compat:check"), commands)
             self.assertEqual(len(committed), 1)
             q.finish.assert_called_with(job, "Review", commit="resolved", offline="resolved",
                                         conflict=False, error="")
@@ -219,7 +289,7 @@ test ! -f ../fail
         self.wait(failed, "Failed")
         self.wait(ready, "Review")
         self.assertTrue(ready["unverified"])
-        self.assertEqual(ready["offline"], ready["commit"])
+        self.assertIsNone(ready.get("offline"))
         self.assertEqual(ready["notes"], "Kernel unavailable")
         self.assertEqual(git(ready["path"], "log", "-1", "--format=%B"), "feat: ready")
         self.assertNotIn("commit", failed)

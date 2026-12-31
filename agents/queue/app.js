@@ -121,7 +121,7 @@ function select(id) {
 }
 function render() {
   const jobs = active(), count = s => state.jobs.filter(j => j.state === s).length;
-  const pending = jobs.filter(canVerify);
+  const pending = jobs.filter(j => j.state === "Review" && canVerify(j));
   $("verifyPending").hidden = !pending.length;
   $("verifyPending").textContent = "Verify pending (" + pending.length + ")";
   $("verifyPending").onclick = async () => {
@@ -182,7 +182,7 @@ function render() {
     $("summary").replaceChildren(el("p",[status,job.title,job.model,job.effort].join(" · "),statusClass(job)),el("h2",job.subject || job.title));
     if (job.error && !job.resolution) $("summary").append(el("p",job.error,"error"));
     if (s === "Review" && offlinePassed(job)) {
-      $("summary").append(el("p","Build and Compose parity passed for this commit. Runtime and quality checks are separate. Earlier agent notes follow.","Review"));
+      $("summary").append(el("p","Build and inventory checks passed for this commit. Check main runs full Compose parity. See agent notes for remaining limits.","Review"));
     } else if (s === "Review" && job.unverified) $("summary").append(el("p","Verification incomplete. Review the outstanding checks below.","Unverified"));
     if (s === "Working" && job.resumed) $("summary").append(el("p","Continuing the previous Codex conversation."));
     if (!["Merged","Covered"].includes(s)) $("summary").append(el("code",job.path));
@@ -209,7 +209,7 @@ function render() {
       b.onclick = fn;
       $("actions").append(b);
     }
-    if (canVerify(job)) button("Verify worktree", () => post("verify",{commit:job.commit}),"primary");
+    if (canVerify(job)) button(s === "Failed" ? "Record evidence (full Compose suite)" : "Verify worktree", () => post("verify",{commit:job.commit}),"primary");
     if (job.resolution) {
       button("Mark resolved", () => post("resolved",{resolution:job.resolution}),"primary");
       $("revise").hidden = true;

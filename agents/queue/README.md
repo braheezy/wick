@@ -18,14 +18,13 @@ a fresh conversation. If Codex cannot resume a recorded session, use
 **New conversation** to keep the files and start with fresh context.
 The time limit remains 90 minutes per attempt.
 
-**Verify pending** checks previously unverified reviews and failed Compose
-evidence updates. **Verify worktree** checks one job. New conflict resolutions
-and workers reporting `REVIEW_UNVERIFIED` enter **Verifying** automatically.
-Two checks can run concurrently outside the agent slots. The queue formats
-changed Zig files, runs `zig build check` and `task compat:check`, and saves
-the result on the detached feature commit. When resolution changes the Compose
-suite, the queue builds the client and records new evidence after parity passes.
-It prefers standalone docker-compose unless WICK_COMPOSE_REFERENCE is set.
+Feature agents run focused regressions. Neither rebasing nor resolving a
+conflict schedules tests. **Verify pending** and **Verify worktree** manually
+format changed Zig files and run `zig build check wick-compat-check` for the
+selected reviews, two worktrees at a time. These checks omit Compose parity.
+If combining comparison fixtures invalidates evidence, **Record evidence**
+explicitly runs the full Compose suite once for that worktree. The queue prefers
+standalone docker-compose unless WICK_COMPOSE_REFERENCE is set.
 
 **Review · offline passed** applies only to that commit. Check agent notes
 for runtime limitations and quality warnings. Verification never builds kernels
@@ -50,8 +49,9 @@ or merges into main. Failed checks leave the worktree available for correction.
 4. **Auto-rebase** defaults to on, even while feature starts are paused.
    The queue remembers your choice across restarts and new batches.
    Up to three idle reviews at a time replay their
-   single commit onto local main in separate worktrees. The queue refreshes
-   generated tables and reports. Source conflicts go to agents automatically.
+   single commit onto local main in separate worktrees. Clean replays use Git
+   alone. The queue regenerates conflicting tables and reports from local inputs.
+   Source conflicts go to agents automatically.
    The sidebar shows the current step and target commit. A completed rebase
    shows the new base even when it finished between polls.
    Acceptances run first, in order. A clean replay during acceptance retains

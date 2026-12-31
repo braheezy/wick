@@ -149,7 +149,12 @@ validation, execution and observable results. Fix the shared cause where appropr
 Include all equivalent command paths and short flags, their regression coverage
 and registration in this same commit. Check sibling commands for shared semantics
 and preserve intentional differences. Avoid unrelated expansion or parser-only credit.
-Run task compat:check and applicable quality checks. Explain scope and remaining limits.
+Run only focused regression tests for the changed behavior. The full compatibility
+suite is reserved for Check main. Do not run broad build, parity, recording or quality
+suites. Prefer focused regression fixtures outside the shared comparison suite.
+Regenerate affected tables with task compat:generate when needed. Never edit evidence
+checksums by hand. Report targeted results and any remaining limits. Skipping broad
+checks by design is not a verification blocker.
 """
 
 
@@ -294,7 +299,7 @@ class SourceConflict(Exception):
     pass
 
 
-class EvidenceRequired(Exception):
+class EvidenceRequired(RuntimeError):
     pass
 
 
@@ -575,7 +580,7 @@ class Queue:
         if self.accepted and self.check["state"] != "Running" and not any(j["state"] == "Merging" for j in self.jobs.values()):
             job = self.accepted.pop(0)
             job.update(state="Merging")
-            threading.Thread(target=self.merge, args=(job,)).start()
+            threading.Thread(target=self.land, args=(job,)).start()
         workers = [j for j in self.jobs.values() if j["state"] == "Working"]
         # One dedicated resolver plus idle feature slots, never more than limit+1.
         resolving = any(j.get("conflict") for j in workers)
@@ -636,7 +641,7 @@ checks fail because of your changes, or you are unsure of the cause, begin with 
 """
             if job.get("conflict"):
                 prompt += """Do not use REVIEW_UNVERIFIED for deliberately skipped checks.
-Do not edit suite checksums by hand. The queue runs offline verification separately.
+Do not edit suite checksums by hand. Full verification is manual.
 """
             else:
                 prompt += """If required verification is blocked by unavailable infrastructure,
@@ -694,13 +699,10 @@ in this turn for scope and reporting. Do not repeat completed work unnecessarily
             if job.get("conflict") and job.get("notes"):
                 original = job["notes"].split("\n\nLatest conflict resolution\n", 1)[0]
                 notes = original + "\n\nLatest conflict resolution\n" + notes
-            if job.get("conflict") or unverified:
-                with self.lock:
-                    job.update(state="Verifying", subject=subject, notes=notes.strip(),
-                               unverified=unverified or job.get("unverified", False))
-                    self.schedule()
-                self.verify_worktree(job, bool(job.get("conflict")), worker_head=head)
-                return
+            if job.get("conflict"):
+                unverified = unverified or job.get("unverified", False)
+                with log_path.open("ab") as log:
+                    self.regenerate(tree, log)
             git(tree, "add", "-A")
             git(tree, "diff", "--cached", "--check", job["base"])
             if not git(tree, "diff", "--cached", "--name-only", job["base"]):
@@ -709,21 +711,21 @@ in this turn for scope and reporting. Do not repeat completed work unnecessarily
             git(tree, "commit", *args, "-m", subject)
             self.finish(job, "Review", error="", commit=git(tree, "rev-parse", "HEAD"),
                         subject=subject, notes=notes.strip(), conflict=False,
-                        unverified=False, offline=None)
+                        unverified=unverified, offline=None)
         except Exception as e:
             self.finish(job, "Failed", error=str(e))
 
-    def verify_worktree(self, job, repair, worker_head=None):
+    def verify_worktree(self, job, repair):
         with self.verifiers:
-            self._verify_worktree(job, repair, worker_head)
+            self._verify_worktree(job, repair)
 
-    def _verify_worktree(self, job, repair, worker_head):
+    def _verify_worktree(self, job, repair):
         tree = Path(job["path"])
-        head = worker_head or (job["base"] if repair else job["commit"])
+        head = job["base"] if repair else job["commit"]
         try:
             if git(tree, "branch", "--show-current") or git(tree, "rev-parse", "HEAD") != head:
                 raise ValueError("Worktree HEAD changed before verification.")
-            if not worker_head and not repair and git(tree, "status", "--porcelain"):
+            if not repair and git(tree, "status", "--porcelain"):
                 raise ValueError("Worktree changed after review.")
             git(tree, "diff", "--check", job["base"])
             with (self.home / (job["id"] + ".log")).open("ab") as log:
@@ -744,12 +746,11 @@ in this turn for scope and reporting. Do not repeat completed work unnecessarily
                         run("zig", "build", "wick-client")
                         run(sys.executable, "-B", "src/wick/compat/verify.py", "zig-out/bin/wick", "--record")
                     self.regenerate(tree, log)
-                run("zig", "build", "check")
-                run("task", "compat:check")
+                run("zig", "build", "check", "wick-compat-check")
             if git(tree, "branch", "--show-current") or git(tree, "rev-parse", "HEAD") != head:
                 raise ValueError("Worktree HEAD changed during verification.")
-            if worker_head or repair:
-                git(tree, "add", "-A" if worker_head else "-u")
+            if repair:
+                git(tree, "add", "-u")
             elif paths:
                 git(tree, "add", "--", *paths)
             git(tree, "diff", "--cached", "--check", job["base"])
@@ -769,7 +770,10 @@ in this turn for scope and reporting. Do not repeat completed work unnecessarily
         try:
             subprocess.run(["task", "compat:generate"], cwd=tree, stdout=log, stderr=log, check=True)
         except subprocess.CalledProcessError as exc:
-            raise RuntimeError(generation_error(Path(log.name), str(exc))) from exc
+            message = generation_error(Path(log.name), str(exc))
+            if "suite needs fresh evidence" in message:
+                raise EvidenceRequired(message) from exc
+            raise RuntimeError(message) from exc
 
     def phase(self, job, base, message):
         with self.lock:
@@ -795,6 +799,7 @@ in this turn for scope and reporting. Do not repeat completed work unnecessarily
                 with self.lock:
                     job.update(base=git(tree, "rev-parse", "HEAD^"), conflict=False)
                 raise
+        repair_reports = bool(conflicts & GENERATED)
         if "README.md" in conflicts:
             # Discard only the generated score block, never prose changes.
             def prose(ref):
@@ -803,20 +808,15 @@ in this turn for scope and reporting. Do not repeat completed work unnecessarily
             if prose(previous) == prose(previous + "^"):
                 git(tree, "restore", "--source=HEAD", "--staged", "--worktree", "--", "README.md")
                 conflicts.remove("README.md")
+                repair_reports = True
         generated = conflicts & GENERATED
         if generated:
             git(tree, "restore", "--source=HEAD", "--staged", "--worktree", "--", *sorted(generated))
         if conflicts - generated:
             raise SourceConflict("Conflicts in " + ", ".join(sorted(conflicts - generated)))
-        self.phase(job, base, "Refreshing compatibility tables")
-        try:
+        if repair_reports:
+            self.phase(job, base, "Repairing generated files")
             self.regenerate(tree, log)
-        except RuntimeError as error:
-            if "suite needs fresh evidence" not in str(error):
-                raise
-            # The replay is still on the detached base. Return to review after
-            # recording fresh evidence, even if this started as an approval.
-            raise EvidenceRequired(str(error)) from error
         self.phase(job, base, "Saving rebased commit")
         git(tree, "add", "-u")
         git(tree, "diff", "--cached", "--check")
@@ -834,49 +834,43 @@ in this turn for scope and reporting. Do not repeat completed work unnecessarily
             else:
                 self.finish(job, "Conflict", error=str(error))
 
-    def refresh_evidence(self, job):
-        self.finish(job, "Verifying", conflict=True, error="")
-        self.verify_worktree(job, True)
-
-    def rebase(self, job, base):
+    def rebase(self, job, base, approved=False):
         try:
             with (self.home / (job["id"] + ".log")).open("ab") as log:
                 self.replay(job, Path(job["path"]), base, log)
-        except EvidenceRequired:
-            self.refresh_evidence(job)
+        except EvidenceRequired as e:
+            self.finish(job, "Failed", conflict=True, error=str(e))
         except SourceConflict as e:
             self.source_conflict(job, e)
         except Exception as e:
             self.finish(job, "Failed", error=str(e))
         else:
-            if job.get("offline") or job.get("unverified"):
-                self.finish(job, "Verifying", error="")
-                self.verify_worktree(job, False)
+            if approved:
+                self.merge(job, base)
             else:
                 self.finish(job, "Review", error="")
 
-    def merge(self, job):
-        tree = Path(job["path"])
+    def land(self, job):
         try:
             base = clean_main(self.root)
-            if git(tree, "rev-parse", "HEAD") != job["commit"] or git(tree, "status", "--porcelain"):
-                raise ValueError("Worktree changed after review.")
-            if job["base"] != base:
-                with (self.home / (job["id"] + ".log")).open("ab") as log:
-                    self.replay(job, tree, base, log)
+        except Exception as e:
+            self.finish(job, "Review", error=str(e))
+            return
+        if job["base"] != base:
+            self.rebase(job, base, approved=True)
+        else:
+            self.merge(job, base)
+
+    def merge(self, job, base):
+        tree = Path(job["path"])
+        try:
             if clean_main(self.root) != base or git(tree, "rev-parse", "HEAD^") != base:
                 raise ValueError("Main changed during merge. Accept again to retry.")
             if git(tree, "rev-parse", "HEAD") != job["commit"] or git(tree, "status", "--porcelain"):
                 raise ValueError("Worktree changed during merge.")
             git(self.root, "merge", "--ff-only", job["commit"])
-        except EvidenceRequired:
-            self.refresh_evidence(job)
-            return
-        except SourceConflict as e:
-            self.source_conflict(job, e)
-            return
         except Exception as e:
-            self.finish(job, "Conflict" if job.get("conflict") else "Review", error=str(e))
+            self.finish(job, "Review", error=str(e))
             return
         try:
             git(self.root, "worktree", "remove", str(tree))
