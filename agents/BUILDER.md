@@ -39,6 +39,11 @@ caller-supplied destination. OCI contexts and local caches use content stores.
 The supported transport is a local Unix socket. SSH grants accept an agent
 socket, including SSH_AUTH_SOCK, and forward identity and signing requests.
 Raw private key files are unsupported. Load them into an agent before building.
+Direct builds accept repeated `--ssh` grants. Bake targets accept SSH lists
+with string descriptors or structured `id` and `paths` entries and merge
+inherited grants by ID. Use `--set TARGET.ssh=ID=PATH` to replace the list or
+`--set TARGET.ssh+=ID=PATH` to append a grant. Later grants with the same ID
+replace earlier ones. Raw agent socket forwarding is unsupported.
 
 ## Managed profiles
 

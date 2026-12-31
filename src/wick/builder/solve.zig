@@ -251,6 +251,7 @@ const Job = struct {
             for (try u.list(j.target, key)) |v| try j.provider(provider_kind, try spec(a, v));
             for (extra) |v| try j.provider(provider_kind, v);
         }
+        try j.sshProviders();
         if (s.check) {
             try j.req.enableLint();
             return @import("../buildkit/control.zig").solve(&j.req, s.worker.endpoint, s.builder);
@@ -263,12 +264,18 @@ const Job = struct {
         if (load) try @import("../runtime/archive.zig").load(io, s.engine, tar, .{ .quiet = true, .show_result = false });
         return data;
     }
-    const Provider = enum { secret, @"cache-from", @"cache-to", ssh };
+    // Buildx v0.39.1 util/buildflags/ssh.go normalizes repeated IDs before
+    // creating the BuildKit provider. Never open a superseded source.
+    fn sshProviders(j: *Job) !void {
+        const values = try u.list(j.target, "ssh");
+        const grants = try @import("../buildkit/ssh.zig").grants(j.s.a, values, j.s.opts.ssh.items);
+        for (grants) |grant| try j.req.ssh(grant);
+    }
+    const Provider = enum { secret, @"cache-from", @"cache-to" };
     fn provider(j: *Job, kind: Provider, value: Str) !void {
         switch (kind) {
             .secret => try j.req.secret(value),
             .@"cache-from", .@"cache-to" => try j.req.cacheOption(kind == .@"cache-from", value),
-            .ssh => try j.req.ssh(value),
         }
     }
 };

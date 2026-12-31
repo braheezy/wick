@@ -385,6 +385,19 @@ services:
   empty:
     build: {context: ., sbom: "", provenance: ""}
 """,
+    "build-ssh": """name: demo
+services:
+  api:
+    build:
+      context: ./api
+      ssh: [z=/tmp/last, default, named=./agent.sock, z=/tmp/new]
+  worker:
+    build:
+      ssh: {default: null, deploy: ../agent.sock}
+  empty:
+    build:
+      ssh: []
+""",
     "build-secrets": """name: demo
 services:
   api:
@@ -488,6 +501,8 @@ services:
 }
 
 INVALID = {
+    "build-ssh-scalar": "services: {app: {build: {ssh: default}}}",
+    "build-ssh-bare-id": "services: {app: {build: {ssh: [named]}}}",
     "read-only": "services: {app: {image: alpine, read_only: invalid}}",
     "watch-action": "services: {app: {image: alpine, develop: {watch: [{path: ., action: run}]}}}",
     "watch-target": "services: {app: {image: alpine, develop: {watch: [{path: ., action: sync}]}}}",
@@ -725,7 +740,7 @@ def compare_extends(docker, wick, directory):
     (nested / "base.yaml").write_text("""services:
   source:
     image: alpine
-    build: {context: ./context, args: [A=base], additional_contexts: [lib=./lib]}
+    build: {context: ./context, args: [A=base], additional_contexts: [lib=./lib], ssh: [default, named=./agent]}
     env_file: [{path: base.env}]
     volumes: ["./src:/src:ro", "data:/data"]
     depends_on: [db]
@@ -743,7 +758,7 @@ def compare_extends(docker, wick, directory):
     base.write_text("""services:
   app:
     extends: {file: "library/${WICK_TEST_FILE:-services.yml}", service: derived}
-    build: {args: {A: own}}
+    build: {args: {A: own}, ssh: {named: ./override, another: ./socket}}
     healthcheck: {test: [CMD, "true"]}
     volumes: ["./local:/src"]
   worker: {extends: {file: library/services.yml, service: common}}
@@ -800,7 +815,7 @@ services:
     environment: [WICK_TEST_LOCAL, ROOT=$WICK_TEST_ROOT, PROJECT=$COMPOSE_PROJECT_NAME]
     env_file: runtime.env
     secrets: [key]
-    build: {args: [A=one]}
+    build: {args: [A=one], ssh: [default, agent=./socket]}
     volumes: [data:/data, "./src:/app"]
     depends_on: [cache]
 volumes: {data: {}}
@@ -919,7 +934,7 @@ services:
     env_file: absent.env
     ports: ["${WICK_TEST_PORT:-8080}:80", "8081:81"]
     volumes: ["./src:/src", "${WICK_TEST_SOURCE:-data}:/data"]
-    build: {context: ./src, args: ["A=$WICK_TEST_SHELL"], additional_contexts: ["base=./base"]}
+    build: {context: ./src, args: ["A=$WICK_TEST_SHELL"], additional_contexts: ["base=./base"], ssh: [default, "named=./agent", "home=~/agent"]}
     read_only: "${WICK_TEST_READ_ONLY:-true}"
     scale: 2
   dev: {image: busybox, profiles: [dev]}
@@ -934,6 +949,7 @@ volumes: {unused: {}}
     assert app["env_file"][0]["required"] is True
     assert app["environment"]["WICK_TEST_SHELL"] is None
     assert app["read_only"] == "${WICK_TEST_READ_ONLY:-true}"
+    assert app["build"]["ssh"]["default"] is None
     assert app["ports"][0] == "${WICK_TEST_PORT:-8080}:80"
     assert set(expected["services"]) == {"app", "dev"}
     for extra in ([], ["--no-interpolate=true"], ["--no-env-resolution"],
@@ -941,6 +957,10 @@ volumes: {unused: {}}
         for cli in (docker, wick):
             actual = json.loads(invoke(cli, [*flags, *extra], cwd))
             assert actual == expected, (cli, extra, expected, actual)
+    no_paths = [*flags, "--no-path-resolution"]
+    expected_ssh = json.loads(invoke(docker, no_paths, cwd))["services"]["app"]["build"]["ssh"]
+    actual_ssh = json.loads(invoke(wick, no_paths, cwd))["services"]["app"]["build"]["ssh"]
+    assert actual_ssh == expected_ssh == {"default": None, "named": "./agent", "home": "~/agent"}
     for cli in (docker, wick):
         assert sorted(invoke(cli, ["config", "--no-interpolate", "--services"], cwd).splitlines()) == ["app", "dev"]
         assert invoke(cli, ["config", "-q", "--no-interpolate"], cwd) == ""

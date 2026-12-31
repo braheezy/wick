@@ -75,6 +75,7 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
         project,
         name,
         options.pathDirectory(),
+        vars.lookup("HOME"),
         selection,
         scalars,
         diagnostic,

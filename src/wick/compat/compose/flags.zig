@@ -427,7 +427,7 @@ pub const tables = [_]Table{
             .{ .id = .push, .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .quiet, .kind = .boolean, .handled = true, .allow_false = true, .short = 'q' },
             .{ .id = .sbom, .handled = true },
-            .{ .id = .ssh },
+            .{ .id = .ssh, .handled = true },
             .{ .id = .@"with-dependencies", .kind = .boolean, .handled = true },
         },
     },

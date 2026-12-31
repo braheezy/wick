@@ -90,6 +90,23 @@
         "--hash *"
       ]
     },
+    "build-ssh": {
+      "fields": [
+        "build",
+        "command",
+        "entrypoint",
+        "networks"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
     "custom-bridge": {
       "fields": [
         "command",
@@ -813,6 +830,8 @@
     "bad-interpolation",
     "both-files",
     "both-networks",
+    "build-ssh-bare-id",
+    "build-ssh-scalar",
     "config-hash-unknown-service",
     "config-no-interpolate-boolean",
     "config-no-interpolate-invalid-shape",
@@ -850,5 +869,5 @@
     "watch-path",
     "watch-target"
   ],
-  "suite_sha256": "4967745f0a16deae2080c877296e7b0f1181e7fcef395ca60816297e626ae379"
+  "suite_sha256": "1e6472ffb67f64444c82f8e42a83a65b31f5ff867eb300a3ba5f1cb9afc1b042"
 }

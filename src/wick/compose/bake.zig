@@ -27,6 +27,7 @@ pub const Options = struct {
     dependencies: bool = false,
     pull: bool = false,
     no_cache: bool = false,
+    ssh: ?Str = null,
     arguments: Map = .empty,
     names: Map = .empty,
 
@@ -69,6 +70,7 @@ pub const Options = struct {
                 .pull => self.pull = true,
                 .@"no-cache" => self.no_cache = true,
                 .builder => self.builder = arg,
+                .ssh => self.ssh = arg,
                 .@"build-arg" => {
                     const key = std.mem.sliceTo(arg, '=');
                     if (key.len == 0) return error.Usage;
@@ -77,6 +79,7 @@ pub const Options = struct {
                 else => return error.NotYetSupported,
             }
         }
+        if (self.ssh) |raw| _ = try @import("ssh.zig").cli(raw);
     }
 };
 
@@ -261,6 +264,7 @@ pub fn document(arena: Allocator, project: Map, selection: Selection, opts: Opti
             const secrets = try @import("secrets.zig").descriptors(arena, project, grants);
             try target.put(arena, "secret", secrets);
         }
+        try @import("ssh.zig").addTarget(arena, &target, build.get("ssh"), opts.ssh);
         var tags = std.json.Array.init(arena);
         try addTag(arena, &tags, &seen, try model.imageName(arena, project, name), push);
         if (build.get("tags")) |extra| {

@@ -68,6 +68,9 @@ const Page = struct {
     fn options(self: Page, path: Args, item: Row) !void {
         try self.heading("Options");
         try self.option("-h, --help", "Show help for this command");
+        if (eq(u8, item.name, "build")) {
+            try self.option("    --ssh default|ID=PATH", "Forward an SSH agent during build");
+        }
         if (path.len == 2 and eq(u8, path[0], "engine") and eq(u8, item.name, "provision")) {
             try self.option("    --archive FILE", "Read BuildKit from a local archive");
             try self.option("    --gib N", "Create a disk of 1 to 128 GiB (default 16)");

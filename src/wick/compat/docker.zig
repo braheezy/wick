@@ -410,18 +410,20 @@ test "container create forwards a cgroup parent and preserves guest arguments" {
     }
 }
 
-test "Docker build aliases route cgroup parent to the shared BuildKit options" {
+test "Docker build aliases route build options to the shared BuildKit client" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     for ([_]Args{ &.{"build"}, &.{ "image", "build" }, &.{ "builder", "build" } }) |command| {
         const args = try std.mem.concat(arena.allocator(), Text, &.{
-            command, &.{ "--cgroup-parent=/ci/build", "." },
+            command, &.{ "--cgroup-parent=/ci/build", "--ssh", "default", "." },
         });
         const routed = try parse(arena.allocator(), args);
         try t.expectEqual(.build, routed.handler);
         try t.expectEqualStrings("--cgroup-parent=/ci/build", routed.args[1]);
-        try t.expectEqualStrings(".", routed.args[2]);
+        try t.expectEqualStrings("--ssh", routed.args[2]);
+        try t.expectEqualStrings("default", routed.args[3]);
+        try t.expectEqualStrings(".", routed.args[4]);
     }
 }
 

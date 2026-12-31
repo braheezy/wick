@@ -1875,9 +1875,17 @@ Local string and mapping contexts resolve from the Compose file directory.
 Dockerfile paths resolve from their context. The mapping supports
 `dockerfile` or `dockerfile_inline`, `target`, `args`, `labels`, `tags`,
 `additional_contexts` (paths and service links), `pull`, `no_cache`,
-[`secrets`](#build-secrets), `network: none` and a single linux/arm64 platform.
-The parser rejects remote contexts, SSH mounts, privileged
-builds and unsupported fields.
+[`secrets`](#build-secrets), `ssh`, `network: none` and a single linux/arm64 platform.
+The parser rejects remote contexts, privileged builds and unsupported fields.
+`build --ssh default` uses `SSH_AUTH_SOCK`. `--ssh ID=PATH` selects an
+agent socket for all selected build targets. A service's `build.ssh` list
+or mapping grants agents only to that service, including startup builds.
+Relative file declarations resolve from the project directory, and CLI
+paths resolve from the invoking directory. Repeated IDs use the last
+source in a solve. `--print` exposes the Bake descriptors without opening
+any socket. SSH mounts use the existing restricted BuildKit agent session.
+Private key files and lists of key files remain unsupported. The disposable
+agent and build regression is `src/wick/harness/compose_build_ssh_test.py`.
 Only build trusted projects. Build inputs are readable by Buildx independently
 of the engine's runtime bind permissions. Use .dockerignore where appropriate.
 

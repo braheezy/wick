@@ -15,6 +15,7 @@ pub fn normalize(
     input: Map,
     name: Str,
     directory: ?Str,
+    home: ?Str,
     selection: *@import("profiles.zig").Selection,
     scalars: Scalars,
     diagnostic: *@import("model.zig").Diagnostic,
@@ -35,7 +36,7 @@ pub fn normalize(
         diagnostic.* = .{ .service = key };
         if (service.* != .object) return error.ExpectedService;
         try selection.register(arena, key, &service.object);
-        try canonicalService(arena, &service.object, directory, scalars, diagnostic);
+        try canonicalService(arena, &service.object, directory, home, scalars, diagnostic);
         const memberships_value = service.object.get("networks") orelse Value.null;
         const empty_networks = memberships_value == .object and
             memberships_value.object.count() == 0;
@@ -70,6 +71,7 @@ fn canonicalService(
     arena: Allocator,
     service: *Map,
     directory: ?Str,
+    home: ?Str,
     scalars: Scalars,
     diagnostic: *@import("model.zig").Diagnostic,
 ) !void {
@@ -86,7 +88,12 @@ fn canonicalService(
             .volumes => try @import("resources.zig").rawMounts(arena, value.*, directory),
             .env_file => try envFiles(arena, value, directory),
             .label_file => try pathList(arena, value, directory),
-            .build => try build(arena, value, directory),
+            .build => {
+                try build(arena, value, directory);
+                if (value.object.getPtr("ssh")) |ssh| {
+                    ssh.* = try @import("ssh.zig").resolvedMapping(arena, directory, ssh.*, home);
+                }
+            },
             .secrets => try grants(arena, value.*),
             else => {},
         }
@@ -96,7 +103,12 @@ fn canonicalService(
 // Included and inherited paths are relative to their source file, even in
 // the untyped model. Preserve unresolved values while rebasing those paths.
 pub fn rebase(arena: Allocator, directory: ?Str, service: Map) !void {
-    if (service.getPtr("build")) |value| try build(arena, value, directory);
+    if (service.getPtr("build")) |value| {
+        try build(arena, value, directory);
+        if (value.object.getPtr("ssh")) |ssh| {
+            ssh.* = try @import("ssh.zig").rebase(arena, directory, ssh.*);
+        }
+    }
     if (service.getPtr("env_file")) |value| try envFiles(arena, value, directory);
     if (service.getPtr("label_file")) |value| try pathList(arena, value, directory);
     if (service.get("volumes")) |value| {

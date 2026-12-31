@@ -52,6 +52,12 @@ pub fn normalize(arena: Allocator, directory: ?Str, value: Value, vars: *@import
         const field = std.meta.stringToEnum(@import("compose_fields").Build, key) orelse
             return error.UnknownBuildField;
         switch (field) {
+            .ssh => v.* = try @import("ssh.zig").normalize(
+                arena,
+                directory,
+                v.*,
+                vars.lookup("HOME"),
+            ),
             .secrets => try @import("secrets.zig").grants(arena, v.*),
             .context => v.* = try local(arena, directory, v.*),
             .dockerfile => {
@@ -95,16 +101,23 @@ pub fn normalize(arena: Allocator, directory: ?Str, value: Value, vars: *@import
             else => return error.UnsupportedBuildField,
         }
     }
+    pruneDefaults(&fields);
+    return .{ .object = fields };
+}
+
+fn pruneDefaults(fields: *Map) void {
     for ([_]Str{ "no_cache", "pull" }) |key| {
         if (fields.get(key)) |flag| {
             if (!flag.bool) std.debug.assert(fields.orderedRemove(key));
         }
     }
-    removeEmptyAttest(&fields);
+    removeEmptyAttest(fields);
+    if (fields.get("ssh")) |ssh| {
+        if (ssh.array.items.len == 0) _ = fields.orderedRemove("ssh");
+    }
     if (fields.get("args")) |args| {
         if (args.object.count() == 0) _ = fields.orderedRemove("args");
     }
-    return .{ .object = fields };
 }
 
 fn buildBoolean(value: Value) !Value {

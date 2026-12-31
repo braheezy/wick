@@ -146,6 +146,9 @@ pub fn rebase(arena: Allocator, directory: Str, service: Map) !void {
             build.* = try local(arena, directory, build.*);
         } else if (build.* == .object) {
             if (build.object.getPtr("context")) |ctx| ctx.* = try local(arena, directory, ctx.*);
+            if (build.object.getPtr("ssh")) |ssh| {
+                ssh.* = try @import("ssh.zig").rebase(arena, directory, ssh.*);
+            }
             if (build.object.getPtr("additional_contexts")) |more| {
                 more.* = try model.environment(arena, more.*);
                 for (more.object.values()) |*ctx| {

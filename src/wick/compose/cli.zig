@@ -1109,6 +1109,7 @@ fn checkFlag(command: @import("../compat/compose/flags.zig").Command, spec: @imp
     if (spec.kind != .boolean) try argv.append(arena, switch (spec.id) {
         .format, .progress => "json",
         .@"build-arg", .env, .label => "A=B",
+        .ssh => "default",
         .name => "job",
         .scale => "api=2",
         .status => "running",

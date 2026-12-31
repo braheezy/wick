@@ -148,7 +148,7 @@ NESTED = {
     "include": "path",
     "env_file": "path required",
     "workload_spec.build": """context dockerfile dockerfile_inline target args labels
-                             additional_contexts tags platforms network no_cache pull secrets sbom provenance""",
+                             additional_contexts tags platforms network no_cache pull secrets sbom provenance ssh""",
     "workload_spec.depends_on": "condition",
     "workload_spec.ports": "target published protocol host_ip",
 }

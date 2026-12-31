@@ -17,6 +17,7 @@ targets: V = empty,
 scope: V = empty,
 resolved: V = empty,
 attest_overrides: V = empty,
+ssh_replacements: std.StringHashMapUnmanaged(void) = .empty,
 
 fn merge(a: A, out: *V, input: V) !void {
     const fields = try u.map(input);
@@ -37,6 +38,11 @@ fn inherit(a: A, target: *V, item: V) !void {
             for (try u.list(target.*, key)) |item_value| try attest.merge(a, &values, item_value);
             for (try u.items(value)) |item_value| try attest.merge(a, &values, item_value);
             try u.put(a, target, key, .{ .array = values });
+        } else if (eq(u8, key, "ssh")) {
+            var values = Array.init(a);
+            try values.appendSlice(try u.list(target.*, key));
+            try values.appendSlice(try u.items(value));
+            try u.put(a, target, key, .{ .array = values });
         } else try u.put(a, target, key, value);
     }
 }
@@ -48,6 +54,7 @@ fn resolve(p: *Plan, key: Str, depth: u8) anyerror!V {
     for (try u.list(item, "inherits")) |parent| {
         try inherit(p.a, &target, try p.resolve(try u.str(parent), depth + 1));
     }
+    if (p.ssh_replacements.contains(key)) _ = target.object.orderedRemove("ssh");
     try inherit(p.a, &target, item);
     _ = target.object.orderedRemove("inherits");
     try p.applyAttestOverrides(key, &target);
@@ -135,7 +142,9 @@ fn override(p: *Plan, option: Str) !void {
     for (p.targets.object.keys(), p.targets.object.values()) |name, *target| {
         if (!u.is(pattern, "*", name)) continue;
         found = true;
-        if (std.mem.cutPrefix(u8, field, "args.")) |k| {
+        if (u.is(field, "ssh", "ssh+")) {
+            try p.overrideSsh(name, target, field, value);
+        } else if (std.mem.cutPrefix(u8, field, "args.")) |k| {
             if (k.len == 0) return error.InvalidOverride;
             var args = empty;
             try merge(p.a, &args, u.get(target.*, "args") orelse empty);
@@ -181,6 +190,20 @@ fn applyAttestOverrides(p: *Plan, name: Str, target: *V) !void {
     if (values.items.len == 0) {
         _ = target.object.orderedRemove("attest");
     } else try u.put(p.a, target, "attest", .{ .array = values });
+}
+
+// Bake's first replacement discards the inherited and file-declared SSH list.
+// Subsequent overrides append entries, and += preserves the original list.
+fn overrideSsh(p: *Plan, name: Str, target: *V, field: Str, value: Str) !void {
+    var values = Array.init(p.a);
+    const replace = eq(u8, field, "ssh") and !p.ssh_replacements.contains(name);
+    if (replace) {
+        try p.ssh_replacements.put(p.a, name, {});
+    } else {
+        try values.appendSlice(try u.list(target.*, "ssh"));
+    }
+    if (value.len != 0) try values.append(.{ .string = value });
+    try u.put(p.a, target, "ssh", .{ .array = values });
 }
 
 pub fn evaluate(a: A, env: std.process.Environ, text: Str, options: Options) !V {
@@ -304,4 +327,27 @@ test "Bake set clears inherited attestations and appends a fresh override" {
     try std.testing.expectEqual(@as(usize, 1), values.len);
     try std.testing.expectEqualStrings("provenance", try u.field(values[0], "type"));
     try std.testing.expect(u.get(values[0], "disabled").?.bool);
+}
+
+test "Bake SSH overrides replace or append to inherited target grants" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const doc =
+        \\target "parent" { ssh = ["default=/old"] }
+        \\target "default" { inherits = ["parent"] ssh = ["named=/first"] }
+    ;
+    const options = try Options.parse(arena, &.{
+        "--set", "default.ssh=default=/new", "--set", "default.ssh=named=/second",
+    });
+    const result = try evaluate(arena, .empty, doc, options);
+    const target = u.get(u.get(result, "target").?, "default").?;
+    const entries = try u.list(target, "ssh");
+    try std.testing.expectEqual(@as(usize, 2), entries.len);
+    try std.testing.expectEqualStrings("default=/new", entries[0].string);
+    try std.testing.expectEqualStrings("named=/second", entries[1].string);
+    const append = try Options.parse(arena, &.{ "--set", "default.ssh+=extra=/socket" });
+    const appended = try evaluate(arena, .empty, doc, append);
+    const appended_target = u.get(u.get(appended, "target").?, "default").?;
+    try std.testing.expectEqual(@as(usize, 3), (try u.list(appended_target, "ssh")).len);
 }

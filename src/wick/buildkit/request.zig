@@ -89,11 +89,20 @@ pub fn secret(r: *Request, s: Str) !void {
     if (bytes.len > 500 * 1024) return error.SecretTooLarge;
     try r.secrets.put(r.a, id, bytes);
 }
-pub fn ssh(r: *Request, s: Str) !void {
-    const id = u.key(s);
-    const source = if (s.len == id.len) r.env.getPosix("SSH_AUTH_SOCK") orelse return error.MissingSshAgent else s[id.len + 1 ..];
+pub fn ssh(r: *Request, grant: @import("ssh.zig").Grant) !void {
+    const id = grant.id;
     if (id.len == 0 or r.agents.contains(id)) return error.InvalidAgent;
-    const socket = try std.fs.path.resolve(r.a, &.{ try std.process.currentPathAlloc(r.io, r.a), try r.path(source) });
+    const source = if (grant.path.len == 0)
+        r.env.getPosix("SSH_AUTH_SOCK") orelse return error.MissingSshAgent
+    else
+        grant.path;
+    if (source.len == 0 or std.mem.findScalar(u8, source, 0) != null)
+        return error.InvalidBuildPath;
+    // Compose file paths are normalized before Bake. CLI paths are relative
+    // to the invoking client, independent of the Dockerfile context.
+    const socket = try std.fs.path.resolve(r.a, &.{
+        try std.process.currentPathAlloc(r.io, r.a), source,
+    });
     if ((try u.cwd.statFile(r.io, socket, .{})).kind != .unix_domain_socket) return error.ExpectedSshAgentSocket;
     try r.agents.put(r.a, id, socket);
 }
@@ -296,4 +305,17 @@ test "explicit attestations require an exporter capable of retaining the index" 
         "image.tar",
         false,
     ));
+}
+
+test "SSH session grants reject missing agents and non-socket sources" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    var request = Request.init(storage.allocator(), std.testing.io, .empty, null);
+    try std.testing.expectError(error.MissingSshAgent, request.ssh(.{}));
+    try std.testing.expectError(
+        error.ExpectedSshAgentSocket,
+        request.ssh(.{ .path = "/dev/null" }),
+    );
+    try std.testing.expectError(error.InvalidBuildPath, request.ssh(.{ .path = "bad\x00path" }));
+    try std.testing.expectEqual(@as(usize, 0), request.agents.count());
 }

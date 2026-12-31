@@ -28,12 +28,12 @@ Median latency on a warm VM, lower is better.
 | CLI | Commands | Flags |
 | --- | ---: | ---: |
 | Docker | 55% (89/163) | 32% (368/1138) |
-| Compose | 35% (14/40) | 56% (141/254) |
+| Compose | 35% (14/40) | 56% (142/254) |
 | Buildx (including Bake) | 32% (10/31) | 17% (47/282) |
 
 | File format | Fields |
 | --- | ---: |
-| Compose YAML · all declared keys | 33% (111/333) |
+| Compose YAML · all declared keys | 34% (112/333) |
 | Bake HCL/JSON · target attributes | 68% (21/31) |
 
 Counts include partial support and retain deliberately unsupported features in the totals. Flags count per command. [See what works and where support stops](agents/COMPAT.md).

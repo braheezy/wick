@@ -196,6 +196,7 @@ fn indexRawPairs(arena: Allocator, indexed: *Map, value: Value) !void {
 fn canonical(arena: Allocator, scope: Scope, key: Str, value: Value) !Value {
     if (scope == .service and eq(key, "extra_hosts"))
         return @import("network.zig").normalize(arena, value);
+    if (scope == .build and eq(key, "ssh")) return @import("ssh.zig").mapping(arena, value);
     if (value == .object) return value;
     var map: Map = .empty;
     if (scope == .service and eq(key, "networks") and value == .array) {
