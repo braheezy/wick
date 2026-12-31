@@ -24,6 +24,30 @@ Run `wick compose up` to follow output from the selected services. Ctrl+C
 or SIGTERM stops those containers in reverse dependency order. Check the
 stopped containers with `wick compose ps -a`. Use `up -d` to detach or
 `up --wait` to return once the services are running or healthy.
+With Compose 5.8.1's `up --menu`, press `d` to detach and leave the
+project running, or `w` to enable or disable the selected development
+watch rules. Press Enter to redisplay the shortcuts. The menu defaults to
+on for attached terminals. `COMPOSE_MENU` in the process environment or
+project environment files overrides the default, and `--menu=true` or
+`--menu=false` takes precedence. Wick suppresses the menu for detached,
+wait, dry-run, redirected, plain and JSON modes. An explicit Wick
+`--log-filter` uses the keyboard for service filtering instead.
+
+The menu shares the foreground poll loop, so keyboard detach releases log
+followers and watch resources without stopping containers. Ctrl+C retains
+the ordinary graceful stop. Watch rebuilds reopen followers for the new
+IDs returned by the reconciliation. The existing `up --watch` (`-w`)
+watch-action output stays in place, with keyboard pause, resume and detach
+available. Docker Desktop-specific links and footer positioning are outside
+Wick's local terminal workflow. See Compose v5.8.1 `cmd/compose/up.go`,
+`pkg/compose/up.go`, `cmd/formatter/shortcut.go`, and
+`pkg/utils/stringutils.go`.
+Run `python3 -B src/wick/harness/compose_menu_test.py PATH_TO_WICK` for
+PTY and disposable socket coverage of menu selection, detach, terminal
+restoration, a restart rule and both watch flag spellings. Add `--runtime`
+with a signed runtime to verify rebuild log reattachment, ID replacement,
+unchanged startup, detach, graceful shutdown and down.
+
 Use `up --attach web --attach worker` to restrict foreground logs to
 those services, including every replica. The flags accept one service
 name each. An explicit attachment must belong to the selected runtime

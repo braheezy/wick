@@ -13,6 +13,8 @@ const Allocator = std.mem.Allocator;
 const progress = @import("../progress/report.zig");
 const ExitEvents = @import("ExitEvents.zig");
 const Filter = @import("LogFilter.zig");
+const Menu = @import("Menu.zig");
+const Watch = @import("watch.zig").Interactive;
 const Terminal = @import("../runtime/terminal.zig");
 pub const Decoder = struct {
     raw: bool = false,
@@ -24,6 +26,7 @@ pub const Decoder = struct {
     source: ?LogSource = null,
     filter: ?*const Filter = null,
     service: Str = "",
+    followed_id: [64]u8 = @splat(0),
     showing: [2]bool = .{ true, true },
     line_start: [2]bool = .{ true, true },
 
@@ -73,8 +76,8 @@ pub const Decoder = struct {
     }
 };
 
-fn drain(fds: []std.c.pollfd, decoders: []Decoder, filter: ?*Filter, events: ?*ExitEvents) !void {
-    const sockets = fds.len - @as(usize, @intFromBool(filter != null));
+fn drain(fds: []std.c.pollfd, decoders: []Decoder, filter: ?*Filter, watch: ?*WatchFollow, events: ?*ExitEvents) !void {
+    const sockets = fds.len - @as(usize, @intFromBool(filter != null)) - 2 * @as(usize, @intFromBool(watch != null));
     const event_index = sockets - @as(usize, @intFromBool(events != null));
     var active = decoders.len;
     var buffer: [32768]u8 = undefined;
@@ -84,6 +87,7 @@ fn drain(fds: []std.c.pollfd, decoders: []Decoder, filter: ?*Filter, events: ?*E
         const exited = if (events) |e| e.code != null else false;
         const finished = if (events) |e| active == 0 and e.allSucceeded() else false;
         const timeout_ms: i32 = if (exited or finished) 0 else if (active == 0) 5000 else -1;
+        if (watch) |watcher| fds[sockets + 1].fd = watcher.controller.pollFd();
         const ready = std.c.poll(fds.ptr, @intCast(fds.len), timeout_ms);
         if (ready < 0) {
             if (std.c.errno(-1) == .INTR) continue;
@@ -94,6 +98,11 @@ fn drain(fds: []std.c.pollfd, decoders: []Decoder, filter: ?*Filter, events: ?*E
         if (event_index > decoders.len and fds[decoders.len].revents != 0) return error.Cancelled;
         if (filter) |input| {
             if (fds[sockets].revents != 0) try input.read(&fds[sockets]);
+        }
+        if (watch) |watcher| {
+            if (try watcher.input(fds[sockets..][0..2])) {
+                active += try watcher.refresh(fds[0..decoders.len], decoders, events);
+            }
         }
         for (fds[0..decoders.len], decoders) |*entry, *decoder| {
             if (entry.revents == 0 or entry.fd < 0) continue;
@@ -121,7 +130,7 @@ pub const LogSource = struct {
     visible: bool = true,
     completed: bool = false,
 };
-const Live = struct { since: u64, cancel: i32, events: *ExitEvents };
+const Live = struct { since: u64, cancel: i32, events: *ExitEvents, watch: ?*Watch = null };
 
 pub fn logs(arena: Allocator, path: Str, response: *client.Response, records: []const wire.Container, opts: Options) !void {
     const sources = try arena.alloc(LogSource, records.len);
@@ -154,12 +163,18 @@ pub fn follow(
             if (source.abort_selected) break;
         } else return null;
     }
+    const menu = if (live != null and live.?.watch != null and !opts.log_filter) Menu.open() catch null else null;
+    defer if (menu) |terminal| terminal.close();
     const sockets = sources.len + @as(usize, @intFromBool(live != null)) +
         @as(usize, @intFromBool(abort));
-    const fds = try arena.alloc(std.c.pollfd, sockets + @as(usize, @intFromBool(opts.log_filter)));
+    const fds = try arena.alloc(std.c.pollfd, sockets + @as(usize, @intFromBool(opts.log_filter)) + 2 * @as(usize, @intFromBool(menu != null)));
     if (opts.log_filter) {
         fds[sockets] = .{ .fd = 0, .events = std.c.POLL.IN };
         try Filter.intro();
+    } else if (menu != null) {
+        fds[sockets] = .{ .fd = 0, .events = std.c.POLL.IN };
+        fds[sockets + 1] = .{ .fd = -1, .events = std.c.POLL.IN };
+        try Menu.intro(false);
     }
     const decoders = try arena.alloc(Decoder, sources.len);
     var opened: usize = 0;
@@ -200,6 +215,7 @@ pub fn follow(
             const stderr = if (styles[0] == styles[1]) stdout else try progress.prefix(arena, source.service, source.number, width, styles[1]);
             decoder.prefixes = .{ stdout, stderr };
         }
+        if (menu != null) @memcpy(&decoder.followed_id, source.id);
         try decoder.feed(response.data[0..response.len]);
     }
     const events = if (abort) live.?.events else null;
@@ -207,13 +223,78 @@ pub fn follow(
         subscription.fd = try subscription.open(path, response, live.?.since);
         fds[sockets - 1] = .{ .fd = subscription.fd, .events = std.c.POLL.IN };
     }
-    try drain(fds, decoders, input, events);
+    var watcher = if (menu != null) WatchFollow{
+        .controller = live.?.watch.?,
+        .sources = sources,
+        .path = path,
+        .response = response,
+        .options = opts,
+        .since_query = since_query,
+        .until_query = until_query,
+    } else null;
+    try drain(fds, decoders, input, if (watcher) |*state| state else null, events);
     if (events) |subscription| {
         if (!subscription.awaitingSource()) subscription.close();
         return subscription.code;
     }
     return null;
 }
+
+// Keep the other log streams open across a watch rebuild. New IDs are
+// supplied only by this client's successful reconciliation.
+const WatchFollow = struct {
+    controller: *Watch,
+    sources: []const LogSource,
+    path: Str,
+    response: *client.Response,
+    options: Options,
+    since_query: Str,
+    until_query: Str,
+
+    fn input(self: *WatchFollow, fds: []std.c.pollfd) !bool {
+        var changed = false;
+        if (fds[1].revents != 0) {
+            try self.controller.process();
+            changed = true;
+        }
+        if (@import("Signals.zig").stopping.load(.acquire)) return error.Cancelled;
+        if (fds[0].revents != 0) {
+            switch (try Menu.read(&fds[0])) {
+                .none => {},
+                .detach => return error.MenuDetached,
+                .redraw => try Menu.intro(self.controller.active != null),
+                .watch => {
+                    try self.controller.toggle();
+                    try Menu.intro(self.controller.active != null);
+                    changed = true;
+                },
+            }
+        }
+        if (@import("Signals.zig").stopping.load(.acquire)) return error.Cancelled;
+        return changed;
+    }
+
+    fn refresh(self: *WatchFollow, fds: []std.c.pollfd, decoders: []Decoder, events: ?*ExitEvents) !usize {
+        var reopened: usize = 0;
+        for (self.sources, fds, decoders, 0..) |source, *entry, *decoder, index| {
+            if (std.mem.eql(u8, source.id, &decoder.followed_id)) continue;
+            if (entry.fd >= 0) {
+                _ = c.close(entry.fd);
+                entry.fd = -1;
+            } else reopened += 1;
+            var route_buffer: [512]u8 = undefined;
+            const route = try std.fmt.bufPrint(&route_buffer, "/containers/{s}/logs?stdout=1&stderr=1&follow={}&timestamps={}&tail={s}{s}{s}", .{ source.id, self.options.follow, self.options.timestamps, self.options.tail, self.since_query, self.until_query });
+            entry.* = .{ .fd = try self.response.open(self.path, "GET", route, "", 200), .events = std.c.POLL.IN };
+            decoder.used = 0;
+            decoder.remaining = 0;
+            decoder.line_start = .{ true, true };
+            @memcpy(&decoder.followed_id, source.id);
+            if (events) |state| state.succeeded.unset(index);
+            try decoder.feed(self.response.data[0..self.response.len]);
+        }
+        return reopened;
+    }
+};
 
 // Keep a single outstanding stdin chunk. A command can write more than the
 // socket capacity before consuming input, so service both directions together.

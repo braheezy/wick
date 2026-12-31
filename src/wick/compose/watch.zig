@@ -61,6 +61,13 @@ const Rule = struct {
         return item;
     }
 
+    fn start(rule: *Rule, a: A, io: std.Io) !void {
+        try rule.tree.start(a);
+        try rule.tree.diff(io);
+        rule.scanned = true;
+        rule.changed = rule.initial and rule.tree.writes.items.len > 0;
+    }
+
     fn command(item: *Rule, a: A, spec: V) !void {
         if (u.get(spec, "privileged") != null) return error.PrivilegedExecUnsupported;
         const cmd = u.get(spec, "command") orelse return error.MissingWatchCommand;
@@ -114,6 +121,108 @@ fn patterns(a: A, io: std.Io, model: V, source: Str) !Filter {
     return filter;
 }
 
+fn collectRules(a: A, io: std.Io, project: Map, config: execute.Options, notify: i32, rules: []Rule, count: *usize) !void {
+    const services = project.get("services").?.object;
+    for (services.keys(), services.values()) |name, model| {
+        if (!config.selection.runtime.contains(name)) continue;
+        const targets = config.selection.targets;
+        if (targets.count() != 0 and !targets.contains(name)) continue;
+        const dev = u.get(model, "develop") orelse continue;
+        for (try u.list(dev, "watch")) |spec| {
+            if (count.* == rules.len) return error.TooManyWatchRules;
+            errdefer std.log.err("invalid watch rule for service {s}", .{name});
+            rules[count.*] = try Rule.init(a, io, notify, name, model, spec);
+            count.* += 1;
+        }
+    }
+}
+
+// The foreground session owns the watcher and services all callbacks through
+// the same poll loop. Each enable starts a fresh bounded watch snapshot.
+pub const Interactive = struct {
+    project: Map,
+    config: execute.Options,
+    engine: *execute.Engine,
+    active: ?*Active = null,
+
+    const Active = struct {
+        storage: std.heap.ArenaAllocator,
+        threaded: std.Io.Threaded,
+        pipe: [2]i32,
+        session: Session,
+        count: usize = 0,
+
+        fn close(self: *Active) void {
+            for (self.session.rules[0..self.count]) |*rule| rule.tree.close(self.session.io);
+            for (self.pipe) |fd| _ = std.c.close(fd);
+            self.threaded.deinit();
+            self.storage.deinit();
+            std.heap.page_allocator.destroy(self);
+        }
+    };
+
+    pub fn stop(self: *Interactive) void {
+        if (self.active) |active| active.close();
+        self.active = null;
+    }
+
+    fn start(self: *Interactive) anyerror!void {
+        const active = try std.heap.page_allocator.create(Active);
+        errdefer std.heap.page_allocator.destroy(active);
+        active.storage = .init(std.heap.page_allocator);
+        errdefer active.storage.deinit();
+        const a = active.storage.allocator();
+        active.threaded = .init(a, .{ .environ = self.config.environ });
+        errdefer active.threaded.deinit();
+        active.pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+        errdefer for (active.pipe) |fd| {
+            _ = std.c.close(fd);
+        };
+        var config = self.config;
+        config.foreground = false;
+        config.menu = false;
+        active.count = 0;
+        active.session = .{
+            .project = self.project,
+            .config = config,
+            .options = .{},
+            .rules = try a.alloc(Rule, develop.rules_max),
+            .engine = self.engine,
+            .io = active.threaded.io(),
+        };
+        const session = &active.session;
+        errdefer for (session.rules[0..active.count]) |*rule| rule.tree.close(session.io);
+        try collectRules(a, session.io, self.project, config, active.pipe[1], session.rules, &active.count);
+        if (active.count == 0) return error.NoWatchRules;
+        session.rules = session.rules[0..active.count];
+        for (session.rules) |*rule| try rule.start(a, session.io);
+        try session.batch(a, true);
+        self.active = active;
+    }
+
+    pub fn toggle(self: *Interactive) !void {
+        if (self.active != null) {
+            self.stop();
+            try client.writeAll(1, "Watch disabled\n");
+            return;
+        }
+        self.start() catch |err| {
+            std.log.warn("could not enable watch: {s}", .{@errorName(err)});
+            return;
+        };
+        try client.writeAll(1, "Watch enabled\n");
+    }
+
+    pub fn pollFd(self: *const Interactive) i32 {
+        return if (self.active) |active| active.pipe[0] else -1;
+    }
+
+    pub fn process(self: *Interactive) anyerror!void {
+        const active = self.active orelse unreachable;
+        try active.session.process(active.pipe[0]);
+    }
+};
+
 pub fn run(a: A, project: Map, config: execute.Options, options: Options) !void {
     var threaded = std.Io.Threaded.init(a, .{ .environ = config.environ });
     defer threaded.deinit();
@@ -125,19 +234,7 @@ pub fn run(a: A, project: Map, config: execute.Options, options: Options) !void 
     const rules = try a.alloc(Rule, develop.rules_max);
     var count: usize = 0;
     defer for (rules[0..count]) |*rule| rule.tree.close(io);
-    const services = project.get("services").?.object;
-    for (services.keys(), services.values()) |name, model| {
-        if (!config.selection.runtime.contains(name)) continue;
-        const targets = config.selection.targets;
-        if (targets.count() != 0 and !targets.contains(name)) continue;
-        const dev = u.get(model, "develop") orelse continue;
-        for (try u.list(dev, "watch")) |spec| {
-            if (count == rules.len) return error.TooManyWatchRules;
-            errdefer std.log.err("invalid watch rule for service {s}", .{name});
-            rules[count] = try Rule.init(a, io, pipe[1], name, model, spec);
-            count += 1;
-        }
-    }
+    try collectRules(a, io, project, config, pipe[1], rules, &count);
     if (count == 0) return error.NoWatchRules;
     for (rules[0..count]) |*rule| {
         if (config.dry) {
@@ -146,10 +243,7 @@ pub fn run(a: A, project: Map, config: execute.Options, options: Options) !void 
             }));
             continue;
         }
-        try rule.tree.start(a);
-        try rule.tree.diff(io);
-        rule.scanned = true;
-        rule.changed = rule.initial and rule.tree.writes.items.len > 0;
+        try rule.start(a, io);
     }
     if (config.dry) return;
     var opts = config;
@@ -164,7 +258,7 @@ pub fn run(a: A, project: Map, config: execute.Options, options: Options) !void 
     }
     if (!options.no_up) try launch(a, project, opts, options.quiet);
     const engine = try a.create(execute.Engine);
-    engine.* = try execute.Engine.init(opts.host, opts.environ);
+    try engine.init(opts.host, opts.environ);
     var session = Session{
         .project = project,
         .config = opts,
@@ -177,7 +271,10 @@ pub fn run(a: A, project: Map, config: execute.Options, options: Options) !void 
     defer signals.restore();
     try session.batch(a, true);
     try client.writeAll(1, "Watch enabled\n");
-    try session.loop(pipe[0]);
+    session.loop(pipe[0], opts.menu) catch |err| switch (err) {
+        error.MenuDetached => if (!Signals.stopping.load(.acquire)) return,
+        else => return err,
+    };
     if (!options.standalone) {
         opts.command = .stop;
         opts.policy = .{};
@@ -194,24 +291,81 @@ fn launch(a: A, project: Map, opts: execute.Options, quiet: bool) !void {
 
 const Signals = @import("Signals.zig");
 
-fn loop(s: *Session, fd: i32) !void {
-    var events = [_]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
+fn loop(s: *Session, fd: i32, menu_enabled: bool) !void {
+    const Menu = @import("Menu.zig");
+    const menu = if (menu_enabled) Menu.open() catch null else null;
+    defer if (menu) |terminal| terminal.close();
+    var watching = true;
+    if (menu != null) try Menu.intro(watching);
+    var events = [_]std.c.pollfd{
+        .{ .fd = fd, .events = std.c.POLL.IN },
+        .{ .fd = if (menu != null) 0 else -1, .events = std.c.POLL.IN },
+    };
     while (!Signals.stopping.load(.acquire)) {
-        if (std.c.poll(&events, 1, -1) < 0) {
+        if (std.c.poll(&events, events.len, -1) < 0) {
             if (std.c.errno(-1) == .INTR) continue;
             return error.WatchPollFailed;
         }
         if (Signals.stopping.load(.acquire)) return;
-        // Coalesce rename/write bursts without periodically scanning an idle tree.
-        try std.Io.sleep(s.io, .fromMilliseconds(75), .awake);
-        var bytes: [develop.rules_max]u8 = undefined;
-        if (std.c.read(fd, &bytes, bytes.len) <= 0) return error.WatchReadFailed;
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer arena.deinit();
-        s.batch(arena.allocator(), false) catch |err| {
-            std.log.err("wick compose watch: {s}", .{@errorName(err)});
-        };
+        if (events[0].revents != 0) {
+            if (watching) {
+                try s.process(fd);
+            } else {
+                var bytes: [develop.rules_max]u8 = undefined;
+                if (std.c.read(fd, &bytes, bytes.len) <= 0) return error.WatchReadFailed;
+            }
+        }
+        if (Signals.stopping.load(.acquire)) return;
+        if (events[1].revents != 0) {
+            switch (try Menu.read(&events[1])) {
+                .none => {},
+                .detach => return error.MenuDetached,
+                .redraw => try Menu.intro(watching),
+                .watch => {
+                    watching = try s.toggleWatch(watching);
+                    try Menu.intro(watching);
+                },
+            }
+        }
     }
+}
+
+fn toggleWatch(s: *Session, watching: bool) !bool {
+    if (watching) {
+        for (s.rules) |*rule| rule.tree.pause();
+        try client.writeAll(1, "Watch disabled\n");
+        return false;
+    }
+    var storage = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer storage.deinit();
+    s.resumeWatch(storage.allocator()) catch |err| {
+        for (s.rules) |*rule| rule.tree.pause();
+        std.log.warn("could not enable watch: {s}", .{@errorName(err)});
+        return false;
+    };
+    try client.writeAll(1, "Watch enabled\n");
+    return true;
+}
+
+fn resumeWatch(s: *Session, a: A) !void {
+    for (s.rules) |*rule| {
+        rule.tree.resetBaseline();
+        try rule.start(a, s.io);
+    }
+    try s.batch(a, true);
+}
+
+fn process(s: *Session, fd: i32) !void {
+    // Coalesce rename/write bursts without periodically scanning an idle tree.
+    try std.Io.sleep(s.io, .fromMilliseconds(75), .awake);
+    if (Signals.stopping.load(.acquire)) return;
+    var bytes: [develop.rules_max]u8 = undefined;
+    if (std.c.read(fd, &bytes, bytes.len) <= 0) return error.WatchReadFailed;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    s.batch(arena.allocator(), false) catch |err| {
+        std.log.err("wick compose watch: {s}", .{@errorName(err)});
+    };
 }
 
 fn batch(s: *Session, a: A, initial: bool) !void {
@@ -311,7 +465,7 @@ fn rebuild(s: *Session, a: A, services: Map) !void {
     opts.command = .up;
     opts.builds.mode = .never;
     opts.policy = .{ .force = services };
-    opts.scales = .{};
+    if (opts.watch_entries == null) opts.scales = .{};
     try launch(a, s.project, opts, s.options.quiet);
     if (s.options.prune) {
         _ = try s.engine.response.request(s.engine.path, "POST", "/images/prune", 200);

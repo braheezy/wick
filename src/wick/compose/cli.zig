@@ -85,6 +85,7 @@ const Invocation = struct {
     wait_ready: bool = false,
     wait_timeout_s: i64 = 0,
     foreground: bool = false,
+    menu: ?bool = null,
     attach: std.json.ObjectMap = .empty,
     abort_on_exit: bool = false,
     abort_on_failure: bool = false,
@@ -469,7 +470,7 @@ const Invocation = struct {
                     if (!startup and op != .down) return error.Usage;
                     self.remove_orphans = eq(u8, token.value, "true");
                 },
-                .@"abort-on-container-exit", .@"abort-on-container-failure", .@"exit-code-from" => self.setAbort(flag, token.value),
+                .@"abort-on-container-exit", .@"abort-on-container-failure", .@"exit-code-from", .menu => self.setForegroundOption(flag, token.value),
                 .attach => try self.attach.put(arena, token.value, .null),
                 .detach => {
                     if (detached) return error.Usage;
@@ -515,11 +516,13 @@ const Invocation = struct {
         self.builds.mode = if (flag == .build) .force else .never;
     }
 
-    fn setAbort(self: *Invocation, flag: ComposeFlag, value: Str) void {
+    fn setForegroundOption(self: *Invocation, flag: ComposeFlag, value: Str) void {
+        const enabled = eq(u8, value, "true");
         switch (flag) {
-            .@"abort-on-container-exit" => self.abort_on_exit = eq(u8, value, "true"),
-            .@"abort-on-container-failure" => self.abort_on_failure = eq(u8, value, "true"),
+            .@"abort-on-container-exit" => self.abort_on_exit = enabled,
+            .@"abort-on-container-failure" => self.abort_on_failure = enabled,
             .@"exit-code-from" => self.exit_code_from = value,
+            .menu => self.menu = enabled,
             else => unreachable,
         }
     }
@@ -581,6 +584,31 @@ fn validateForegroundServices(options: *const Invocation, selection: *const @imp
     }
 }
 
+// Compose v5.8.1 cmd/compose/up.go resolves the menu only for interactive up.
+fn menuEnabled(options: *const Invocation, vars: *const @import("Variables.zig"), environ: std.process.Environ) bool {
+    if (options.command != .up or options.watch.standalone or options.dry) return false;
+    if (!options.foreground and !options.watch.enabled) return false;
+    if (options.commands.log_filter) return false;
+    if (options.progress == .plain or options.progress == .json) return false;
+    const terminal = @import("../cli/help.zig").isTerminal;
+    if (!terminal(environ, 0) or !terminal(environ, 1)) return false;
+    if (options.progress != .quiet and !terminal(environ, 2)) return false;
+    return options.menu orelse if (vars.lookup("COMPOSE_MENU")) |value|
+        menuEnvironment(value)
+    else
+        true;
+}
+
+// Compose v5.8.1 pkg/utils/stringutils.go accepts Go ParseBool true
+// spellings and y, after trimming whitespace and folding case.
+fn menuEnvironment(value: Str) bool {
+    const trimmed = std.mem.trim(u8, value, " \t\r\n\x0b\x0c");
+    for ([_]Str{ "1", "t", "true", "y" }) |enabled| {
+        if (std.ascii.eqlIgnoreCase(trimmed, enabled)) return true;
+    }
+    return false;
+}
+
 fn validateFilter(options: *const Invocation) !void {
     if (!options.commands.log_filter) return;
     if (!options.foreground and !options.commands.follow) return error.LiveLogStreamRequired;
@@ -620,7 +648,6 @@ pub fn run(
     const files = &options.files;
     const selection = &options.selection;
     const builds = &options.builds;
-    const command = options.command;
     if (files.count == 0) try files.discover(options.cat == null);
     const inputs = try files.read(arena, diagnostic);
     if (options.cat) |page| {
@@ -647,7 +674,7 @@ pub fn run(
         .variables = &vars,
         .list_variables = options.output == .variables,
         .variable_names = !options.normalize_defaults,
-        .resolve_labels = (command == null and options.pull == null) or selection.mode == .startup,
+        .resolve_labels = (options.command == null and options.pull == null) or selection.mode == .startup,
         .resolve_files = options.resolve_files,
         .check_consistency = options.check_consistency,
         .resolve_paths = options.resolve_paths,
@@ -667,7 +694,7 @@ pub fn run(
         const width = @import("pulls.zig").limit(parallel, selection.targets.count() != 0);
         return pull.run(arena, result.object.get("services").?.object, environ, width, out);
     }
-    if (command) |op| {
+    if (options.command) |op| {
         try options.resolveEnvironment(&vars, op);
         builds.directory = std.mem.span(absolute);
         const execute = @import("execute.zig");
@@ -690,6 +717,7 @@ pub fn run(
             .wait_ready = options.wait_ready,
             .wait_timeout_s = @intCast(@max(0, options.wait_timeout_s)),
             .foreground = options.foreground,
+            .menu = menuEnabled(&options, &vars, environ),
             .attach = options.attach,
             .abort = if (options.abort_on_exit) .exit else if (options.abort_on_failure)
                 .failure

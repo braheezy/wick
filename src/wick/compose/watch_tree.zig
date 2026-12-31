@@ -150,8 +150,20 @@ pub fn hint(self: *Tree, path: ?Str) void {
     _ = std.c.write(self.notify, "w", 1);
 }
 
-pub fn close(self: *Tree, io: Io) void {
+pub fn pause(self: *Tree) void {
     if (self.feed) |feed| feed.close();
+    self.feed = null;
+    self.pending.store(false, .release);
+}
+
+pub fn resetBaseline(self: *Tree) void {
+    std.debug.assert(self.feed == null);
+    self.previous.arena.deinit();
+    self.previous = .{};
+}
+
+pub fn close(self: *Tree, io: Io) void {
+    self.pause();
     self.parent.close(io);
     self.previous.arena.deinit();
     self.next.arena.deinit();

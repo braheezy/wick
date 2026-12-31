@@ -87,7 +87,8 @@ pub const Options = struct {
             return;
         }
         const host = env.getPosix("DOCKER_HOST") orelse try @import("../runtime/local.zig").manage(arena, env, .start);
-        var engine = try @import("execute.zig").Engine.init(host, env);
+        const engine = try arena.create(@import("execute.zig").Engine);
+        try engine.init(host, env);
         var query: [wire.query_max]u8 = undefined;
         var writer = std.Io.Writer.fixed(&query);
         try writer.writeAll(wire.images_query);
@@ -107,6 +108,6 @@ pub const Options = struct {
             jobs[count] = .{ .image = image.name };
             count += 1;
         }
-        try pulls.run(&engine, jobs[0..count], width, self.ignore_errors);
+        try pulls.run(engine, jobs[0..count], width, self.ignore_errors);
     }
 };

@@ -33,6 +33,8 @@ pub const Options = struct {
     wait_ready: bool = false,
     wait_timeout_s: u64 = 0,
     foreground: bool = false,
+    menu: bool = false,
+    watch_entries: ?[]Entry = null,
     attach: std.json.ObjectMap = .empty,
     abort: @import("ExitEvents.zig").Mode = .none,
     exit_code_from: Str = "",
@@ -112,7 +114,10 @@ pub fn run(
         const empty = try preview.emptySnapshot(arena, project);
         return preview.run(arena, build_project, project, empty, options, out);
     }
-    var engine = try Engine.init(options.host, options.environ);
+    // A foreground menu can reconcile the project again while this engine
+    // is live. Keep the pool-sized response off the nested call stacks.
+    const engine = try arena.create(Engine);
+    try engine.init(options.host, options.environ);
     engine.quiet_pull = options.commands.quiet_pull;
     var snapshot = try engine.read(arena, query.buffered());
     if (options.command == .ps or options.command == .logs or options.command == .exec) {
@@ -127,7 +132,7 @@ pub fn run(
     var eager = Eager{ .path = engine.path, .steps = steps, .width = 0 };
     defer eager.finish();
     if (startup) {
-        if (try prepareImages(arena, &engine, &solve, &eager, .{
+        if (try prepareImages(arena, engine, &solve, &eager, .{
             .project = project,
             .build_project = build_project,
             .query = query.buffered(),
@@ -141,7 +146,7 @@ pub fn run(
         for (steps) |*step| step.grace_s = seconds;
     }
     if (options.command == .up) cached(snapshot);
-    const cleanup = try Cleanup.collect(arena, &engine, project, steps, options);
+    const cleanup = try Cleanup.collect(arena, engine, project, steps, options);
     if (options.dry) try describe(steps, out);
     if (!options.dry) {
         const limits = options.limits(snapshot.parallelism);
@@ -152,25 +157,25 @@ pub fn run(
                 if (req.sensitive_body) |bytes| @import("../container/runtime_secrets.zig").wipe(bytes);
             }
         };
-        try resolveCreates(arena, &engine, steps, options);
+        try resolveCreates(arena, engine, steps, options);
         if (options.command == .up or temporary != null) {
             try checkResources(arena, snapshot, steps, options.diagnostic);
         }
         var entries: [wire.slots]Entry = undefined;
         if (temporary) |key| {
-            options.code.* = try runOneOff(arena, &engine, steps, &entries, limits, .{
+            options.code.* = try runOneOff(arena, engine, steps, &entries, limits, .{
                 .key = key,
                 .detach = options.commands.detach,
                 .interactive = options.commands.interactive,
                 .tty = options.commands.terminal(.run),
             }, out);
         } else if (options.foreground) {
-            try foreground(arena, steps, &engine, limits, &entries, options);
+            try foreground(arena, build_project, steps, engine, limits, &entries, options);
         } else {
-            try detached(arena, steps, &engine, limits, options, &entries);
+            try detached(arena, steps, engine, limits, options, &entries);
         }
     }
-    try cleanup.apply(&engine, options.dry, out);
+    try cleanup.apply(engine, options.dry, out);
 }
 
 // The snapshot has passed reconciliation validation. Warnings never
@@ -201,7 +206,23 @@ fn detached(
         // Readiness failure leaves existing services available for inspection.
         try waitReady(engine, active, options.wait_timeout_s);
     }
+    if (options.watch_entries) |entries_to_update| updateWatchEntries(entries_to_update, active);
     if (options.command == .up) try endpoints(arena, engine, active);
+}
+
+// Only replace IDs returned by this invocation's watch reconciliation. An
+// unrelated external replacement must never become this client's stop target.
+fn updateWatchEntries(entries: []Entry, applied: []const Entry) void {
+    for (entries) |*entry| {
+        for (applied) |replacement| {
+            if (replacement.origin != .created) continue;
+            if (entry.number != replacement.number) continue;
+            if (!std.mem.eql(u8, entry.service, replacement.service)) continue;
+            entry.id = replacement.id;
+            entry.completed = replacement.completed;
+            break;
+        }
+    }
 }
 
 const Cleanup = struct {
@@ -396,6 +417,7 @@ const Entry = struct {
 // created by another invocation must never receive this client's stop.
 fn foreground(
     arena: std.mem.Allocator,
+    project: std.json.ObjectMap,
     steps: []const plan.Step,
     engine: *Engine,
     limits: Limits,
@@ -428,6 +450,9 @@ fn foreground(
         const stream = @import("stream.zig");
         const sources = try logSources(arena, active, options);
         events.sources = sources;
+        var watch = @import("watch.zig").Interactive{ .project = project, .config = options, .engine = engine };
+        watch.config.watch_entries = active;
+        defer watch.stop();
         abort_code = stream.follow(arena, engine.path, &engine.response, sources, .{
             .follow = true,
             .timestamps = logs.timestamps,
@@ -438,8 +463,10 @@ fn foreground(
             .since = since,
             .cancel = pipe[0],
             .events = &events,
+            .watch = if (options.menu) &watch else null,
         }) catch |err| switch (err) {
             error.Cancelled => null,
+            error.MenuDetached => if (Signals.stopping.load(.acquire)) null else return,
             else => return err,
         };
     }
@@ -584,7 +611,8 @@ pub fn verifyEngine(host: Str) !void {
 pub fn supportsSecrets(host: Str) !bool {
     var storage = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer storage.deinit();
-    var engine = try Engine.init(host, null);
+    const engine = try storage.allocator().create(Engine);
+    try engine.init(host, null);
     return (try engine.read(storage.allocator(), wire.route)).runtime_secrets;
 }
 
@@ -595,9 +623,9 @@ pub const Engine = struct {
     eager: ?*Eager = null,
 
     env: ?std.process.Environ = null,
-    pub fn init(host: Str, env: ?std.process.Environ) !Engine {
+    pub fn init(self: *Engine, host: Str, env: ?std.process.Environ) !void {
         if (!std.mem.startsWith(u8, host, "unix:///")) return error.ExpectedWickSocket;
-        return .{ .env = env, .path = host["unix://".len..] };
+        self.* = .{ .env = env, .path = host["unix://".len..] };
     }
 
     pub fn read(self: *Engine, arena: std.mem.Allocator, route: Str) !wire.Snapshot {
@@ -741,10 +769,21 @@ const Launch = struct {
     id: ?[64]u8 = null,
     failure: ?anyerror = null,
 
+    fn allocateEngine(self: *Launch, path: Str, task: report.Task) ?*Engine {
+        const engine = std.heap.page_allocator.create(Engine) catch |err| {
+            task.fail(err);
+            self.failure = err;
+            return null;
+        };
+        engine.* = .{ .path = path };
+        return engine;
+    }
+
     fn reserve(self: *Launch, path: Str) void {
-        var engine = Engine{ .path = path };
         const owner = self.request.owner;
         const create = report.beginTask(.{ .action = "create", .name = owner.service, .replica = owner.number, .reason = if (self.replacement) |why| @tagName(why) else "" });
+        const engine = self.allocateEngine(path, create) orelse return;
+        defer std.heap.page_allocator.destroy(engine);
         self.id = engine.create(self.request) catch |err| {
             create.fail(err);
             self.failure = err;
@@ -756,9 +795,10 @@ const Launch = struct {
     fn run(self: *Launch, path: Str) void {
         if (self.id == null) self.reserve(path);
         if (self.failure != null) return;
-        var engine = Engine{ .path = path };
         const owner = self.request.owner;
         const starting = report.beginTask(.{ .action = "start", .name = owner.service, .replica = owner.number, .reason = if (self.replacement) |why| @tagName(why) else "" });
+        const engine = self.allocateEngine(path, starting) orelse return;
+        defer std.heap.page_allocator.destroy(engine);
         engine.startContainer(&self.id.?, owner.service, owner.number) catch |err| {
             starting.fail(err);
             self.failure = err;

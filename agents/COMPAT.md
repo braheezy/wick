@@ -104,7 +104,7 @@ even when the group itself has no direct handler.
 <details>
 <summary>Missing compose up flags</summary>
 
-`--attach-dependencies`, `--menu`, `--no-attach`, `--no-start`, `--yes`
+`--attach-dependencies`, `--no-attach`, `--no-start`, `--yes`
 
 </details>
 
@@ -275,15 +275,15 @@ None
 </details>
 
 <details>
-<summary>up — 25 of 30 flags accepted</summary>
+<summary>up — 26 of 30 flags accepted</summary>
 
 **Accepted**
 
-`--abort-on-container-exit`, `--abort-on-container-failure`, `--always-recreate-deps`, `--attach`, `--build`, `--detach`, `--dry-run`, `--exit-code-from`, `--force-recreate`, `--no-build`, `--no-color`, `--no-deps`, `--no-log-prefix`, `--no-recreate`, `--pull`, `--quiet-build`, `--quiet-pull`, `--remove-orphans`, `--renew-anon-volumes`, `--scale`, `--timeout`, `--timestamps`, `--wait`, `--wait-timeout`, `--watch`
+`--abort-on-container-exit`, `--abort-on-container-failure`, `--always-recreate-deps`, `--attach`, `--build`, `--detach`, `--dry-run`, `--exit-code-from`, `--force-recreate`, `--menu`, `--no-build`, `--no-color`, `--no-deps`, `--no-log-prefix`, `--no-recreate`, `--pull`, `--quiet-build`, `--quiet-pull`, `--remove-orphans`, `--renew-anon-volumes`, `--scale`, `--timeout`, `--timestamps`, `--wait`, `--wait-timeout`, `--watch`
 
 **Unsupported**
 
-`--attach-dependencies`, `--menu`, `--no-attach`, `--no-start`, `--yes`
+`--attach-dependencies`, `--no-attach`, `--no-start`, `--yes`
 
 </details>
 

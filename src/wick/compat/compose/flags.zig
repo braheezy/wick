@@ -847,7 +847,7 @@ pub const tables = [_]Table{
             .{ .id = .@"exit-code-from", .handled = true },
             .{ .id = .@"force-recreate", .kind = .boolean, .handled = true },
             .{ .id = .@"log-filter", .kind = .boolean, .handled = true },
-            .{ .id = .menu, .kind = .boolean },
+            .{ .id = .menu, .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .@"no-attach", .kind = .many },
             .{ .id = .@"no-build", .kind = .boolean, .handled = true },
             .{ .id = .@"no-color", .kind = .boolean, .handled = true },

@@ -54,14 +54,19 @@ pub fn resize(t: Terminal, response: *client.Response) !void {
     _ = try response.request(t.path, "POST", route, 200);
 }
 
-pub fn deinit(t: Terminal) void {
-    if (t.saved) |saved| {
-        // Darwin sets PENDIN on the transition back to canonical input.
-        // Ask the line discipline to process pending input without dropping it.
-        _ = c.tcsetattr(0, c.TCSANOW, &saved);
-        var pending: c_int = 0;
-        _ = ioctl(0, c.FIONREAD, &pending);
+pub fn restoreInput(saved: Attributes) void {
+    // Darwin sets PENDIN on the transition back to canonical input.
+    // Ask the line discipline to process pending input without dropping it.
+    if (c.tcsetattr(0, c.TCSANOW, &saved) != 0) {
+        std.log.warn("could not restore terminal input attributes", .{});
+        return;
     }
+    var pending: c_int = 0;
+    _ = ioctl(0, c.FIONREAD, &pending);
+}
+
+pub fn deinit(t: Terminal) void {
+    if (t.saved) |saved| restoreInput(saved);
     notify.store(-1, .release);
     std.posix.sigaction(.WINCH, &t.prior, null);
     for (t.pipe) |fd| _ = c.close(fd);
