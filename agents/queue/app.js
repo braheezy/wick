@@ -81,12 +81,22 @@ async function post(action, options = {}) {
     return true;
   } catch (e) { error(e.message); return false; }
 }
+function offlinePassed(job) {
+  return job.commit && job.offline === job.commit && !job.resolution;
+}
+function canVerify(job) {
+  return state.verifyWorktree && job.commit && !job.resolution &&
+    ((job.state === "Review" && job.unverified && !offlinePassed(job)) ||
+     (job.state === "Failed" && job.conflict && job.error?.includes("suite needs fresh evidence")));
+}
 function displayStatus(job) {
+  if (job.state === "Review" && offlinePassed(job)) return "Review · offline passed";
   if (job.state === "Review" && job.unverified) return "Review · unverified";
   return job.state === "Working" && job.conflict ? "Resolving" : job.state;
 }
 function statusClass(job) {
-  return job.state === "Review" && job.unverified ? "Unverified" : displayStatus(job);
+  if (job.state === "Review") return job.unverified && !offlinePassed(job) ? "Unverified" : "Review";
+  return displayStatus(job);
 }
 function rebaseProgress(job) {
   if (job.phase) return job.phase + " · " + job.target.slice(0,8);
@@ -111,9 +121,16 @@ function select(id) {
 }
 function render() {
   const jobs = active(), count = s => state.jobs.filter(j => j.state === s).length;
+  const pending = jobs.filter(canVerify);
+  $("verifyPending").hidden = !pending.length;
+  $("verifyPending").textContent = "Verify pending (" + pending.length + ")";
+  $("verifyPending").onclick = async () => {
+    for (const job of pending) await post("verify", {id:job.id, commit:job.commit});
+  };
   const resolving = jobs.filter(j => displayStatus(j) === "Resolving").length;
   $("counts").textContent = [(count("Working") - resolving)+" running",count("Queued")+" queued",
     ...(resolving ? [resolving+" resolving"] : []),
+    ...(count("Verifying") ? [count("Verifying")+" verifying"] : []),
     ...(count("Rebasing") ? [count("Rebasing")+" rebasing"] : []),
     count("Review")+" to review",count("Merged")+" merged"].join("  ·  ");
   $("pause").hidden = !jobs.length;
@@ -164,7 +181,9 @@ function render() {
     const status = displayStatus(job);
     $("summary").replaceChildren(el("p",[status,job.title,job.model,job.effort].join(" · "),statusClass(job)),el("h2",job.subject || job.title));
     if (job.error && !job.resolution) $("summary").append(el("p",job.error,"error"));
-    if (s === "Review" && job.unverified) $("summary").append(el("p","Verification incomplete. Review the outstanding checks below.","Unverified"));
+    if (s === "Review" && offlinePassed(job)) {
+      $("summary").append(el("p","Build and Compose parity passed for this commit. Runtime and quality checks are separate. Earlier agent notes follow.","Review"));
+    } else if (s === "Review" && job.unverified) $("summary").append(el("p","Verification incomplete. Review the outstanding checks below.","Unverified"));
     if (s === "Working" && job.resumed) $("summary").append(el("p","Continuing the previous Codex conversation."));
     if (!["Merged","Covered"].includes(s)) $("summary").append(el("code",job.path));
     if (job.scope?.length > 1) {
@@ -190,11 +209,12 @@ function render() {
       b.onclick = fn;
       $("actions").append(b);
     }
+    if (canVerify(job)) button("Verify worktree", () => post("verify",{commit:job.commit}),"primary");
     if (job.resolution) {
       button("Mark resolved", () => post("resolved",{resolution:job.resolution}),"primary");
       $("revise").hidden = true;
     } else if (s === "Review") {
-      button(job.unverified ? "Accept unverified into main" : "Accept into main", () => post("accept",{commit:job.commit}),"primary");
+      button(job.unverified && !offlinePassed(job) ? "Accept unverified into main" : "Accept into main", () => post("accept",{commit:job.commit}),"primary");
       button("Request changes", () => { $("revise").hidden = false; $("feedback").focus(); });
     } else $("revise").hidden = true;
     if (s === "Failed" || s === "Conflict") {

@@ -5,12 +5,44 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from server import Queue, feature_prompt, git, session_id, task_key, work_key, worker_command, worker_error
 
 
 class WorkerCommandTest(unittest.TestCase):
+    def test_evidence_recovery_requires_passing_checks(self):
+        def git_result(tree, *args):
+            if args[0] == "rev-parse":
+                return "base" if not committed else "resolved"
+            if args[0] == "commit":
+                committed.append(args)
+            if args[0] == "diff" and "--name-only" in args and "--diff-filter=ACMR" not in args:
+                if "--cached" in args or "src/wick/compose/compare.py" in args:
+                    return "src/wick/compose/compare.py"
+            return ""
+
+        with tempfile.TemporaryDirectory() as tmp, patch("server.git", side_effect=git_result), \
+                patch("server.subprocess.run") as run:
+            q = Queue(Path(tmp) / "repo")
+            self.addCleanup(q.guard.close)
+            q.finish = Mock()
+            job = dict(id="digest", path=tmp, base="base", subject="feat: digest")
+            committed = []
+            run.side_effect = RuntimeError("parity failed")
+            q.verify_worktree(job, True)
+            self.assertEqual(q.finish.call_args.args[1], "Failed")
+            self.assertFalse(committed)
+            run.reset_mock()
+            run.side_effect = None
+            q.verify_worktree(job, True)
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertIn("--record", commands[2])
+            self.assertEqual(commands[-1], ("task", "compat:check"))
+            self.assertEqual(len(committed), 1)
+            q.finish.assert_called_with(job, "Review", commit="resolved", offline="resolved",
+                                        conflict=False, error="")
+
     def test_restore_resolved_reviews(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / ".repo-compat-queue"
@@ -69,7 +101,7 @@ class QueueTest(unittest.TestCase):
         git(self.root, "add", ".")
         git(self.root, "commit", "-m", "initial")
         self.base = git(self.root, "rev-parse", "HEAD")
-        for name, script in [("codex", """
+        for name, script in [("zig", "exit 0\n"), ("codex", """
 echo "$@" >> "../$(basename "$PWD").args"
 printf 'OpenAI Codex v0.180.0\n--------\nworkdir: %s\nmodel: fake\nsession id: 12345678-1234-1234-1234-123456789abc\n--------\n' "$PWD"
 prompt=$(cat)
@@ -113,7 +145,7 @@ test ! -f ../fail
     def wait(self, job, expected):
         for _ in range(300):
             with self.queue.lock:
-                if job["state"] not in ("Working", "Merging", "Queued", "Accepted", "Rebasing", "Waiting"):
+                if job["state"] not in ("Working", "Merging", "Queued", "Accepted", "Rebasing", "Waiting", "Verifying"):
                     break
             time.sleep(.05)
         self.assertEqual(job["state"], expected, job)
@@ -176,6 +208,7 @@ test ! -f ../fail
         self.wait(failed, "Failed")
         self.wait(ready, "Review")
         self.assertTrue(ready["unverified"])
+        self.assertEqual(ready["offline"], ready["commit"])
         self.assertEqual(ready["notes"], "Kernel unavailable")
         self.assertEqual(git(ready["path"], "log", "-1", "--format=%B"), "feat: ready")
         self.assertNotIn("commit", failed)

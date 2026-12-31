@@ -18,13 +18,18 @@ a fresh conversation. If Codex cannot resume a recorded session, use
 **New conversation** to keep the files and start with fresh context.
 The time limit remains 90 minutes per attempt.
 
-**Review · unverified** means the worker reports a complete implementation
-with checks prevented by missing infrastructure or confirmed pre-existing
-failures. Review the listed risks before accepting. Workers report these
-with `REVIEW_UNVERIFIED` on the first line, followed by the subject and
-verification notes. Only the subject becomes the commit message. Incomplete
-work and regressions remain blocked. Existing failed jobs need a retry to
-be reassessed.
+**Verify pending** checks previously unverified reviews and failed Compose
+evidence updates. **Verify worktree** checks one job. New conflict resolutions
+and workers reporting `REVIEW_UNVERIFIED` enter **Verifying** automatically.
+Two checks can run concurrently outside the agent slots. The queue formats
+changed Zig files, runs `zig build check` and `task compat:check`, and saves
+the result on the detached feature commit. When resolution changes the Compose
+suite, the queue builds the client and records new evidence after parity passes.
+It prefers standalone docker-compose unless WICK_COMPOSE_REFERENCE is set.
+
+**Review · offline passed** applies only to that commit. Check agent notes
+for runtime limitations and quality warnings. Verification never builds kernels
+or merges into main. Failed checks leave the worktree available for correction.
 
 1. Edit the suggested batch. Each feature gets one agent and one commit.
    The preview lists gaps on local main. The agent also sees related command
