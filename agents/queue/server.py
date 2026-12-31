@@ -312,8 +312,8 @@ class Queue:
         self.limit = 0
         self.accepted = []
         self.resolutions = []
-        self.auto_rebase = False
-        self.rebase_preference = None
+        self.rebase_disabled = self.home / "auto-rebase.disabled"
+        self.auto_rebase = not self.rebase_disabled.exists()
         self.closing = False
         self.processes = {}
         self.sha = None
@@ -439,8 +439,12 @@ class Queue:
                 threading.Thread(target=self.check_main, args=(sha,)).start()
                 return
             if action == "autoRebase":
-                self.auto_rebase = req["enabled"] is True
-                self.rebase_preference = self.auto_rebase
+                enabled = req["enabled"] is True
+                if enabled:
+                    self.rebase_disabled.unlink(missing_ok=True)
+                else:
+                    self.rebase_disabled.touch()
+                self.auto_rebase = enabled
             elif action == "cancelQueued":
                 for key in req["ids"]:
                     job = self.jobs.get(key)
@@ -455,8 +459,6 @@ class Queue:
                 effort = req.get("effort", CONFIG["effort"])
                 if model not in CONFIG["models"] or effort not in CONFIG["efforts"]:
                     raise ValueError("Choose a configured model and effort.")
-                if limit and self.rebase_preference is None:
-                    self.auto_rebase = True
                 self.limit = limit
                 used = {work_key(j["title"]) for j in self.jobs.values()
                         if j["state"] not in ("Merged", "Skipped", "Covered")}

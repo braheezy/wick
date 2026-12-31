@@ -47,9 +47,9 @@ or merges into main. Failed checks leave the worktree available for correction.
 3. Review the subject, diff and test results. Request changes in the same
    worktree or accept the commit. Approvals run in click order. You can
    withdraw a waiting approval. Leave main clean and checked out while merging.
-4. **Auto-rebase** turns on with the first batch or resume. Toggle it directly
-   to refresh pending reviews while feature starts remain paused. The setting
-   resets on server restart. Up to three idle reviews at a time replay their
+4. **Auto-rebase** defaults to on, even while feature starts are paused.
+   The queue remembers your choice across restarts and new batches.
+   Up to three idle reviews at a time replay their
    single commit onto local main in separate worktrees. The queue refreshes
    generated tables and reports. Source conflicts go to agents automatically.
    The sidebar shows the current step and target commit. A completed rebase

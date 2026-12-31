@@ -11,6 +11,17 @@ from server import Queue, feature_prompt, git, session_id, task_key, work_key, w
 
 
 class WorkerCommandTest(unittest.TestCase):
+    def test_auto_rebase_default_and_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for expected in (True, False, True):
+                queue = Queue(Path(tmp) / "repo")
+                with queue.guard:
+                    self.assertEqual(queue.limit, 0)
+                    self.assertEqual(queue.auto_rebase, expected)
+                    queue.action(dict(action="start", batch="", limit=2))
+                    self.assertEqual(queue.auto_rebase, expected)
+                    queue.action(dict(action="autoRebase", enabled=not expected))
+
     def test_evidence_recovery_requires_passing_checks(self):
         def git_result(tree, *args):
             if args[0] == "rev-parse":
