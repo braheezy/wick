@@ -1273,7 +1273,11 @@ fn registerWait(self: *Server, fd: i32, path: []const u8) !void {
     const query = if (std.mem.indexOfScalar(u8, path, '?')) |at| path[at + 1 ..] else "";
     const next_exit = std.mem.eql(u8, query, "condition=next-exit");
     var buffer: [128]u8 = undefined;
-    if (self.detached.enabled and self.state == .exited and !next_exit) {
+    // Moby v28.5.1 container/state.go conditionAlreadyMet: a created
+    // container already satisfies the default not-running condition.
+    const not_running = query.len == 0 or std.mem.eql(u8, query, "condition=not-running");
+    const created_ready = self.serving() and self.state == .created and not_running;
+    if (created_ready or (self.detached.enabled and self.state == .exited and !next_exit)) {
         const body = try std.fmt.bufPrint(&buffer, "{{\"StatusCode\":{d}}}\n", .{self.exit_code});
         return respond(fd, "200 OK", body);
     }

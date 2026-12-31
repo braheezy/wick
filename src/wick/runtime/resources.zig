@@ -319,7 +319,7 @@ fn statsOne(o: Options, name: Str) !void {
 }
 
 fn container(o: Options, names: []const Str) !void {
-    const cmd = std.meta.stringToEnum(enum { top, wait, diff, port, rename }, o.cmd) orelse return error.UnsupportedOperation;
+    const cmd = std.meta.stringToEnum(enum { top, diff, port, rename }, o.cmd) orelse return error.UnsupportedOperation;
     const action: Str = switch (cmd) {
         .diff => "changes",
         .port => "json",
@@ -327,8 +327,7 @@ fn container(o: Options, names: []const Str) !void {
         else => o.cmd,
     };
     const route = try fmt(o.a, "/containers/{s}/{s}", .{ names[0], action });
-    const value = try o.call(if (cmd == .wait or cmd == .rename) "POST" else "GET", route, "");
-    if (cmd == .wait) return o.render(u.get(value, "StatusCode") orelse return error.InvalidStatus);
+    const value = try o.call(if (cmd == .rename) "POST" else "GET", route, "");
     if (cmd != .port) return o.render(value);
     // Docker CLI v29.10.2 cli/command/container/port.go defaults to TCP.
     if (names.len > 2) return error.InvalidArguments;

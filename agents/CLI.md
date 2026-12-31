@@ -55,7 +55,7 @@ native Wick have verified the intended behavior.
 | Resource configuration | Extend CPU, memory, PID and I/O budgets and container update. Verify effective guest limits and inspection before and after update. |
 | Process and mount configuration | Cover supplementary groups, init, shared memory, tmpfs options, ulimits, security and namespace options within the managed isolation policy. Verify effective process and filesystem behavior. |
 | Container inspection and observability | Extend logs configuration, streaming stats, list and inspect rendering, event coverage and template parity. Verify output in scripts and live streams. |
-| Lifecycle targeting and cleanup | Cover multiple targets, wait order, removal and pruning filters, anonymous volume ownership and error aggregation. Verify side effects and partial failures. |
+| Lifecycle targeting and cleanup | [Multi-container lifecycle targeting](#multi-container-lifecycle-targeting) covers ordered results and partial failures. Remaining work includes parallel native mutations, multiple wait subscribers, pruning filters and broader anonymous volume ownership. Verify side effects and partial failures. |
 | Registry discovery and client configuration | Implement search and remaining context operations, test credentials, endpoint selection and global option precedence against disposable configuration. |
 | Build and image publication | Track Buildx and Bake capabilities in [BUILDER.md](BUILDER.md), including registry exports, caches and multi-platform builds. |
 
@@ -213,6 +213,44 @@ python3 -B src/wick/harness/docker_dns_options_test.py zig-out/bin/wick
 
 An optional second argument supplies a Docker archive tagged
 `python:3-alpine` instead of pulling from Docker Hub.
+
+### Multi-container lifecycle targeting
+
+Docker CLI 29.10.2 `cli/command/container/start.go`, `stop.go`,
+`restart.go`, `kill.go`, `pause.go`, `unpause.go`, `rm.go` and `wait.go`
+process multiple targets and retain failures for the final command status.
+Wick now continues after a failed target for detached start, stop, restart,
+kill, pause, unpause, remove and wait, including container aliases.
+Successful names or exit codes appear in argument order. Failed targets
+receive individual diagnostics and the command exits nonzero when any
+operation fails. Forced removal ignores missing containers; other removal
+errors remain failures. Removal also accepts surrounding slashes in names.
+
+`wait` visits every target in argument order, keeps the connection open
+until the engine responds, and prints status codes independently of the
+CLI exit status. The default wait on a created container returns zero
+immediately, following Moby v28.5.1 `container/state.go` (the
+`WaitConditionNotRunning` condition). Attached start and checkpoint
+restoration retain their single-target restriction.
+
+The native client submits lifecycle mutations sequentially to the managed
+engine. Docker's parallel mutation dispatch and additional simultaneous
+wait subscribers remain open compatibility work.
+
+```sh
+python3 -B src/wick/harness/docker_lifecycle_targets_test.py zig-out/bin/wick
+zig build-exe src/wick/command_test.zig -target aarch64-linux -O ReleaseSmall -femit-bin=/tmp/wick-command
+python3 -B src/wick/harness/docker_lifecycle_targets_test.py zig-out/bin/wick /tmp/wick-command
+```
+
+The first invocation uses a disposable Unix socket. The second also
+exercises the managed engine with an offline ARM64 image fixture.
+Both passed with Docker CLI 29.10.2 and Wick on a signed ReleaseSafe
+engine using the pinned stream kernel, two vCPUs and 2 GiB. The probes
+covered mixed missing and conflicting targets, malformed wait replies,
+forced removal, argument ordering, actual pause and resume transitions,
+restart, exit status, cancelled wait slot reuse and teardown during a live
+wait. The existing checkpoint and removal routing regressions also passed.
 
 ### Event streaming and replay
 

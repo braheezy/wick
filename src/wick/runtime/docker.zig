@@ -102,6 +102,7 @@ pub fn run(a: A, env: std.process.Environ, invocation: @import("../compat/docker
             try startDetached(a, path, invocation.args[1..], r);
         },
         .rm => try removeContainers(a, path, invocation.args[1..], r),
+        .wait => try waitContainers(a, path, list[1..], r),
         .stop, .restart, .pause, .unpause, .kill => try lifecycle(a, path, list, r),
         else => try @import("resources.zig").run(a, env, path, list, r),
     }
@@ -145,6 +146,36 @@ fn pullImages(a: A, env: std.process.Environ, args: []const [:0]const u8) !void 
     }
 }
 
+// Docker CLI v29.10.2 cli/command/container/{start,stop,restart,kill,pause,unpause,rm,wait}.go.
+// Managed requests are sequential so each target can finish its lifecycle
+// transition before the next one is admitted. Preserve the first failure
+// for the command status and report each failed target.
+const TargetFailures = struct {
+    first: ?anyerror = null,
+
+    fn record(self: *TargetFailures, name: Str, failure: anyerror, http_status: u16) void {
+        if (self.first == null) self.first = failure;
+        if (failure == error.RequestRejected) {
+            std.log.err("container {s}: HTTP {d}", .{ name, http_status });
+        } else {
+            std.log.err("container {s}: {s}", .{ name, @errorName(failure) });
+        }
+    }
+
+    fn finish(self: TargetFailures) !void {
+        if (self.first) |failure| return failure;
+    }
+};
+
+fn removeTarget(name: Str, link: bool) !Str {
+    const target = std.mem.trim(u8, name, "/");
+    if (link) {
+        var parts = std.mem.splitScalar(u8, target, '/');
+        while (parts.next()) |part| try validateName(part);
+    } else try validateName(target);
+    return target;
+}
+
 // Docker CLI v29.10.2 container/rm.go and Engine v1.52 ContainerDelete.
 fn removeContainers(a: A, path: Str, args: []const [:0]const u8, r: *client.Response) !void {
     var names: std.ArrayList([:0]const u8) = .empty;
@@ -152,13 +183,6 @@ fn removeContainers(a: A, path: Str, args: []const [:0]const u8, r: *client.Resp
     if (names.items.len == 0) return error.MissingTarget;
     const link = options.link orelse false;
     const force = options.force orelse false;
-    for (names.items) |name| {
-        if (link) {
-            const alias = std.mem.cutPrefix(u8, name, "/") orelse name;
-            var parts = std.mem.splitScalar(u8, alias, '/');
-            while (parts.next()) |part| try validateName(part);
-        } else try validateName(name);
-    }
     const base_query: Str = if (link)
         (if (force) "?force=1&link=1" else "?link=1")
     else if (force) "?force=1" else "";
@@ -167,18 +191,21 @@ fn removeContainers(a: A, path: Str, args: []const [:0]const u8, r: *client.Resp
         try fmt(a, "{s}{s}v=1", .{ base_query, if (base_query.len == 0) "?" else "&" })
     else
         base_query;
-    var rejected = false;
+    var failures: TargetFailures = .{};
     for (names.items) |name| {
-        const target = if (link) std.mem.cutPrefix(u8, name, "/") orelse name else name;
+        const target = removeTarget(name, link) catch |err| {
+            failures.record(name, err, 0);
+            continue;
+        };
         const route = try fmt(a, "/containers/{s}{s}", .{ target, query });
         _ = r.request(path, "DELETE", route, 204) catch |err| {
-            if ((!link and !volumes) or err != error.RequestRejected) return err;
-            rejected = true;
+            if (force and err == error.RequestRejected and r.status == 404) continue;
+            failures.record(name, err, r.status);
             continue;
         };
         try client.writeAll(1, try fmt(a, "{s}\n", .{name}));
     }
-    if (rejected) return error.RequestRejected;
+    try failures.finish();
 }
 
 // Docker CLI v29.10.2 container/start.go RunStart and Moby client ContainerStart.
@@ -207,17 +234,22 @@ fn startDetached(a: A, path: Str, args: []const [:0]const u8, r: *client.Respons
         // Docker passes default start options when no checkpoint is requested.
         .checkpoint_dir = if (checkpoint.len == 0) "" else options.@"checkpoint-dir" orelse "",
     });
-    for (names.items) |name| try validateName(name);
+    var failures: TargetFailures = .{};
     for (names.items) |name| {
+        validateName(name) catch |err| {
+            failures.record(name, err, 0);
+            continue;
+        };
         const route = try fmt(a, "/containers/{s}{s}", .{ name, action });
         _ = r.request(path, "POST", route, 204) catch |err| blk: {
             // ContainerStart also reports an already running container with 304.
-            if (r.status != 304) return err;
-            if (checkpoint.len != 0) return;
-            break :blk "";
+            if (err == error.RequestRejected and r.status == 304) break :blk "";
+            failures.record(name, err, r.status);
+            continue;
         };
         if (checkpoint.len == 0) try client.writeAll(1, try fmt(a, "{s}\n", .{name}));
     }
+    try failures.finish();
 }
 
 fn lifecycle(a: A, path: Str, args: []const Str, r: *client.Response) !void {
@@ -245,19 +277,54 @@ fn lifecycle(a: A, path: Str, args: []const Str, r: *client.Response) !void {
             query = try fmt(a, "?t={d}", .{try std.fmt.parseInt(u32, args[i], 10)});
             continue;
         }
-        try validateName(arg);
         try names.append(a, arg);
     }
     if (names.items.len == 0) return error.MissingTarget;
     if (signal) |value| query = try fmt(a, "{s}{c}signal={s}", .{ query, @as(u8, if (query.len == 0) '?' else '&'), value });
+    var failures: TargetFailures = .{};
     for (names.items) |name| {
+        validateName(name) catch |err| {
+            failures.record(name, err, 0);
+            continue;
+        };
         const route = try fmt(a, "/containers/{s}/{s}{s}", .{ name, args[0], query });
         _ = r.request(path, "POST", route, 204) catch |err| blk: {
-            if (!eq(u8, args[0], "stop") or r.status != 304) return err;
-            break :blk "";
+            if (err == error.RequestRejected and eq(u8, args[0], "stop") and r.status == 304)
+                break :blk "";
+            failures.record(name, err, r.status);
+            continue;
         };
         try client.writeAll(1, try fmt(a, "{s}\n", .{name}));
     }
+    try failures.finish();
+}
+
+// Docker CLI v29.10.2 cli/command/container/wait.go runWait.
+fn waitContainers(a: A, path: Str, names: []const Str, response: *client.Response) !void {
+    if (names.len == 0) return error.MissingTarget;
+    // Wait has no client-side deadline. Each response is read and closed
+    // before subscribing to the next target, preserving argument order.
+    response.receive_timeout_s = 0;
+    var failures: TargetFailures = .{};
+    for (names) |name| {
+        const code = waitContainer(a, path, name, response) catch |err| {
+            failures.record(name, err, response.status);
+            continue;
+        };
+        try client.writeAll(1, try fmt(a, "{d}\n", .{code}));
+    }
+    try failures.finish();
+}
+
+fn waitContainer(a: A, path: Str, name: Str, response: *client.Response) !i64 {
+    response.status = 0;
+    try validateName(name);
+    const route = try fmt(a, "/containers/{s}/wait", .{name});
+    const body = try response.request(path, "POST", route, 200);
+    const result = try std.json.parseFromSliceLeaky(struct { StatusCode: i64 }, a, body, .{
+        .ignore_unknown_fields = true,
+    });
+    return result.StatusCode;
 }
 
 fn listTemplate(command: schema.Command, quiet: bool, requested: ?Str) !?Str {
