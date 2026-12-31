@@ -32,6 +32,26 @@ pub fn interface(name: []const u8) linux.ifreq {
     return req;
 }
 
+// Linux v6.12.121 include/uapi/linux/sockios.h SIOCSIFNAME, before IFF_UP.
+pub fn renamePeer(old: []const u8, name: []const u8) !void {
+    try @import("interfaces.zig").check(name);
+    if (std.mem.eql(u8, old, name)) return;
+    const fd = try socket();
+    defer close(fd);
+    var req = interface(old);
+    @memcpy(req.ifru.newname[0..name.len], name);
+    if (linux.ioctl(fd, linux.SIOCSIFNAME, @intFromPtr(&req)) != 0) return error.RenameInterface;
+}
+
+pub fn setMac(name: []const u8, mac: [6]u8) !void {
+    const fd = try socket();
+    defer close(fd);
+    var req = interface(name);
+    if (linux.ioctl(fd, linux.SIOCGIFHWADDR, @intFromPtr(&req)) != 0) return error.InterfaceAddress;
+    @memcpy(req.ifru.hwaddr.data[0..6], &mac);
+    if (linux.ioctl(fd, linux.SIOCSIFHWADDR, @intFromPtr(&req)) != 0) return error.InterfaceAddress;
+}
+
 pub fn configure(mode: Mode) !void {
     try configureLink(if (mode.host()) "eth0" else "lo", if (mode.host()) link.guest else null);
 }
@@ -273,12 +293,13 @@ pub fn router() !void {
     if (linux.write(fd, "1", 1) != 1) return error.Forwarding;
 }
 
-pub fn outbound(standalone: bool, membership: u8, egress: bool, endpoint: ?@import("ipam.zig").Endpoint, slot: u16) !void {
+pub fn outbound(standalone: bool, membership: u8, egress: bool, gateway: u3, endpoint: ?@import("ipam.zig").Endpoint, slot: u16) !void {
     // RTF_REJECT keeps the other bridge and the router's relay ports
     // unreachable. The default route is installed last.
     const dns = @import("discovery.zig");
     const gw = [4]u8{ 10, if (standalone) 75 else dns.subnet(@ctz(membership)), 0, 1 };
-    // A host route reaches PID 1's DNS socket even without a wick0 interface.
+    // DNS validates the source on the first attached transport lane.
+    // Keep its host route independent of the service default gateway.
     if (!standalone and membership & 1 == 0) try addRoute(gw, dns.gateway);
     if (!egress) return;
     if (!standalone) try addRoute(null, .{ 10, 75, 0, 0 });
@@ -287,8 +308,8 @@ pub fn outbound(standalone: bool, membership: u8, egress: bool, endpoint: ?@impo
             try addRoute(null, .{ 10, dns.subnet(@intCast(lane)), 0, 0 });
     }
     try addRoute(null, link.guest);
-    if (endpoint) |ep| return @import("bridge.zig").defaultRoute(@import("ipam.zig").bytes(ep.pool.gateway), dns.addresses[slot]);
-    try addRoute(gw, null);
+    if (endpoint) |ep| return @import("bridge.zig").defaultRoute(@import("ipam.zig").bytes(ep.pool.gateway), dns.endpoint(slot, gateway));
+    try addRoute(.{ 10, if (standalone) 75 else dns.subnet(gateway), 0, 1 }, null);
 }
 
 fn addRoute(gateway: ?[4]u8, reject: ?[4]u8) !void {

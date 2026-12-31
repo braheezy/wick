@@ -68,6 +68,7 @@ preparation: ?struct {
 // Serial sessions own one base. Pool sessions borrow an entry until removal.
 prepared: @import("images/image.zig").Prepared = .{},
 base_index: u8 = 0,
+mount_pins: std.StaticBitSet(slots.base_max) = .empty,
 staged: bool = false,
 host_pid: ?[]const u8 = null,
 monitor: ?[]const u8 = null,
@@ -190,7 +191,7 @@ pub fn deinit(self: *Server) void {
     close(self.detached.control_fd);
     close(self.detached.stats.fd);
     close(self.detached.health_fd);
-    close(self.detached.wait_fd);
+    for (self.detached.waiters) |entry| close(entry.fd);
     self.volume_store.clear();
     close(self.volume_store.fd);
     if (self.replay) {
@@ -479,6 +480,7 @@ fn releaseSlot(self: *Server) void {
         self.root_saved = false;
         self.clearStage();
     }
+    self.finishDetachedWaiters(true);
     self.detached.clearMetadata();
     self.warming = false;
     self.state = .empty;
@@ -563,22 +565,46 @@ fn retains(self: *const Server, fd: i32) bool {
     if (self.preparation) |job| if (job.fd == fd) return true;
     if (self.extraction.fd == fd) return true;
     if (self.detached.logs.retains(fd)) return true;
+    for (self.detached.waiters) |entry| if (entry.fd == fd) return true;
     return self.attached == fd or self.waiting == fd or self.detached.stop_fd == fd or self.detached.control_fd == fd or
-        self.detached.health_fd == fd or self.detached.stats.fd == fd or self.detached.wait_fd == fd or
+        self.detached.health_fd == fd or self.detached.stats.fd == fd or
         self.execution.fd == fd or self.volume_store.fd == fd;
 }
 
-// Engine v1.52 HostConfig.PidMode container:<name>. Resolve by
+// Engine v1.52 HostConfig.NetworkMode and PidMode container:<name>. Resolve by
 // canonical Compose identity, then pin the full ID through start.
+pub fn ipcPeer(self: *Server, owner: ?compose.Owner, name: []const u8) !Detached.PidPeer {
+    var peer = self.namespaceTarget(owner, name) catch return error.IpcOwnerRequired;
+    const target = &self.pool.?.all()[peer.index].detached;
+    if (!target.ipc_shareable or target.namespacePeer() != null) return error.IpcOwnerRequired;
+    peer.kind = .ipc;
+    return peer;
+}
+
+pub fn networkPeer(self: *Server, owner: ?compose.Owner, name: []const u8) !Detached.PidPeer {
+    var peer = self.namespaceTarget(owner, name) catch return error.NetworkOwnerRequired;
+    const target = &self.pool.?.all()[peer.index].detached;
+    if (target.host_network or target.network_peer != null) return error.NetworkOwnerRequired;
+    peer.kind = .network;
+    return peer;
+}
+
 pub fn pidPeer(self: *Server, owner: ?compose.Owner, name: []const u8) !Detached.PidPeer {
+    return self.namespaceTarget(owner, name);
+}
+
+// Create pins identity even for compose create. startContainer requires the same live target.
+fn namespaceTarget(self: *Server, owner: ?compose.Owner, name: []const u8) !Detached.PidPeer {
     const caller = owner orelse return error.PidOwnerRequired;
     const pool = self.pool orelse return error.RequiresPair;
     for (pool.all()) |slot| {
-        if (slot.state != .running or slot.detached.restarting) continue;
+        if (slot.state != .running and slot.state != .created) continue;
+        if (slot.detached.restarting) continue;
         const d = &slot.detached;
-        if (!std.mem.eql(u8, d.name[0..d.name_len], name)) continue;
+        const pinned = std.mem.eql(u8, &slot.identity, name);
+        if (!pinned and !std.mem.eql(u8, d.name[0..d.name_len], name)) continue;
         const target = d.identity.get() orelse break;
-        if (!std.mem.eql(u8, caller.project, target.project) or target.number != 1 or
+        if (!std.mem.eql(u8, caller.project, target.project) or target.one_off_service != null or (!pinned and target.number != 1) or
             std.mem.eql(u8, caller.service, target.service) or d.pid_peer != null or d.host_pid) break;
         return .{ .index = slot.index, .id = slot.identity };
     }
@@ -621,9 +647,7 @@ fn startupResources(self: *const Server, fd: i32) !void {
     try respond(fd, "200 OK", out.buffered());
 }
 
-fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
-    var images: [compose.slots]compose.Image = undefined;
-    var digests: [compose.slots]@import("images/image.zig").Digest = undefined;
+fn snapshotImages(self: *const Server, path: []const u8, images: []compose.Image, digests: []@import("images/image.zig").Digest) !usize {
     var image_count: usize = 0;
     if (std.mem.startsWith(u8, path, compose.images_query)) {
         const store = self.image_store orelse return error.MissingStore;
@@ -633,19 +657,28 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
             const i = image_count;
             image_count += 1;
             images[i] = .{ .name = name, .digest = null };
-            digests[i] = store.resolve(name) catch |err| {
+            digests[i] = store.resolveWithAge(name, &images[i].tag_age_ns) catch |err| {
                 if (err == error.FileNotFound) continue;
                 return err;
             };
             images[i].digest = &digests[i];
         }
     } else if (!std.mem.eql(u8, path, compose.route)) return error.InvalidQuery;
+    return image_count;
+}
+
+fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
+    var images: [compose.slots]compose.Image = undefined;
+    var digests: [compose.slots]@import("images/image.zig").Digest = undefined;
+    const image_count = try self.snapshotImages(path, &images, &digests);
     var containers: [compose.slots]compose.Container = undefined;
     var count: usize = 0;
     for (self.pool.?.all()) |slot| {
         if (slot.warming or slot.state == .empty) continue;
         const d = &slot.detached;
         containers[count] = .{
+            .image = d.image[0..d.image_len],
+            .paused = d.paused,
             .id = &slot.identity,
             .name = d.name[0..d.name_len],
             .state = switch (slot.state) {
@@ -657,6 +690,9 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
             .restarting = d.restarting,
             .resumable = slot.root_saved,
             .owner = d.identity.get(),
+            .has_dependencies = d.labels.has_dependencies,
+            .optional_dependencies = d.labels.optional_dependencies,
+            .joined_project = if (d.identity.joined) d.identity.networkOwner().?.project else "",
             .external = if (d.labels.external == .service) d.labels.display.get() else null,
             .digest = if (slot.imageBase().digest) |*digest| digest else null,
             .private = d.private,
@@ -672,6 +708,7 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
     defer std.heap.page_allocator.free(buffer);
     var out = std.Io.Writer.fixed(buffer);
     try std.json.Stringify.value(compose.Snapshot{
+        .container_list = true,
         .bind_home = if (self.project) |project| project.managed_home else null,
         .runtime_secrets = self.pool.?.records[0].runtime_secrets,
         .parallelism = @min(compose.parallel_max, self.pool.?.all().len),
@@ -682,19 +719,61 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
         .publish = self.nat != null,
         .restart_policies = true,
         .service_pid = true,
+        .container_namespaces = true,
+        .container_volumes = true,
+        .image_volumes = self.volumes,
+        .service_network = true,
+        .service_ipc = true,
         .host_pid = self.pool.?.records[0].host_pid,
         .image_users = true,
         .stop_signals = true,
         .capabilities = true,
+        .named_capability_drops = true,
         .shared_project = if (self.project) |project| project.shared() else false,
         .named_networks = true,
+        .image_mounts = self.guest_progress and self.prepared.overlay,
         .eager_images = self.guest_progress and self.prepared.overlay,
         .multi_bridge = true,
         .ipv4_ipam = true,
+        .ipv4_ranges = true,
+        .multi_ipam = true,
+        .auxiliary_addresses = true,
+        .network_binding_defaults = true,
+        .network_labels = true,
+        .service_gateway = true,
         .shared_network = if (self.pool.?.bridge.shared()) self.pool.?.bridge.name() else null,
+        .log_config = true,
+        .api_socket = self.pool.?.records[0].streams,
+        .resolver_settings = true,
         .extra_hosts = true,
         .container_labels = true,
+        .project_sources = true,
+        .dependency_labels = true,
+        .optional_dependencies = true,
+        .project_images = true,
+        .container_annotations = true,
+        .task_limits = true,
+        .link_local_ips = true,
+        .network_interfaces = true,
+        .network_sysctls = true,
+        .mount_limits = true,
+        .tmpfs_targets = true,
+        .storage_size = self.prepared.overlay,
+        .process_limits = true,
+        .container_init = true,
+        .supplementary_groups = true,
+        .service_links = true,
+        .service_alias_control = true,
+        .scoped_aliases = true,
+        .internal_networks = true,
+        .attachable_networks = true,
+        .inline_configs = true,
+        .volume_subpath = true,
+        .anonymous_labels = true,
+        .volume_labels = true,
         .multiple_ports = true,
+        .port_hints = true,
+        .start_port_hints = true,
         .multiple_mounts = true,
         .monitor = self.pool.?.records[0].monitor,
         .live_paths = if (self.project) |project| !project.replica and !project.writeback else false,
@@ -711,6 +790,14 @@ fn handlePoolRequest(self: *Server, fd: i32, request: Request, path: []const u8,
         if (std.mem.eql(u8, request.path, compose.resources_query)) {
             try self.startupResources(fd);
         } else try self.snapshot(fd, request.path);
+        return true;
+    }
+    if (post and std.mem.eql(u8, path, "/commit")) {
+        @import("images/Commit.zig").start(self, fd, request) catch |err| switch (err) {
+            error.UnknownContainer => try respond(fd, "404 Not Found", "{}"),
+            error.ServiceNotRunning, error.CommitBusy => try respond(fd, "409 Conflict", "{\"message\":\"commit requires an available running container\"}"),
+            else => try respond(fd, "400 Bad Request", "{\"message\":\"invalid commit options or unsupported image change\"}"),
+        };
         return true;
     }
     if (post and std.mem.eql(u8, request.path, compose.prepare_route)) {
@@ -732,10 +819,16 @@ fn handlePoolRequest(self: *Server, fd: i32, request: Request, path: []const u8,
     return false;
 }
 
+fn archiveRequest(request: Request, path: []const u8) bool {
+    return request.upload or
+        (std.mem.eql(u8, path, "/images/get") and std.mem.eql(u8, request.method, "GET"));
+}
+
 pub fn handle(self: *Server, fd: i32, request: Request) !void {
     const path = std.mem.sliceTo(request.path, '?');
     const post = std.mem.eql(u8, request.method, "POST");
-    std.log.info("Wick {s} {s}", .{ request.method, request.path });
+    // Image changes may carry environment values. Keep the query out of logs.
+    std.log.info("Wick {s} {s}", .{ request.method, path });
     if (self.image_store) |store| {
         if (self.pool) |pool| {
             if (std.mem.eql(u8, path, "/events") and std.mem.eql(u8, request.method, "GET"))
@@ -759,9 +852,10 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             prune.run(store, request);
             return prune.complete(fd);
         }
-        if (request.upload or
-            (std.mem.eql(u8, path, "/images/get") and std.mem.eql(u8, request.method, "GET")))
+        if (archiveRequest(request, path))
             return @import("images/archive.zig").handle(store, fd, request, &self.import_cache);
+        const push = @import("images/push.zig");
+        if (push.matches(request)) return push.handle(store, fd, request, null);
         if (std.mem.startsWith(u8, path, "/images/") and !std.mem.eql(u8, path, "/images/create")) {
             return @import("images/catalog.zig").handle(self, store, fd, request) catch |err| {
                 if (err == error.FileNotFound)
@@ -1146,7 +1240,7 @@ fn handleContainer(self: *Server, fd: i32, request: Request, action: []const u8,
     }
     if (post and std.mem.eql(u8, action, "/wait")) return self.registerWait(fd, request.path);
     if ((starting and self.state == .created) or resume_root)
-        return self.startContainer(fd, resume_root, request.extract);
+        return self.startContainer(fd, resume_root, request.extract, if (starting) request.body else "");
     return unknownEndpoint(fd);
 }
 
@@ -1221,6 +1315,7 @@ pub fn reapClosedPeer(fd: *i32) void {
 }
 
 fn canAttach(self: *Server) bool {
+    if (self.detached.control >= protocol.Lifecycle.restart) return false;
     const mode = self.detached.attach.mode;
     const live_stream = self.pool != null and mode != .none and
         (mode.terminal() or !mode.input());
@@ -1258,11 +1353,14 @@ fn attachClient(self: *Server, fd: i32, request: Request) !void {
         self.detached.attach_stdout = false;
         self.detached.attach_stderr = false;
     }
-    if (self.state == .running and self.detached.attach_stdin and
-        !self.detached.attach.mode.terminal()) return error.UnsupportedQuery;
+    const live_input = self.state == .running and self.detached.attach_stdin;
+    const mode = self.detached.attach.mode;
+    if (live_input and !mode.terminal() and !mode.held()) return error.UnsupportedQuery;
+    if (live_input and self.detached.restarting) return error.UnsupportedQuery;
     const upgrade = "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/vnd.docker.";
     try send(fd, if (self.detached.tty) upgrade ++ "raw-stream\r\n\r\n" else upgrade ++ "multiplexed-stream\r\n\r\n");
     self.attached = fd;
+    if (live_input and mode.held()) self.detached.attach.wake_input = true;
 }
 
 // Engine API v1.52 ContainerWait condition=next-exit is used before a
@@ -1270,20 +1368,35 @@ fn attachClient(self: *Server, fd: i32, request: Request) !void {
 fn registerWait(self: *Server, fd: i32, path: []const u8) !void {
     const query = if (std.mem.indexOfScalar(u8, path, '?')) |at| path[at + 1 ..] else "";
     const next_exit = std.mem.eql(u8, query, "condition=next-exit");
+    const removal = std.mem.eql(u8, query, "condition=removed");
+    if (!next_exit and !removal and query.len != 0 and !std.mem.eql(u8, query, "condition=not-running"))
+        return respond(fd, "400 Bad Request", "{\"message\":\"invalid wait condition\"}");
     var buffer: [128]u8 = undefined;
-    if (self.detached.enabled and self.state == .exited and !next_exit) {
+    if (self.detached.enabled and self.state == .exited and !next_exit and !removal) {
         const body = try std.fmt.bufPrint(&buffer, "{{\"StatusCode\":{d}}}\n", .{self.exit_code});
         return respond(fd, "200 OK", body);
     }
-    // CLI 29.10 registers a next-exit waiter even for run -d.
-    // Reserve one more connection for a concurrent docker wait.
-    const slot = if (self.detached.enabled) &self.detached.wait_fd else &self.waiting;
-    reapClosedPeer(slot);
-    if (slot.* >= 0)
-        return respond(fd, "409 Conflict", "{\"message\":\"already waiting\"}");
+    const slot = self.waitSlot(removal) orelse
+        return respond(fd, "409 Conflict", "{\"message\":\"too many waiters\"}");
     try send(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" ++
         "Connection: close\r\n\r\n");
     slot.* = fd;
+}
+
+// Engine v1.52 ContainerWait. Compose run registers before start and
+// separate compose wait clients can follow the same process concurrently.
+fn waitSlot(self: *Server, removal: bool) ?*i32 {
+    if (!self.detached.enabled) {
+        reapClosedPeer(&self.waiting);
+        return if (self.waiting < 0) &self.waiting else null;
+    }
+    for (&self.detached.waiters) |*entry| {
+        reapClosedPeer(&entry.fd);
+        if (entry.fd >= 0) continue;
+        entry.removal = removal;
+        return &entry.fd;
+    }
+    return null;
 }
 
 fn reportExtraction(self: *Server, requested: bool, resume_root: bool) bool {
@@ -1297,12 +1410,12 @@ test "next-exit waiter on a stopped container observes the next code" {
     var pair: [2]i32 = undefined;
     try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
     defer close(pair[1]);
-    defer close(server.detached.wait_fd);
+    defer close(server.detached.waiters[0].fd);
     try server.registerWait(pair[0], "/containers/demo/wait?condition=next-exit");
-    try t.expectEqual(pair[0], server.detached.wait_fd);
+    try t.expectEqual(pair[0], server.detached.waiters[0].fd);
     server.exit_code = 23;
     try server.finishClients();
-    try t.expectEqual(-1, server.detached.wait_fd);
+    try t.expectEqual(-1, server.detached.waiters[0].fd);
     var bytes: [256]u8 = undefined;
     var len: usize = 0;
     while (len < bytes.len) {
@@ -1359,18 +1472,17 @@ fn stopBinds(self: *Server) void {
 // the lifecycle worker before opening ports or acknowledging the start.
 pub fn networkAdmission(self: *const Server, candidate: *const Detached, predecessor: ?*Server) !bool {
     const pool = self.pool.?;
-    const shared = pool.bridge.shared();
-    const owner = candidate.identity.get();
+    const shared = pool.bridge.shared() or pool.bridge.attachable;
+    const owner = candidate.identity.networkOwner();
     var first = pool.bridge.length == 0;
     for (pool.all()) |slot| {
         if (slot == self or slot.state == .empty or slot.state == .exited) continue;
         const other = &slot.detached;
         if (!other.private) continue;
         if (slot != predecessor) {
-            if ((other.endpoint == null) != (candidate.endpoint == null)) return error.NetworkOverlap;
-            if (candidate.endpoint) |ep| {
-                if (!std.meta.eql(ep.pool, other.endpoint.?.pool) or ep.ip == other.endpoint.?.ip) return error.NetworkOverlap;
-            }
+            if (@import("network/LinkLocal.zig").overlaps(candidate.link_local, other.link_local)) return error.DuplicateIPAddress;
+            if (@import("network/interfaces.zig").overlaps(&candidate.macs, &other.macs)) return error.DuplicateMacAddress;
+            try @import("network/ipam.zig").checkPair(candidate.endpoints, other.endpoints, candidate.identity.membership & other.identity.membership);
         }
         first = false;
         if (shared) {
@@ -1378,7 +1490,10 @@ pub fn networkAdmission(self: *const Server, candidate: *const Detached, predece
             if (!std.ascii.eqlIgnoreCase(candidate.alias[0..candidate.alias_len], other.alias[0..other.alias_len])) continue;
             if (owner == null) return error.DuplicateDNSName;
         }
-        if (!compose.compatible(owner, other.identity.get())) return error.NetworkInUse;
+        if ((candidate.identity.joined or other.identity.joined) and
+            candidate.identity.membership & other.identity.membership != 0 and
+            std.ascii.eqlIgnoreCase(candidate.alias[0..candidate.alias_len], other.alias[0..other.alias_len])) return error.DuplicateDNSName;
+        if (!compose.compatible(owner, other.identity.networkOwner())) return error.NetworkInUse;
     }
     return first;
 }
@@ -1393,11 +1508,26 @@ fn resumePortConflict(self: *const Server) bool {
     return false;
 }
 
-fn startContainer(self: *Server, fd: i32, resume_root: bool, extract: bool) !void {
-    if (self.detached.pid_peer) |peer| {
+// Wick Compose snapshot v1 start_port_hints. Preferences belong to
+// this attempt. Never change the stored HostConfig or trust a client to
+// extend a range, move a fixed mapping or select a different protocol.
+fn startBindings(self: *const Server, body: []const u8) !publish.Set {
+    var bindings = self.bindings;
+    if (body.len == 0) return bindings;
+    if (body.len > 128 or self.pool == null or self.detached.identity.get() == null) return error.InvalidPortHint;
+    const decoded = try std.json.parseFromSlice(struct { WickPortHints: publish.Hints }, std.heap.page_allocator, body, .{});
+    defer decoded.deinit();
+    try bindings.prefer(decoded.value.WickPortHints);
+    return bindings;
+}
+
+fn startContainer(self: *Server, fd: i32, resume_root: bool, extract: bool, body_data: []const u8) !void {
+    const requested = self.startBindings(body_data) catch
+        return respond(fd, "400 Bad Request", "{\"message\":\"invalid start port preference\"}");
+    if (self.detached.namespacePeer()) |peer| {
         const target = self.pool.?.all()[peer.index];
         if (target.state != .running or target.detached.restarting or !std.mem.eql(u8, &target.identity, &peer.id))
-            return respond(fd, "409 Conflict", "{\"message\":\"PID namespace owner changed\"}");
+            return respond(fd, "409 Conflict", "{\"message\":\"namespace owner changed\"}");
     }
     if (self.detached.project and self.writeback != null and self.writeback.?.initial)
         return respond(fd, "409 Conflict", "{\"message\":\"sync workspace first\"}");
@@ -1417,7 +1547,7 @@ fn startContainer(self: *Server, fd: i32, resume_root: bool, extract: bool) !voi
     const start_network = Nat != void and self.online and !self.lose_exit and
         !self.hasPublisher();
     if (Nat != void and start_network) {
-        self.bindings = self.nat.?.acquire(self.bindings, if (self.pool != null) self.index else null, self.vip_port != 0) catch {
+        self.bindings = self.nat.?.acquire(requested, if (self.pool != null) self.index else null, self.vip_port != 0) catch {
             if (resume_root)
                 return respond(fd, "409 Conflict", "{\"message\":\"network start failed\"}");
             self.markExited(125);
@@ -1636,9 +1766,36 @@ fn refreshReply(self: *Server, data: []const u8) !void {
 }
 
 fn controlReply(self: *Server, data: []const u8) !void {
-    if (self.detached.control_fd < 0 or self.detached.pending_control or data.len != 1 or
-        (data[0] != '+' and data[0] != '!')) return error.BadGuestFrame;
-    self.detached.completeControl(data[0] == '+');
+    const d = &self.detached;
+    if (d.control_fd < 0 or d.pending_control) return error.BadGuestFrame;
+    if (std.mem.cutPrefix(u8, data, "-")) |status| return self.manualExit(status);
+    if (data.len != 1 or (data[0] != '+' and data[0] != '!')) return error.BadGuestFrame;
+    if (self.pool != null and d.control >= protocol.Lifecycle.restart and data[0] == '+' and
+        (!d.manual_handoff or (self.primary().host_pid != null and d.guest_pid == 0))) return error.BadGuestFrame;
+    const started = d.manual_handoff and data[0] == '+';
+    d.completeControl(data[0] == '+');
+    if (started) {
+        self.exit_code = 0;
+        self.pool.?.events.lifecycle(self, .start);
+        self.pool.?.events.lifecycle(self, .restart);
+    }
+}
+
+// Pool v1 l -CODE is an intermediate reply, not the HTTP restart result.
+// A manual restart ends waiters for the old child but retains the slot.
+fn manualExit(self: *Server, status: []const u8) !void {
+    const d = &self.detached;
+    const pool = self.pool orelse return error.BadGuestFrame;
+    if (d.control < protocol.Lifecycle.restart or d.restarting or status.len == 0 or status.len > 3) return error.BadGuestFrame;
+    for (status) |digit| if (!std.ascii.isDigit(digit)) return error.BadGuestFrame;
+    self.exit_code = std.fmt.parseInt(u8, status, 10) catch return error.BadGuestFrame;
+    d.guest_pid = 0;
+    d.manual_handoff = true;
+    d.restarting = true;
+    try self.retireStreams();
+    self.finishDetachedWaiters(false);
+    if (self.waiting >= 0) try self.finishWait(&self.waiting);
+    pool.events.lifecycle(self, .die);
 }
 
 pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
@@ -1717,7 +1874,7 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
             'X' => {
                 const retained = std.mem.endsWith(u8, data, "R");
                 if (retained and (self.pool == null or !self.staged or self.automatic or
-                    self.detached.pid_peer != null)) return error.BadGuestFrame;
+                    self.detached.namespacePeer() != null)) return error.BadGuestFrame;
                 self.exit_code = try self.detached.exitStatus(data[0 .. data.len - @intFromBool(retained)], self.pool != null);
                 self.root_saved = retained;
             },
@@ -2047,10 +2204,16 @@ pub fn finish(self: *Server, code: u8) !void {
 fn finishClients(self: *Server) !void {
     self.detached.completeStop();
     if (self.waiting >= 0) try self.replyWait();
-    if (self.detached.wait_fd >= 0) {
-        self.waiting = self.detached.wait_fd;
-        self.detached.wait_fd = -1;
-        try self.replyWait();
+    self.finishDetachedWaiters(false);
+}
+
+fn finishDetachedWaiters(self: *Server, removing: bool) void {
+    for (&self.detached.waiters) |*entry| {
+        if (entry.fd < 0 or (entry.removal and !removing)) continue;
+        self.finishWait(&entry.fd) catch {
+            close(entry.fd);
+            entry.fd = -1;
+        };
     }
 }
 
@@ -2067,18 +2230,19 @@ fn listeners(self: *Server, data: []const u8) !void {
 fn policyChange(self: *Server, data: []const u8) !void {
     try self.detached.policyFrame(self, data);
     self.extraction.finish();
-    if (self.detached.restarting) {
-        self.control_proxy.clear();
-        if (self.detached.host_network) try self.listeners(".");
-        // Compose 5.8.1 follows ContainerLogs from the next
-        // start event. End the previous process's subscription
-        // before publishing die or it receives output twice.
-        const streams = self.detached.attach.mode != .none;
-        self.endOutput();
-        self.detached.logs.retry();
-        if (streams) self.detached.attach.mode = .detached(self.detached.open_stdin);
-    }
+    if (self.detached.restarting) try self.retireStreams();
     self.pool.?.events.policy(self);
+}
+
+fn retireStreams(self: *Server) !void {
+    self.control_proxy.clear();
+    if (self.detached.host_network) try self.listeners(".");
+    // Compose 5.8.1 follows ContainerLogs from the next start event.
+    // End the previous subscription before publishing die.
+    const next_mode = self.detached.attach.mode.afterRetry();
+    self.endOutput();
+    self.detached.logs.retry();
+    self.detached.attach.mode = next_mode;
 }
 
 fn endOutput(self: *Server) void {
@@ -2104,7 +2268,9 @@ pub fn markExited(self: *Server, code: u8) void {
     self.extraction.finish();
     self.endOutput();
     self.detached.logs.finish();
+    const already_died = self.detached.manual_handoff;
     self.detached.completeControl(false);
+    self.detached.manual_handoff = false;
     self.detached.paused = false;
     self.detached.guest_pid = 0;
     self.detached.restarting = false;
@@ -2127,18 +2293,22 @@ pub fn markExited(self: *Server, code: u8) void {
     self.connected = false;
     const running = self.state == .running;
     self.state = .exited;
-    if (running and !self.warming) {
+    if (running and !self.warming and !already_died) {
         if (self.pool) |pool| pool.events.lifecycle(self, .die);
     }
 }
 
 pub fn replyWait(self: *Server) !void {
     std.debug.assert(self.waiting >= 0 and self.state == .exited);
+    try self.finishWait(&self.waiting);
+}
+
+fn finishWait(self: *Server, fd: *i32) !void {
     var buffer: [64]u8 = undefined;
     const body = try std.fmt.bufPrint(&buffer, "{{\"StatusCode\":{d}}}\n", .{self.exit_code});
-    send(self.waiting, body) catch |err| if (self.replay) return err;
-    close(self.waiting);
-    self.waiting = -1;
+    send(fd.*, body) catch |err| if (self.replay) return err;
+    close(fd.*);
+    fd.* = -1;
 }
 
 pub fn beginJob(self: *Server) !void {
@@ -2366,6 +2536,7 @@ test "Docker CLI create accepts empty Volumes and keeps rejected requests statel
 }
 
 test {
+    _ = @import("network/resolv.zig");
     _ = @import("network/host_ports.zig");
     _ = @import("copy/Transaction.zig");
     _ = Detached;
@@ -2380,7 +2551,9 @@ test {
     _ = Writeback;
     _ = @import("workspace/checkpoint.zig");
     _ = @import("guest/rootfs.zig");
+    _ = @import("guest/top.zig");
     _ = @import("guest/isolation.zig");
+    _ = @import("guest/container_init.zig");
 }
 
 test "lost guest retires staged image even after both clients disconnect" {
@@ -2508,7 +2681,7 @@ test "mixed live grants retain the lease until the last service exits" {
     try std.testing.expectEqual(2, lease.load(.acquire));
 }
 
-test "PID joins pin one running owner in the same project" {
+test "namespace joins pin a created or running owner in the same project" {
     const t = std.testing;
     var requester = Server{ .listener = -1 };
     var pool: Pool = undefined;
@@ -2525,11 +2698,29 @@ test "PID joins pin one running owner in the same project" {
     target.identity = @splat('f');
     target.state = .running;
     const peer = try requester.pidPeer(caller, name);
+    try t.expectEqualDeep(peer, try requester.pidPeer(caller, &target.identity));
+    try t.expectError(error.PidOwnerRequired, requester.pidPeer(caller, target.identity[0..12]));
+    var replica = owner;
+    replica.number = 2;
+    target.detached.identity = try compose.Identity.init(replica, "trial-db-2");
+    try t.expectEqualDeep(peer, try requester.pidPeer(caller, &target.identity));
+    try t.expectError(error.PidOwnerRequired, requester.pidPeer(caller, name));
+    target.detached.identity = try compose.Identity.init(owner, name);
+    const network = try requester.networkPeer(caller, name);
+    try t.expect(network.kind == .network and network.index == peer.index);
+    target.state = .created;
+    _ = try requester.networkPeer(caller, name);
+    try t.expectEqualDeep(peer, try requester.pidPeer(caller, name));
+    target.state = .running;
+    target.detached.host_network = true;
+    try t.expectError(error.NetworkOwnerRequired, requester.networkPeer(caller, name));
+    target.detached.host_network = false;
     try t.expectEqual(1, peer.index);
     try t.expectEqualSlices(u8, &target.identity, &peer.id);
     try t.expectError(error.PidOwnerRequired, requester.pidPeer(null, name));
     try t.expectError(error.PidOwnerRequired, requester.pidPeer(owner, name));
     caller.project = "elsewhere";
+    try t.expectError(error.PidOwnerRequired, requester.pidPeer(caller, &target.identity));
     try t.expectError(error.PidOwnerRequired, requester.pidPeer(caller, name));
     caller.project = "trial";
     target.detached.restarting = true;
@@ -2656,4 +2847,288 @@ test "link and malformed removal requests preserve containers in every lifecycle
     });
     try t.expectEqual(pair[0], server.detached.stop_fd);
     try t.expect(server.detached.remove_on_exit);
+}
+
+test "ImageCommit routes a paused snapshot and releases the archive request" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var socket: @import("copy/Socket.zig") = .{};
+    var server = Server{
+        .listener = -1,
+        .number = '1',
+        .state = .running,
+        .automatic = true,
+        .volumes = true,
+        .streams = true,
+        .archive_socket = &socket,
+        .image_store = .{ .io = t.io, .allocator = t.allocator, .dir = tmp.dir },
+    };
+    // SAFETY: init initializes the pool and socketpair fills both descriptors.
+    var pool: Pool = undefined;
+    try pool.init(t.allocator, &server, 1);
+    defer pool.deinit(t.allocator);
+    server.detached.enabled = true;
+    try server.detached.command.save(.{ .cmd = &.{"sleep"}, .entrypoint = null });
+    defer server.detached.command.clear();
+    var sockets: [2]i32 = undefined;
+    try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &sockets));
+    defer close(sockets[1]);
+    const path = try std.fmt.allocPrint(t.allocator, "/commit?container={s}&repo=test&changes=LABEL+test%3Dyes", .{&server.identity});
+    defer t.allocator.free(path);
+    try server.handle(sockets[0], .{ .method = "POST", .path = path, .body = "" });
+    const copy = &server.volume_store.copy;
+    defer copy.clear();
+    try t.expectEqualStrings("K/\x00", copy.bytes[0..copy.size]);
+    copy.bytes[0] = '+';
+    @memset(copy.bytes[1..1025], 0);
+    copy.received = 1025;
+    try server.volume_store.reply(&server, "+");
+    try t.expect(copy.image_commit == null and copy.bytes.len == 0);
+    // SAFETY: only examine bytes received from the server socket.
+    var response: [512]u8 = undefined;
+    const count = c.read(sockets[1], &response, response.len);
+    try t.expect(count > 0);
+    try t.expect(std.mem.find(u8, response[0..@intCast(count)], "201 Created") != null);
+    _ = try server.image_store.?.resolve("test:latest");
+}
+
+test "late pipe attachments can send stdin after output-only and disconnected peers" {
+    const t = std.testing;
+    var server = Server{ .listener = -1, .number = '1', .state = .running };
+    var pool: Pool = undefined;
+    try pool.init(t.allocator, &server, 1);
+    defer pool.deinit(t.allocator);
+    const d = &server.detached;
+    d.enabled = true;
+    d.open_stdin = true;
+    d.attach.mode = d.streamMode(false);
+    defer close(server.attached);
+    var transfer: @import("engine/Attach.zig").Transfer = .{ .frame = try @import("transport/stream_wire.zig").Frame.decode("I0") };
+    for ([_]bool{ false, true, true }) |input| {
+        try t.expect(server.canAttach());
+        var pair: [2]i32 = undefined;
+        try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+        defer close(pair[1]);
+        try server.attachClient(pair[0], .{ .method = "POST", .path = if (input) "/attach?stream=1&stdin=1&stdout=1" else "/attach?stream=1&stdout=1", .body = "" });
+        try t.expectEqual(input, d.attach.wake_input);
+        d.attach.wake_input = false;
+        try t.expect(!server.canAttach());
+        try t.expectEqual(3, c.write(pair[1], "abc", 3));
+        if (input) {
+            try t.expectEqual(3, (try d.attach.exchange(&server, &transfer)).?);
+            try t.expectEqualStrings("abc", transfer.packet[8..11]);
+            transfer.input_len = 0;
+            try t.expectEqual(null, try d.attach.exchange(&server, &transfer));
+        }
+        try t.expectEqual(0, c.shutdown(pair[1], c.SHUT_WR));
+        try t.expectEqual(0, (try d.attach.exchange(&server, &transfer)).?);
+        try t.expectEqual(pair[0], server.attached);
+    }
+}
+
+test "manual restart retires old streams and waiters before acknowledging fresh pipes and PTYs" {
+    const t = std.testing;
+    const Mode = @import("transport/stream_wire.zig").Mode;
+    for ([_]Mode{ .interactive, .tty, .duplex, .output, .output_open, .logs_open, .logs }) |mode| {
+        var server = Server{ .listener = -1, .state = .running, .number = '1' };
+        var pool: Pool = undefined;
+        try pool.init(t.allocator, &server, 1);
+        defer pool.deinit(t.allocator);
+        const d = &server.detached;
+        d.enabled = true;
+        d.attach.mode = mode;
+        d.tty = mode.terminal();
+        d.open_stdin = mode.held() or mode.input();
+        if (mode != .logs) {
+            server.primary().host_pid = "host";
+            d.guest_pid = 44;
+        }
+        d.restart_count = 3;
+        var control: [2]i32 = undefined;
+        var peer: [2]i32 = undefined;
+        var wait: [2]i32 = undefined;
+        try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &control));
+        defer close(control[1]);
+        try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &peer));
+        defer close(peer[1]);
+        try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &wait));
+        defer close(wait[1]);
+        server.attached = peer[0];
+        d.waiters[0].fd = wait[0];
+        d.attach.pending = try std.heap.page_allocator.dupe(u8, "old");
+        defer d.attach.clear();
+        try t.expect(try d.handle(&server, control[0], .{ .method = "POST", .path = "/restart?t=0", .body = "" }, &server.identity, "/restart"));
+        try t.expect(d.pending_control and !server.canAttach());
+        try t.expectError(error.BadGuestFrame, server.controlReply("-143"));
+        d.pending_control = false;
+        for ([_][]const u8{ "+", "-", "--1", "-256", "-x" }) |bad| try t.expectError(error.BadGuestFrame, server.controlReply(bad));
+        try server.controlReply("-143");
+        try t.expectError(error.BadGuestFrame, server.controlReply("-143"));
+        try t.expect(d.restarting and d.control_fd == control[0] and d.guest_pid == 0);
+        try t.expectEqual(mode.afterRetry(), d.attach.mode);
+        try t.expect(d.attach.pending.len == 0 and server.attached < 0 and d.waiters[0].fd < 0);
+        var bytes: [256]u8 = undefined;
+        const n = c.recv(wait[1], &bytes, bytes.len, c.MSG_DONTWAIT);
+        try t.expect(n > 0);
+        try t.expectEqualStrings("{\"StatusCode\":143}\n", bytes[0..@intCast(n)]);
+        try t.expectEqual(0, c.recv(peer[1], &bytes, bytes.len, c.MSG_DONTWAIT));
+        try t.expectEqual(-1, c.recv(control[1], &bytes, bytes.len, c.MSG_DONTWAIT));
+        if (mode != .logs) {
+            try t.expectError(error.BadGuestFrame, server.controlReply("+"));
+            try d.pidFrame("45");
+            try t.expectError(error.BadGuestFrame, d.pidFrame("46"));
+        }
+        try server.controlReply("+");
+        try t.expect(!d.restarting and d.control_fd < 0 and d.guest_pid == @as(u32, if (mode == .logs) 0 else 45));
+        try t.expectEqual(3, d.restart_count);
+        try t.expectEqual(0, server.exit_code);
+        try t.expect(server.canAttach());
+        const size = c.recv(control[1], &bytes, bytes.len, c.MSG_DONTWAIT);
+        try t.expect(size > 0 and std.mem.startsWith(u8, bytes[0..@intCast(size)], "HTTP/1.1 204"));
+        for ([_][]const u8{ "die", "start", "restart" }, 0..) |action, i| {
+            try t.expectEqualStrings(action, pool.events.history[i].?.action);
+        }
+    }
+}
+
+test "failed manual replacement preserves removal wait and emits a single exit" {
+    const t = std.testing;
+    var server = Server{ .listener = -1, .state = .running, .number = '1' };
+    var pool: Pool = undefined;
+    try pool.init(t.allocator, &server, 1);
+    defer pool.deinit(t.allocator);
+    const d = &server.detached;
+    var control: [2]i32 = undefined;
+    var waiter: [2]i32 = undefined;
+    try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &control));
+    defer close(control[1]);
+    try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &waiter));
+    defer close(waiter[1]);
+    defer close(waiter[0]);
+    d.enabled = true;
+    d.control_fd = control[0];
+    d.control = protocol.Lifecycle.restart;
+    d.waiters[0].fd = waiter[0];
+    d.waiters[0].removal = true;
+    try server.controlReply("-137");
+    try server.controlReply("!");
+    server.markExited(125);
+    try t.expectEqual(waiter[0], d.waiters[0].fd);
+    try t.expect(!d.restarting and !d.manual_handoff);
+    try t.expectEqualStrings("die", pool.events.history[0].?.action);
+    try t.expect(pool.events.history[1] == null);
+    var response: [256]u8 = undefined;
+    const n = c.recv(control[1], &response, response.len, c.MSG_DONTWAIT);
+    try t.expect(n > 0 and std.mem.startsWith(u8, response[0..@intCast(n)], "HTTP/1.1 409"));
+}
+
+test "Compose waiters share a process and removal follows slot retirement" {
+    const t = std.testing;
+    var server = Server{ .listener = -1, .state = .running };
+    server.detached.enabled = true;
+    var clients: [8]i32 = @splat(-1);
+    defer for (clients) |fd| close(fd);
+    defer for (server.detached.waiters) |entry| close(entry.fd);
+    var bytes: [256]u8 = undefined;
+    for (&clients, 0..) |*client_fd, i| {
+        var pair: [2]i32 = undefined;
+        try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+        client_fd.* = pair[1];
+        try server.registerWait(pair[0], switch (i) {
+            0 => "/wait?condition=removed",
+            1 => "/wait?condition=next-exit",
+            else => "/wait?condition=not-running",
+        });
+        try t.expect(server.retains(pair[0]));
+        const n = c.recv(pair[1], &bytes, bytes.len, c.MSG_DONTWAIT);
+        try t.expect(n > 0 and std.mem.startsWith(u8, bytes[0..@intCast(n)], "HTTP/1.1 200"));
+    }
+    try t.expect(server.waitSlot(false) == null);
+    try server.finish(37);
+    try t.expectEqual(-1, c.recv(clients[0], &bytes, bytes.len, c.MSG_DONTWAIT));
+    for (clients[1..]) |fd| {
+        const n = c.recv(fd, &bytes, bytes.len, c.MSG_DONTWAIT);
+        try t.expect(n > 0);
+        try t.expectEqualStrings("{\"StatusCode\":37}\n", bytes[0..@intCast(n)]);
+    }
+    var late: [2]i32 = undefined;
+    try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &late));
+    defer close(late[1]);
+    try server.registerWait(late[0], "/wait?condition=removed");
+    try t.expect(server.retains(late[0]));
+    try server.removeStopped();
+    for ([_]i32{ clients[0], late[1] }) |fd| {
+        const n = c.recv(fd, &bytes, bytes.len, c.MSG_DONTWAIT);
+        try t.expect(n > 0 and std.mem.endsWith(u8, bytes[0..@intCast(n)], "{\"StatusCode\":37}\n"));
+    }
+    for (server.detached.waiters) |entry| try t.expectEqual(-1, entry.fd);
+}
+
+test "staged start preferences are bounded by the original port mapping and expire after each attempt" {
+    const t = std.testing;
+    var server = Server{ .listener = -1, .state = .created };
+    var pool: Pool = undefined;
+    try pool.init(t.allocator, &server, 1);
+    defer pool.deinit(t.allocator);
+    const body =
+        \\{"WickPortHints":[30003,0,0,0,0,0,0,0]}
+    ;
+    server.bindings.len = 1;
+    server.bindings.entries[0] = .{ .host = 0, .guest = 80, .range = .{ .first = 30000, .last = 30003 } };
+    try t.expectError(error.InvalidPortHint, server.startBindings(body));
+    const hash: [64]u8 = @splat('a');
+    server.detached.identity = try compose.Identity.init(.{ .project = "demo", .service = "web", .hash = &hash }, "demo-web-1");
+    for ([_]@TypeOf(server.state){ .created, .exited }) |state| {
+        server.state = state;
+        const attempt = try server.startBindings(body);
+        try t.expectEqual(30003, attempt.preferred[0]);
+        try t.expectEqual(0, (try server.startBindings("")).preferred[0]);
+        try t.expectEqual(0, server.bindings.preferred[0]);
+        try t.expectError(error.InvalidPortHint, server.startBindings(
+            \\{"WickPortHints":[30004,0,0,0,0,0,0,0]}
+        ));
+    }
+}
+
+test "private exposed ports survive Engine create, inspect and list without listeners" {
+    const t = std.testing;
+    var server = Server{ .listener = -1 };
+    defer server.detached.clearMetadata();
+    var pair: [2]i32 = undefined;
+    try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    defer close(pair[0]);
+    defer close(pair[1]);
+    const prefix =
+        \\{"Image":"wick-fixture:latest","HostConfig":{"NetworkMode":"none"},"ExposedPorts":
+    ;
+    var bytes: [8192]u8 = undefined;
+    inline for (.{ "{\"0/tcp\":{}}", "{\"53/udp\":1}", "{\"65536/tcp\":{}}", "{\"80/tcp/udp\":{}}" }) |invalid| {
+        try server.handle(pair[0], .{ .method = "POST", .path = "/containers/create", .body = prefix ++ invalid ++ "}" });
+        const n = c.recv(pair[1], &bytes, bytes.len, c.MSG_DONTWAIT);
+        try t.expect(n > 0 and std.mem.startsWith(u8, bytes[0..@intCast(n)], "HTTP/1.1 400"));
+        try t.expectEqual(.empty, server.state);
+    }
+    try server.handle(pair[0], .{ .method = "POST", .path = "/containers/create", .body = prefix ++ "{\"53/udp\":{},\"53/tcp\":{}}}" });
+    try t.expect(c.recv(pair[1], &bytes, bytes.len, c.MSG_DONTWAIT) > 0);
+    try t.expectEqual(.created, server.state);
+    try t.expectEqual(0, server.bindings.len);
+    server.state = .running;
+    server.detached.enabled = true;
+    try server.detached.inspect(&server, pair[0], &server.identity, null);
+    const count = c.recv(pair[1], &bytes, bytes.len, c.MSG_DONTWAIT);
+    try t.expect(count > 0);
+    const response = bytes[0..@intCast(count)];
+    try t.expect(std.mem.find(u8, response, "\"ExposedPorts\":{\"53/tcp\":{},\"53/udp\":{}}") != null);
+    try t.expect(std.mem.find(u8, response, "\"Ports\":{\"53/tcp\":null,\"53/udp\":null}") != null);
+    var writer = std.Io.Writer.fixed(&bytes);
+    try server.detached.writeEntry(&server, &writer);
+    const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, writer.buffered(), .{});
+    defer parsed.deinit();
+    const ports = parsed.value.object.get("Ports").?.array.items;
+    try t.expectEqual(2, ports.len);
+    for (ports) |item| {
+        try t.expectEqual(53, item.object.get("PrivatePort").?.integer);
+        try t.expectEqual(0, item.object.get("PublicPort").?.integer);
+    }
 }

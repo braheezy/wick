@@ -13,6 +13,7 @@ buffer: ?*wire.Buffer = null,
 pos: usize = 0,
 end: usize = 0,
 input_eof: bool = false,
+input_rearmed: bool = false,
 read_misses: u8 = 0,
 write_misses: u8 = 0,
 last_read: std.Io.Timestamp = .zero,
@@ -95,6 +96,15 @@ pub fn deinit(self: *Channel, launched: bool) void {
     self.* = .{};
 }
 
+// PIPE v1 I wakes a parked writer only while a client wants stdin.
+// A second wake may cross the previous subscriber's final transfer.
+pub fn wakeInput(self: *Channel) !void {
+    if (!self.mode.held() or self.writer < 0) return;
+    if (self.buffer == null) self.buffer = try std.heap.page_allocator.create(wire.Buffer);
+    self.input_rearmed = true;
+    self.read_misses = 0;
+}
+
 fn eof(self: *Channel) void {
     if (self.buffer) |buffer| std.heap.page_allocator.destroy(buffer);
     self.buffer = null;
@@ -156,6 +166,7 @@ pub fn inputStep(self: *Channel, pool: anytype, id: u16, writable: bool, comptim
     const buffer = self.buffer orelse return;
     if (self.pos == self.end) {
         if (delay(self.last_read, backoff(self.read_misses)) > 0) return;
+        self.input_rearmed = false;
         const n = try pool.transfer(id, kind, 0) orelse {
             self.last_read = now();
             self.read_misses +|= 1;
@@ -163,6 +174,13 @@ pub fn inputStep(self: *Channel, pool: anytype, id: u16, writable: bool, comptim
         };
         self.read_misses = 0;
         if (n == 0) {
+            if (self.mode.held()) {
+                if (!self.input_rearmed) {
+                    std.heap.page_allocator.destroy(buffer);
+                    self.buffer = null;
+                }
+                return;
+            }
             if (!self.mode.terminal()) return self.eof();
             // A PTY has no half-close. Deliver the canonical EOF character.
             buffer[0] = 4;

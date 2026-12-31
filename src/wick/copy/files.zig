@@ -10,6 +10,11 @@ const ownership = @import("ownership.zig");
 pub fn perform(io: Io, bytes: []u8, n: usize) !usize {
     if (n < 3) return error.BadRequest;
     const verb = bytes[0];
+    if (verb == 'E') {
+        if (!std.mem.eql(u8, bytes[0..n], "E/\x00")) return error.BadRequest;
+        bytes[0] = '+';
+        return 1 + try exportRoot(io, .cwd(), bytes[1..]);
+    }
     const end = std.mem.findScalar(u8, bytes[1..n], 0) orelse return error.BadRequest;
     if (end > wire.path_max) return error.BadPath;
     var buf: [wire.path_max]u8 = undefined;
@@ -25,22 +30,26 @@ pub fn perform(io: Io, bytes: []u8, n: usize) !usize {
     const parent = try root.walkParent(io, .cwd(), path, false);
     defer parent.close(io);
     const leaf = if (std.mem.indexOfScalar(u8, path, '/') != null) std.fs.path.basename(path) else path;
-    if (verb == 'D') {
-        // Watch only unlinks known files. Never remove a directory or follow a link.
+    if (verb == 'D' or verb == 'R') {
+        // Never recurse into guest-created contents or follow links.
         if (std.mem.eql(u8, path, ".") or n != end + 2) return error.BadPath;
-        if ((try parent.statFile(io, leaf, .{ .follow_symlinks = false })).kind != .file) {
-            return error.UnsupportedType;
+        const kind = (try parent.statFile(io, leaf, .{ .follow_symlinks = false })).kind;
+        if (verb == 'R') {
+            if (kind != .directory) return error.UnsupportedType;
+            parent.deleteDir(io, leaf) catch |err| if (err != error.DirNotEmpty) return err;
+        } else {
+            if (kind != .file) return error.UnsupportedType;
+            try parent.deleteFile(io, leaf);
         }
-        try parent.deleteFile(io, leaf);
         bytes[0] = '+';
         return 1;
     }
-    if (verb == 'P' or verb == 'A') {
+    if (verb == 'P' or verb == 'A' or verb == 'W') {
         const dir = try parent.openDir(io, leaf, .{ .follow_symlinks = false });
         defer dir.close(io);
         const input = bytes[end + 2 .. n];
-        try extract(io, dir, input, false, verb == 'A');
-        try extract(io, dir, input, true, verb == 'A');
+        try unpack(io, dir, input, false, verb == 'A', null, verb == 'W');
+        try unpack(io, dir, input, true, verb == 'A', null, verb == 'W');
         bytes[0] = '+';
         return 1;
     }
@@ -141,7 +150,19 @@ fn resolveReadPath(
     return output[0..used];
 }
 
+fn exportRoot(io: Io, root_dir: Io.Dir, bytes: []u8) !usize {
+    var out = Io.Writer.fixed(bytes);
+    var archive = Archive{ .writer = .{ .underlying_writer = &out }, .exporting = true };
+    const dir = try root_dir.openDir(io, ".", .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| try archive.add(io, dir, entry.name, entry.name, 0);
+    try archive.writer.finishPedantically();
+    return out.buffered().len;
+}
+
 pub const Archive = struct {
+    exporting: bool = false,
     writer: std.tar.Writer,
     count: usize = 0,
     pub fn add(self: *Archive, io: Io, parent: Io.Dir, name: Str, path: Str, depth: usize) anyerror!void {
@@ -173,6 +194,13 @@ pub const Archive = struct {
                     try self.add(io, dir, entry.name, next, depth + 1);
                 }
             },
+            .sym_link => {
+                if (!self.exporting) return error.UnsupportedType;
+                var link: [wire.path_max + 1]u8 = undefined;
+                const len = try parent.readLink(io, name, &link);
+                if (len > wire.path_max) return error.UnsupportedLinkTarget;
+                try self.writer.writeLink(path, link[0..len], opts);
+            },
             else => return error.UnsupportedType,
         }
     }
@@ -191,6 +219,32 @@ pub fn extractRebased(
     write: bool,
     preserve_owner: bool,
     rebase: ?Rebase,
+) !void {
+    return unpack(io, dest, input, write, preserve_owner, rebase, false);
+}
+
+// POSIX.1-2017 pax ustar header, mtime at byte 136. Watch sends
+// whole seconds in the fixed octal field, including epoch zero.
+fn watchTime(header: *const [512]u8) !Io.File.SetTimestamp {
+    comptime std.debug.assert(@offsetOf(std.tar.Writer.Header, "mtime") == 136);
+    const digits = std.mem.trim(u8, header[136..148], " \x00");
+    if (digits.len == 0 or digits.len > 11) return error.InvalidTar;
+    var seconds: i96 = 0;
+    for (digits) |digit| {
+        if (digit < '0' or digit > '7') return error.InvalidTar;
+        seconds = seconds * 8 + (digit - '0');
+    }
+    return .{ .new = .{ .nanoseconds = seconds * std.time.ns_per_s } };
+}
+
+fn unpack(
+    io: Io,
+    dest: Io.Dir,
+    input: Str,
+    write: bool,
+    preserve_owner: bool,
+    rebase: ?Rebase,
+    watch: bool,
 ) !void {
     if (input.len < 1024 or input.len % 512 != 0) return error.InvalidTar;
     var reader = Io.Reader.fixed(input);
@@ -214,6 +268,7 @@ pub fn extractRebased(
             input[entry_offset .. payload_offset - 512],
             &it.header_buffer,
         ) else null;
+        const mtime = if (watch) try watchTime(&it.header_buffer) else .unchanged;
         entry_offset = payload_offset + padded;
         if (item.kind == .directory and std.mem.eql(u8, path, ".")) continue;
         try root.safe(path);
@@ -232,8 +287,13 @@ pub fn extractRebased(
         const perms = Io.File.Permissions.fromMode(@intCast(item.mode & 0o777));
         if (item.kind == .directory) {
             dir.createDir(io, leaf, perms) catch |err| if (err != error.PathAlreadyExists) return err;
-            const sub = try dir.openDir(io, leaf, .{ .follow_symlinks = false });
+            // Linux O_PATH descriptors cannot be used with fchmod.
+            const sub = try dir.openDir(io, leaf, .{ .follow_symlinks = false, .iterate = watch });
             defer sub.close(io);
+            if (watch) {
+                try sub.setTimestamps(io, ".", .{ .modify_timestamp = mtime });
+                try sub.setPermissions(io, perms);
+            }
             if (ids) |owner| try ownership.apply(sub.handle, owner);
             continue;
         }
@@ -242,6 +302,10 @@ pub fn extractRebased(
         var writer = file.file.writer(io, &.{});
         try it.streamRemaining(item, &writer.interface);
         try writer.interface.flush();
+        if (watch) {
+            try file.file.setTimestamps(io, .{ .modify_timestamp = mtime });
+            try file.file.setPermissions(io, perms);
+        }
         if (ids) |owner| try ownership.apply(file.file.handle, owner);
         try file.replace(io);
     }
@@ -297,4 +361,135 @@ test "archive read links resolve within the root and reject cycles" {
     );
     try testing.expectError(error.TooManyLinks, resolveReadPath(io, tmp.dir, "cycle", &buffer, true));
     try testing.expectError(error.FileNotFound, resolveReadPath(io, tmp.dir, "dangling", &buffer, true));
+}
+
+test "container export archives root children and preserves dangling links" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(t.io, "etc", .default_dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "etc/test", .data = "hello" });
+    try tmp.dir.symLink(t.io, "/missing", "link", .{});
+    var bytes: [8192]u8 = undefined;
+    const size = try exportRoot(t.io, tmp.dir, &bytes);
+    try t.expect(size % 512 == 0);
+    var input = Io.Reader.fixed(bytes[0..size]);
+    var names: [128]u8 = undefined;
+    var links: [128]u8 = undefined;
+    var it = std.tar.Iterator.init(&input, .{ .file_name_buffer = &names, .link_name_buffer = &links });
+    var seen: u8 = 0;
+    while (try it.next()) |item| {
+        switch (item.kind) {
+            .file => {
+                try t.expectEqualStrings("etc/test", item.name);
+                try t.expectEqual(5, item.size);
+                seen |= 1;
+            },
+            .directory => seen |= 2,
+            .sym_link => {
+                try t.expectEqualStrings("link", item.name);
+                try t.expectEqualStrings("/missing", item.link_name);
+                seen |= 4;
+            },
+        }
+    }
+    try t.expectEqual(7, seen);
+    try t.expectError(error.WriteFailed, exportRoot(t.io, tmp.dir, bytes[0..64]));
+}
+
+test "watch applies directory modes after implicit parent creation" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [4096]u8 = undefined;
+    var writer = Io.Writer.fixed(&buffer);
+    var archive = std.tar.Writer{ .underlying_writer = &writer };
+    try archive.writeDir("parent/empty", .{ .mode = 0o40751 });
+    try archive.writeFileBytes("parent/data", "abc", .{ .mtime = 1700000000 });
+    try archive.writeDir("parent", .{ .mode = 0o40710, .mtime = 1600000000 });
+    try archive.finishPedantically();
+    for ([_]bool{ false, true }) |write| {
+        try unpack(io, tmp.dir, writer.buffered(), write, false, null, true);
+    }
+    const parent = try tmp.dir.statFile(io, "parent", .{});
+    const child = try tmp.dir.statFile(io, "parent/empty", .{});
+    const data = try tmp.dir.statFile(io, "parent/data", .{});
+    try std.testing.expectEqual(1700000000, data.mtime.toSeconds());
+    try std.testing.expectEqual(1600000000, parent.mtime.toSeconds());
+    try std.testing.expectEqual(0, child.mtime.toSeconds());
+    try std.testing.expect(parent.permissions.toMode() & 0o777 == 0o710);
+    try std.testing.expect(child.permissions.toMode() & 0o777 == 0o751);
+}
+
+test "watch rejects malformed ustar timestamps before extraction" {
+    var header: [512]u8 = @splat(0);
+    try std.testing.expectError(error.InvalidTar, watchTime(&header));
+    @memcpy(header[136..148], "000000000008");
+    try std.testing.expectError(error.InvalidTar, watchTime(&header));
+    header[147] = 0;
+    header[142] = '_';
+    try std.testing.expectError(error.InvalidTar, watchTime(&header));
+}
+
+pub fn installStream(io: Io, dest: Io.Dir, source: Io.File, first: Str) !void {
+    if (first.len < 3 or first[0] != 'S') return error.BadWatchStream;
+    const end = std.mem.findScalar(u8, first, 0) orelse return error.BadWatchStream;
+    if (end > wire.path_max + 1 or first.len < end + 1 + wire.watch_header) return error.BadWatchStream;
+    const path = std.mem.trimStart(u8, first[1..end], "/");
+    try root.safe(path);
+    const header = first[end + 1 ..][0..wire.watch_header];
+    const length = (try source.stat(io)).size;
+    if (length < end + 1) return error.BadWatchStream;
+    try wire.validateWatch(header, length - end - 1);
+    const parent = try root.walkParent(io, dest, path, true);
+    defer parent.close(io);
+    var output = try parent.createFileAtomic(io, std.fs.path.basename(path), .{
+        .permissions = .fromMode(0o600),
+        .replace = true,
+    });
+    defer output.deinit(io);
+    var buffer: [65536]u8 = undefined;
+    var offset = end + 1 + wire.watch_header;
+    while (offset < length) {
+        const part = buffer[0..@min(buffer.len, length - offset)];
+        if (try source.readPositionalAll(io, part, offset) != part.len) return error.ShortArchive;
+        try output.file.writeStreamingAll(io, part);
+        offset += part.len;
+    }
+    const seconds: i96 = std.mem.readInt(u64, header[8..16], .little);
+    try output.file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = seconds * std.time.ns_per_s } } });
+    try output.file.setPermissions(io, .fromMode(@intCast(std.mem.readInt(u32, header[16..20], .little))));
+    try output.replace(io);
+}
+
+test "watch stream replaces a file beyond archive capacity only after complete upload" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "data", .data = "before" });
+    const source = try tmp.dir.createFile(io, "stage", .{ .read = true });
+    defer source.close(io);
+    const path = "Sdata\x00";
+    var first: [path.len + wire.watch_header]u8 = @splat(0);
+    @memcpy(first[0..path.len], path);
+    const header = first[path.len..];
+    const size = wire.limit + 4;
+    std.mem.writeInt(u64, header[0..8], size, .little);
+    std.mem.writeInt(u64, header[8..16], 1700000000, .little);
+    std.mem.writeInt(u32, header[16..20], 0o751, .little);
+    try source.writePositionalAll(io, &first, 0);
+    try t.expectError(error.BadWatchStream, installStream(io, tmp.dir, source, &first));
+    var buf: [16]u8 = undefined;
+    try t.expectEqualStrings("before", try tmp.dir.readFile(io, "data", &buf));
+    try source.writePositionalAll(io, "tail", first.len + wire.limit);
+    try installStream(io, tmp.dir, source, &first);
+    const result = try tmp.dir.openFile(io, "data", .{});
+    defer result.close(io);
+    const stat = try result.stat(io);
+    try t.expectEqual(size, stat.size);
+    try t.expectEqual(1700000000, stat.mtime.toSeconds());
+    try t.expect(stat.permissions.toMode() & 0o777 == 0o751);
+    try t.expectEqual(4, try result.readPositionalAll(io, &buf, wire.limit));
+    try t.expectEqualStrings("tail", buf[0..4]);
 }

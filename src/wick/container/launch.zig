@@ -71,14 +71,23 @@ const health = @import("health.zig");
 pub const Settings = struct {
     image_init: bool = false,
     cap_add: u32 = 0,
+    cap_drop: u32 = 0,
+    ulimits: []const @import("ProcessLimits.zig").Rule = &.{},
+    umask: ?u9 = null,
+    container_init: bool = false,
+    sysctls: ?std.json.Value = null,
+    group_add: []const Str = &.{},
     prepare_only: bool = false,
     retain_root: bool = false,
     monitor: ?@import("../monitor/api.zig").Row = null,
     policy: @import("restart.zig") = .{},
     user: Str = "",
     hostname: Str = "",
+    domainname: Str = "",
+    resolver: @import("../network/resolv.zig").Config = .{},
     membership: u8 = 1,
-    endpoint: ?@import("../network/ipam.zig").Endpoint = null,
+    gateway_lane: ?u3 = null,
+    endpoints: @import("../network/ipam.zig").Endpoints = @splat(null),
     container_alias: Str = "",
     extra_hosts: []const Str = &.{},
     egress: bool = false,
@@ -86,7 +95,13 @@ pub const Settings = struct {
     vip_port: u16 = 0,
     probe: ?health.Config = null,
     read_only_root: bool = false,
+    link_local: ?@import("../network/LinkLocal.zig") = null,
+    mac_addresses: []const []const u8 = &.{},
+    interfaces: []const []const u8 = &.{},
+    bridge_output: bool = false,
+    config_files: []const @import("ConfigFile.zig") = &.{},
     private_tmp: bool = false,
+    mount_limits: @import("MountLimits.zig") = .{},
     base: ?Base = null,
     service_name: Str = "",
     limits: Limits = .{},
@@ -98,6 +113,8 @@ pub const Settings = struct {
     mounts: []const @import("mount.zig").Named = &.{},
 };
 pub const Defaults = struct {
+    Labels: ?std.json.Value = null,
+    ExposedPorts: ?std.json.Value = null,
     StopSignal: ?Str = null,
     Healthcheck: ?health.Config = null,
     Entrypoint: ?[]const Str = null,
@@ -112,14 +129,23 @@ pub const Overrides = struct {
     startup: ?*?*@import("runtime_secrets.zig").Packet = null,
     allow_image_init: bool = false,
     cap_add: u32 = 0,
+    cap_drop: u32 = 0,
+    ulimits: []const @import("ProcessLimits.zig").Rule = &.{},
+    umask: ?u9 = null,
+    container_init: bool = false,
+    sysctls: ?std.json.Value = null,
+    group_add: []const Str = &.{},
     prepare_only: bool = false,
     retain_root: bool = false,
     monitor: ?@import("../monitor/api.zig").Row = null,
     policy: @import("restart.zig") = .{},
     user: Str = "",
     hostname: Str = "",
+    domainname: Str = "",
+    resolver: @import("../network/resolv.zig").Config = .{},
     membership: u8 = 1,
-    endpoint: ?@import("../network/ipam.zig").Endpoint = null,
+    gateway_lane: ?u3 = null,
+    endpoints: @import("../network/ipam.zig").Endpoints = @splat(null),
     container_alias: Str = "",
     extra_hosts: []const Str = &.{},
     egress: bool = false,
@@ -127,6 +153,8 @@ pub const Overrides = struct {
     vip_port: u16 = 0,
     probe: ?health.Config = null,
     stored_command: ?*Command = null,
+    stored_labels: ?@import("labels.zig").Create = null,
+    stored_exposed: ?*@import("../network/Exposed.zig") = null,
     stored_environment: ?*Environment = null,
     shared_pid: bool = false,
     stop_signal: Str = "",
@@ -134,7 +162,13 @@ pub const Overrides = struct {
     stored_user: ?*@import("identity.zig").Stored = null,
     resolved: ?*health.Stored = null,
     read_only_root: bool = false,
+    link_local: ?@import("../network/LinkLocal.zig") = null,
+    mac_addresses: []const []const u8 = &.{},
+    interfaces: []const []const u8 = &.{},
+    bridge_output: bool = false,
+    config_files: []const @import("ConfigFile.zig") = &.{},
     private_tmp: bool = false,
+    mount_limits: @import("MountLimits.zig") = .{},
     cmd: []const Str,
     env: []const Str = &.{},
     tty: bool = false,
@@ -206,22 +240,30 @@ pub const Builder = struct {
         // Moby v28.5.1 daemon/commit.go merge. Preserve the configured
         // working directory for inspect; the launch fallback is "/" only.
         const cwd = if (self.cwd.len > 0) self.cwd else defaults.WorkingDir;
-        const probe = if (override.resolved != null)
-            try health.Config.resolve(defaults.Healthcheck, override.probe)
+        const probe = if (override.resolved) |stored|
+            try stored.resolve(defaults.Healthcheck, override.probe)
         else
             null;
-        if (probe) |cfg| override.resolved.?.save(cfg);
         const settings = Settings{
             .image_init = image_init,
             .cap_add = override.cap_add,
+            .cap_drop = override.cap_drop,
+            .ulimits = override.ulimits,
+            .umask = override.umask,
+            .container_init = override.container_init,
+            .sysctls = override.sysctls,
+            .group_add = override.group_add,
             .prepare_only = override.prepare_only,
             .retain_root = override.retain_root,
             .monitor = override.monitor,
             .policy = override.policy,
             .user = user,
             .hostname = override.hostname,
+            .domainname = override.domainname,
+            .resolver = override.resolver,
             .membership = override.membership,
-            .endpoint = override.endpoint,
+            .gateway_lane = override.gateway_lane,
+            .endpoints = override.endpoints,
             .container_alias = override.container_alias,
             .extra_hosts = override.extra_hosts,
             .bindings = override.bindings,
@@ -229,7 +271,13 @@ pub const Builder = struct {
             .vip_port = override.vip_port,
             .probe = probe,
             .read_only_root = override.read_only_root,
+            .link_local = override.link_local,
+            .mac_addresses = override.mac_addresses,
+            .interfaces = override.interfaces,
+            .config_files = override.config_files,
+            .bridge_output = override.bridge_output,
             .private_tmp = override.private_tmp,
+            .mount_limits = try override.mount_limits.forGuest(),
             .base = self.base,
             .service_name = self.service_name,
             .argv = argv[0..count],
@@ -261,6 +309,8 @@ pub const Builder = struct {
         if (override.stored_command) |command| {
             try command.save(.{ .entrypoint = entrypoint, .cmd = cmd, .working_dir = cwd });
         }
+        if (override.stored_labels) |labels| try labels.inherit(defaults.Labels);
+        if (override.stored_exposed) |ports| try ports.inherit(defaults.ExposedPorts);
         if (override.stored_environment) |environment| try environment.save(env);
     }
 
@@ -497,6 +547,15 @@ test "inspect metadata captures resolved defaults, environment, directory and en
     defer command.clear();
     var environment: Environment = .{};
     defer environment.clear();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const identity = @import("../compose/wire.zig").Identity{};
+    var saved_labels = @import("labels.zig").Stored{};
+    defer saved_labels.clear();
+    const Exposed = @import("../network/Exposed.zig");
+    var exposed = try Exposed.parse(try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(),
+        \\{"53/tcp":{},"8080/tcp":{}}
+    , .{}), &.{});
     // No layers or VM are needed to exercise the same launch serialization.
     var builder: Builder = .{
         .io = t.io,
@@ -505,11 +564,25 @@ test "inspect metadata captures resolved defaults, environment, directory and en
         .overrides = .{
             .cmd = &.{},
             .env = &.{ "REMOVE", "EMPTY=", "A=override" },
+            .ulimits = &.{.{ .Name = .nofile, .Soft = 4096, .Hard = 8192 }},
+            .umask = 0,
+            .private_tmp = true,
+            .mount_limits = .{ .upper = (32 << 20) - 1, .shm = (8 << 20) - 1, .tmp = (4 << 20) - 1, .mode = 0o700 },
+            .container_init = true,
+            .group_add = &.{ "staff", "1000" },
             .stored_command = &command,
             .stored_environment = &environment,
+            .stored_exposed = &exposed,
+            .stored_labels = .{ .destination = &saved_labels, .identity = &identity },
         },
     };
     const defaults: Defaults = .{
+        .Labels = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(),
+            \\{"version":"1.0","com.docker.compose.project":"spoofed"}
+        , .{}),
+        .ExposedPorts = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(),
+            \\{"53/udp":{},"53":{},"80":{}}
+        , .{}),
         .Entrypoint = &.{ "sh", "-c" },
         .Cmd = &.{"echo default"},
         .Env = &.{ "A=image", "REMOVE=image", "EMPTY=image", "KEEP=default" },
@@ -517,6 +590,13 @@ test "inspect metadata captures resolved defaults, environment, directory and en
     };
     var buffer: [Command.count_max]Str = undefined;
     try builder.start(defaults, 0);
+    try t.expectEqualStrings(
+        \\{"version":"1.0"}
+    , saved_labels.json);
+    const keys = try std.json.Stringify.valueAlloc(arena.allocator(), exposed, .{});
+    try t.expectEqualStrings(
+        \\{"53/tcp":{},"53/udp":{},"80/tcp":{},"8080/tcp":{}}
+    , keys);
     const inherited = command.parts(command.argv(&buffer));
     try t.expectEqualStrings("sh", inherited.entrypoint.?[0]);
     try t.expectEqualStrings("echo default", inherited.cmd.?[0]);
@@ -525,6 +605,20 @@ test "inspect metadata captures resolved defaults, environment, directory and en
     const settings = try std.json.parseFromSlice(Settings, t.allocator, record.bytes[settings_offset..record.len], .{});
     defer settings.deinit();
     try t.expectEqualStrings(inherited.working_dir, settings.value.cwd);
+    try t.expectEqual(0, settings.value.umask.?);
+    try t.expect(settings.value.private_tmp);
+    try t.expectEqual((8 << 20) - 1, builder.overrides.mount_limits.shm);
+    try t.expectEqual(8 << 20, settings.value.mount_limits.shm);
+    try t.expectEqual(32 << 20, settings.value.mount_limits.upper.?);
+    try t.expectEqual(4 << 20, settings.value.mount_limits.tmp);
+    try t.expectEqual(0o700, settings.value.mount_limits.mode);
+    try settings.value.mount_limits.validate();
+    try t.expect(settings.value.container_init);
+    try t.expectEqualStrings("staff", settings.value.group_add[0]);
+    try t.expectEqual(1, settings.value.ulimits.len);
+    try t.expectEqual(.nofile, settings.value.ulimits[0].Name);
+    try t.expectEqual(4096, settings.value.ulimits[0].Soft);
+    try t.expectEqual(8192, settings.value.ulimits[0].Hard);
     try t.expect(settings.value.image_workdir);
     const encoded_env = try std.json.Stringify.valueAlloc(t.allocator, settings.value.env, .{});
     defer t.allocator.free(encoded_env);

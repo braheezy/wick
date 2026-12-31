@@ -61,7 +61,7 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as home:
         return result.stdout.strip()
 
     for flags in (("-P", "-p", f"{tcp_port}:5000"), ("--publish", f"{tcp_port}:5000", "--service-ports"),
-                  ("-p", "80"), ("-p", "0:80"), ("-p", "80-81:90-91"),
+                  ("-p", "0"), ("-p", "80:80-81"), ("-p", "81-80:90-91"),
                   ("-p", "192.0.2.1:18080:80"), ("-p", "18080:80/sctp"),
                   ("-p", "18080:65536"), ("-p", "18080:80") * 9):
         run(*one_off, *flags, "app", "true", fail=True, timeout=10)
@@ -147,6 +147,36 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as home:
         closed(service_port)
         closed(dep_port)
         assert not run("ps", "-aq")
+
+        # Each replica gets separate listeners. Reconciliation uses requests,
+        # so assigned ports and IDs remain stable across a second up.
+        service = dict(image=image, command=["python", "-c", server], scale=2,
+                       ports=["127.0.0.1::5000", "127.0.0.1:41100-41163:5000/udp"])
+        (root / "compose.yaml").write_text(json.dumps({"services": {"app": service}}))
+        run(*stack, "up", "-d")
+        ids = run(*stack, "ps", "-q", "app")
+        assert len(ids.splitlines()) == 2, ids
+        endpoints = []
+        for index in (1, 2):
+            tcp = run(*stack, "port", "--index", str(index), "app", "5000")
+            udp = run(*stack, "port", "--index", str(index), "--protocol", "udp", "app", "5000")
+            assert tcp.startswith("127.0.0.1:") and udp.startswith("127.0.0.1:")
+            a, b = int(tcp.split(":")[1]), int(udp.split(":")[1])
+            assert a > 0 and 41100 <= b <= 41163
+            fetch(a)
+            udp_echo(b)
+            endpoints.append((a, b))
+        assert all(x != y for x, y in zip(*endpoints))
+        run(*stack, "up", "-d")
+        assert run(*stack, "ps", "-q", "app") == ids
+        for a, b in endpoints:
+            fetch(a)
+            udp_echo(b)
+        run(*stack, "down", "-t", "0")
+        for a, b in endpoints:
+            closed(a)
+            with socket.socket(type=socket.SOCK_DGRAM) as free:
+                free.bind(("127.0.0.1", b))
     finally:
         if child is not None:
             if child.poll() is None:

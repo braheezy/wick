@@ -15,7 +15,7 @@ fn text(value: Value) !Str {
     return value.string;
 }
 
-fn identifier(name: Str) !void {
+pub fn identifier(name: Str) !void {
     if (name.len == 0 or name.len > 256 or std.mem.eql(u8, name, ".") or
         std.mem.eql(u8, name, "..")) return error.InvalidSecretId;
     for (name) |byte| {
@@ -29,18 +29,18 @@ fn secretId(grant: Map) Str {
     return (grant.get("target") orelse grant.get("source").?).string;
 }
 
-pub fn grants(arena: Allocator, value: Value) !void {
-    return normalizeGrants(arena, value, false);
+pub fn grants(arena: Allocator, value: Value, strict: bool) !void {
+    return normalizeGrants(arena, value, false, strict);
 }
 
 // compose-spec 2109aa20513b6aa60c40c994b7b1496911734187
 // 05-services.md, secrets. Compose 5.8.1 expands omitted targets.
-pub fn serviceGrants(arena: Allocator, value: Value) !void {
-    return normalizeGrants(arena, value, true);
+pub fn serviceGrants(arena: Allocator, value: Value, strict: bool) !void {
+    return normalizeGrants(arena, value, true, strict);
 }
 
-fn normalizeGrants(arena: Allocator, value: Value, service: bool) !void {
-    if (value != .array or value.array.items.len == 0 or value.array.items.len > 64) {
+fn normalizeGrants(arena: Allocator, value: Value, service: bool, strict: bool) !void {
+    if (value != .array or value.array.items.len > 64) {
         return error.InvalidSecretGrants;
     }
     var seen: Map = .empty;
@@ -51,41 +51,39 @@ fn normalizeGrants(arena: Allocator, value: Value, service: bool) !void {
             item.* = .{ .object = grant };
         }
         if (item.* != .object or !item.object.contains("source")) return error.MissingSecretSource;
+        const had_target = @import("grant.zig").prepare(&item.object);
         for (item.object.keys(), item.object.values()) |key, *v| {
             const field = std.meta.stringToEnum(fields.Grant, key) orelse
                 return error.UnknownGrantField;
             const raw = try text(v.*);
             switch (field) {
                 .source => try identifier(raw),
-                .target => try identifier(if (service) sources.filename(raw) else raw),
+                .target => if (strict) try identifier(if (service) sources.filename(raw) else raw),
                 .uid, .gid => {
-                    _ = std.fmt.parseInt(u32, raw, 10) catch return error.InvalidSecretOwner;
+                    if (strict) _ = std.fmt.parseInt(u32, raw, 10) catch return error.InvalidSecretOwner;
                 },
-                .mode => {
-                    const base: u8 = if (raw[0] == '0') 8 else 10;
-                    const mode = std.fmt.parseInt(u9, raw, base) catch
-                        return error.InvalidSecretMode;
-                    v.* = .{ .string = try std.fmt.allocPrint(arena, "0{o:0>3}", .{mode}) };
-                },
+                .mode => v.* = try @import("grant.zig").normalized(arena, raw, false, strict),
             }
         }
-        if (service and !item.object.contains("target")) {
+        if (service and (!had_target or (strict and !item.object.contains("target")))) {
             const path = try std.fmt.allocPrint(arena, "/run/secrets/{s}", .{secretId(item.object)});
             try item.object.put(arena, "target", .{ .string = path });
         }
+        if (!strict) continue;
         const id = if (service) sources.filename(secretId(item.object)) else secretId(item.object);
         if (seen.contains(id)) return error.DuplicateSecretId;
         try seen.putNoClobber(arena, id, .null);
     }
 }
 
-pub fn normalize(arena: Allocator, project: *Map, directory: ?Str, behavior: @import("model.zig").LoadBehavior) !void {
+pub fn normalize(arena: Allocator, project: *Map, base: @import("paths.zig").Base, behavior: @import("model.zig").LoadBehavior) !void {
     const definitions = project.get("secrets") orelse Value{ .object = .empty };
     if (definitions != .object) return error.ExpectedSecrets;
     for (definitions.object.keys(), definitions.object.values()) |key, *definition| {
         try identifier(key);
         if (definition.* != .object) return error.InvalidSecret;
         const config = &definition.object;
+        @import("resource_metadata.zig").removeExtensions(config);
         for (config.keys(), config.values()) |name, *v| {
             const field = std.meta.stringToEnum(fields.Secret, name) orelse
                 return error.UnknownSecretField;
@@ -95,7 +93,7 @@ pub fn normalize(arena: Allocator, project: *Map, directory: ?Str, behavior: @im
                     if (std.mem.eql(u8, file, "-") or std.mem.findAny(u8, file, "\r\n") != null) {
                         return error.InvalidSecretFile;
                     }
-                    v.* = .{ .string = try @import("paths.zig").resolve(arena, directory, file) };
+                    v.* = .{ .string = try base.path(arena, file) };
                 },
                 .environment => {
                     const variable = try text(v.*);
@@ -106,21 +104,20 @@ pub fn normalize(arena: Allocator, project: *Map, directory: ?Str, behavior: @im
                         }
                     }
                 },
-                .name => _ = try text(v.*),
-                else => return error.UnsupportedSecretSource,
+                .labels => {},
+                .name, .external, .template_driver, .driver, .driver_opts => {},
             }
         }
-        if (config.contains("file") == config.contains("environment")) {
-            return error.InvalidSecretSource;
-        }
-        if (behavior.normalize_defaults and !config.contains("name")) {
-            const project_name = project.get("name").?.string;
-            if (project_name.len > 256) return error.InvalidProjectName;
-            const name = try std.fmt.allocPrint(arena, "{s}_{s}", .{ project_name, key });
-            try config.put(arena, "name", .{ .string = name });
-        }
+        try @import("labels.zig").resource(arena, config.*, config);
+        const external = try @import("resource_metadata.zig").normalize(arena, project.get("name").?.string, key, config, behavior.normalize_defaults);
+        if (config.contains("file") and config.contains("environment")) return error.InvalidSecretSource;
+        if (!external and !config.contains("file") and !config.contains("environment")) return error.InvalidSecretSource;
     }
-    const used = try usedSecrets(arena, project.*, definitions.object, behavior.check_consistency);
+    const used = try usedSecrets(arena, project.*, definitions.object, behavior);
+    if (behavior.launch) for (used.values()) |spec| {
+        if (spec.object.contains("external")) return error.UnsupportedExternalSecret;
+    };
+    if (behavior.all_resources and definitions.object.count() != 0) return;
     if (used.count() != 0) {
         try project.put(arena, "secrets", .{ .object = used });
     } else {
@@ -128,10 +125,11 @@ pub fn normalize(arena: Allocator, project: *Map, directory: ?Str, behavior: @im
     }
 }
 
-fn usedSecrets(arena: Allocator, project: Map, definitions: Map, check_consistency: bool) !Map {
+fn usedSecrets(arena: Allocator, project: Map, definitions: Map, behavior: @import("model.zig").LoadBehavior) !Map {
+    const check_consistency = behavior.check_consistency;
     var used: Map = .empty;
     for (project.get("services").?.object.values()) |service| {
-        if (check_consistency or service.object.contains("x-wick-secret-env")) {
+        if (behavior.launch or service.object.contains("x-wick-secret-env")) {
             var inputs: [runtime.limit]sources.Source = undefined;
             const selected = try runtimeSources(service.object, definitions, &inputs);
             for (selected) |input| try input.entry.validate();
@@ -139,7 +137,9 @@ fn usedSecrets(arena: Allocator, project: Map, definitions: Map, check_consisten
         if (service.object.get("secrets")) |list| {
             for (list.array.items) |grant| {
                 const key = grant.object.get("source").?.string;
-                if (definitions.get(key)) |definition| try used.put(arena, key, definition);
+                if (definitions.get(key)) |definition| {
+                    try used.put(arena, key, definition);
+                } else if (check_consistency) return error.UndefinedRuntimeSecret;
             }
         }
         if (service.object.get("x-wick-secret-env")) |mapping| {
@@ -172,9 +172,9 @@ pub fn descriptors(arena: Allocator, project: Map, list: Value) !Value {
         try descriptor.put(arena, "id", .{ .string = secretId(grant.object) });
         if (definition.get("file")) |file| {
             try descriptor.put(arena, "src", file);
-        } else {
-            try descriptor.put(arena, "env", definition.get("environment").?);
-        }
+        } else if (definition.get("environment")) |variable| {
+            try descriptor.put(arena, "env", variable);
+        } else continue;
         try result.append(.{ .object = descriptor });
     }
     return .{ .array = result };
@@ -197,6 +197,7 @@ pub fn preflight(project: Map, selected: []const bool, environ: std.process.Envi
                 services.keys()[i], key,
             });
             const definition = definitions.object.get(key).?.object;
+            if (definition.contains("external")) return error.UnsupportedExternalSecret;
             if (definition.get("environment")) |variable| {
                 if (environ.getPosix(variable.string) == null) {
                     return error.MissingSecretEnvironment;
@@ -219,7 +220,7 @@ test "reject ambiguous or unsupported secret grants before session creation" {
         .{ "[a, {source: a, target: a}]", "{file: key}", error.DuplicateSecretId },
         .{ "[{target: key}]", "{file: key}", error.MissingSecretSource },
         .{ "[{source: a, target: '../a'}]", "{file: key}", error.InvalidSecretId },
-        .{ "[a]", "{external: true}", error.UnsupportedSecretSource },
+        .{ "[a]", "{external: true}", error.UnsupportedExternalSecret },
         .{ "[a]", "{environment: 'KEY=value'}", error.InvalidSecretVariable },
         .{ "[a]", "{file: key, environment: KEY}", error.InvalidSecretSource },
     };
@@ -312,6 +313,8 @@ test "reject invalid service grants before opening sources" {
     defer storage.deinit();
     const arena = storage.allocator();
     const cases = [_]struct { Str, anyerror }{
+        .{ "secrets: [{source: a, mode: 04755}]", error.InvalidGrantMode },
+        .{ "secrets: [{source: a, uid: alice}]", error.InvalidSecretOwner },
         .{ "secrets: [missing]", error.UndefinedRuntimeSecret },
         .{ "secrets: [a, {source: a, target: a}]", error.DuplicateSecretId },
         .{ "secrets: [{source: a, target: /etc/passwd}]", error.InvalidSecretId },

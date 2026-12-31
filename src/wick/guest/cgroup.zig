@@ -18,6 +18,10 @@ pub const parent_request: u8 = '#';
 // Trusted fork children inherit this mapping, including exec and probes.
 var parents: ?*[slots.max]Parent = null;
 
+pub fn relativePath(index: usize, buffer: *PathBuffer) []const u8 {
+    return slotPath(index, "", buffer)[root.len..];
+}
+
 pub fn slotPath(index: usize, comptime suffix: []const u8, buffer: *PathBuffer) [:0]const u8 {
     const relative = if (parents) |table| table[index].relative() else "";
     const separator = if (relative.len == 0) "" else "/";
@@ -49,6 +53,7 @@ pub fn reserve(index: u16, raw: []const u8) !void {
         if (result != 0 and linux.errno(result) != .EXIST) return error.CgroupCreate;
         const subtree = try std.fmt.bufPrintSentinel(&buffer, root ++ "/{s}/cgroup.subtree_control", .{relative[0..length]}, 0);
         try set(subtree, "+pids +memory +cpu", .{});
+        enableIo(subtree);
         length += 1;
     }
     // SAFETY: Path formatting initializes the returned sentinel-terminated slice.
@@ -86,6 +91,7 @@ fn close(fd: i32) void {
 fn open(path: [*:0]const u8) !i32 {
     const flags = linux.O{ .ACCMODE = .WRONLY, .CLOEXEC = true, .NOFOLLOW = true };
     const fd = linux.openat(linux.AT.FDCWD, path, flags, 0);
+    if (linux.errno(fd) == .NOENT) return error.CgroupMissing;
     if (fd > std.math.maxInt(i32)) return error.CgroupOpen;
     return @intCast(fd);
 }
@@ -107,21 +113,46 @@ pub fn prepare(limits: Limits, slot_index: u16, setup: ?i32, supervised: bool) !
     try limits.validate();
     if (!supervised and !limits.enabled()) return null;
     if (!pooled and limits.pids != null) try set(control, "+pids", .{});
-    if (!pooled and limits.memory_bytes != 0) try set(control, "+memory", .{});
-    if (limits.nano_cpus != 0) try set(control, "+cpu", .{});
+    if (!pooled and (limits.memory_bytes != 0 or limits.reservation_bytes != 0)) try set(control, "+memory", .{});
+    if (limits.hasBandwidth() or limits.cpu_shares != 0) try set(control, "+cpu", .{});
     if (limits.parent) |parent| {
         try requestParent(setup orelse return error.CgroupCreate, parent);
     } else if (linux.mkdirat(linux.AT.FDCWD, slotPath(slot_index, "", &buffer).ptr, 0o700) != 0) {
         return error.CgroupCreate;
     }
     if (limits.pids) |count| try set(slotPath(slot_index, "/pids.max", &buffer), "{d}", .{count});
+    if (limits.reservation_bytes != 0) {
+        try set(slotPath(slot_index, "/memory.low", &buffer), "{d}", .{limits.reservation_bytes});
+    }
+    if (limits.cpu_shares != 0) {
+        try set(slotPath(slot_index, "/cpu.weight", &buffer), "{d}", .{limits.cpuWeight()});
+    }
     if (limits.memory_bytes != 0) {
         try set(slotPath(slot_index, "/memory.max", &buffer), "{d}", .{limits.memory_bytes});
+        // Engine MemorySwap includes RAM. Linux memory.swap.max counts swap alone.
+        // Kernels without CONFIG_SWAP omit this file and cannot swap pages.
+        if (limits.memory_swap > 0) {
+            const swap = @as(u64, @intCast(limits.memory_swap)) - limits.memory_bytes;
+            set(slotPath(slot_index, "/memory.swap.max", &buffer), "{d}", .{swap}) catch |err| switch (err) {
+                error.CgroupMissing => {},
+                else => return err,
+            };
+        }
     }
-    if (limits.nano_cpus != 0) {
-        try set(slotPath(slot_index, "/cpu.max", &buffer), "{d} {d}", .{ limits.quotaUs(), Limits.period_us });
+    if (limits.hasBandwidth()) {
+        var bandwidth: [32]u8 = undefined;
+        try set(slotPath(slot_index, "/cpu.max", &buffer), "{s}", .{try limits.cpuMax(&bandwidth)});
     }
     return try open(slotPath(slot_index, "/cgroup.procs", &buffer));
+}
+
+pub fn enter(group: ?i32, limits: Limits) !void {
+    if (group) |fd| try join(fd);
+    // Linux 6.12.121 kernel/cgroup/namespace.c copy_cgroup_ns snapshots
+    // the caller's current cgroup as the namespace root.
+    if (limits.cgroup_mode == .private) {
+        if (group == null or linux.unshare(linux.CLONE.NEWCGROUP) != 0) return error.CgroupNamespace;
+    }
 }
 
 pub fn join(fd: i32) !void {
@@ -191,9 +222,15 @@ pub fn forkExec(slot_index: u16) !i32 {
     return @intCast(pid);
 }
 
+// Kernels without BLK_CGROUP can still report all other meters.
+fn enableIo(path: [*:0]const u8) void {
+    set(path, "+io", .{}) catch return;
+}
+
 pub fn initPool() !void {
     try init();
     try set(control, "+pids +memory", .{});
+    enableIo(control);
     const raw = linux.mmap(null, @sizeOf([slots.max]Parent), .{ .READ = true, .WRITE = true }, .{
         .TYPE = .SHARED,
         .ANONYMOUS = true,

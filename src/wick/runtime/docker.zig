@@ -479,7 +479,7 @@ fn renderRows(a: A, data: Str, images: bool, quiet: bool, full: bool, template: 
 
 // Docker CLI v29.10.2 cli/command/formatter/container.go uses decimal units
 // with three significant digits for both the writable and virtual sizes.
-fn decimalBytes(a: A, bytes: i64) !Str {
+pub fn decimalBytes(a: A, bytes: i64) !Str {
     if (bytes < 0) return fmt(a, "{d}B", .{bytes});
     const units = [_]Str{ "B", "kB", "MB", "GB", "TB", "PB", "EB" };
     var value: f64 = @floatFromInt(bytes);

@@ -26,6 +26,7 @@ pub fn begin(server: *Server, fd: i32, request: Server.Request) !void {
     }
     if (active >= @min(wire.parallel_max, server.guest_cpus)) return error.PreparationBusy;
     const slot = try pool.available("");
+    slot.mount_pins = .empty;
     slot.base_index = try pool.selectBase(digest);
     pool.target = slot;
     pool.dirty.set(slot.index);

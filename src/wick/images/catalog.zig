@@ -23,7 +23,10 @@ pub fn metadata(store: Store, arena: Allocator, digest: image.Digest) !Str {
 }
 
 pub fn manifest(store: Store, arena: Allocator, digest: image.Digest) !image.Manifest {
-    const bytes = try metadata(store, arena, digest);
+    return parseManifest(arena, try metadata(store, arena, digest));
+}
+
+pub fn parseManifest(arena: Allocator, bytes: Str) !image.Manifest {
     const m = try std.json.parseFromSliceLeaky(image.Manifest, arena, bytes, .{
         .ignore_unknown_fields = true,
     });
@@ -193,7 +196,22 @@ const Response = struct {
     }
 };
 
-fn filter(query: Str, arena: Allocator) !?Str {
+const Filter = struct {
+    reference: ?Str = null,
+    label: ?Str = null,
+
+    fn matches(self: Filter, labels: std.json.Value) bool {
+        const raw = self.label orelse return true;
+        if (labels != .object) return false;
+        const key = std.mem.sliceTo(raw, '=');
+        const value = labels.object.get(key) orelse return false;
+        if (key.len == raw.len) return true;
+        return value == .string and std.mem.eql(u8, value.string, raw[key.len + 1 ..]);
+    }
+};
+
+fn filter(query: Str, arena: Allocator) !Filter {
+    var result: Filter = .{};
     var params = std.mem.splitScalar(u8, query, '&');
     while (params.next()) |param| {
         if (param.len == 0 or std.mem.eql(u8, param, "manifests=1") or
@@ -205,11 +223,16 @@ fn filter(query: Str, arena: Allocator) !?Str {
             .allocate = .alloc_always,
         });
         if (v != .object or v.object.count() != 1) return error.UnsupportedFilter;
-        const refs = v.object.get("reference") orelse return error.UnsupportedFilter;
+        if (result.label != null or result.reference != null) return error.UnsupportedFilter;
+        const refs = v.object.values()[0];
         if (refs != .object or refs.object.count() != 1) return error.UnsupportedFilter;
-        return refs.object.keys()[0];
+        const value = refs.object.keys()[0];
+        if (v.object.contains("reference")) result.reference = value else if (v.object.contains("label")) {
+            if (refs.object.values()[0] != .bool or !refs.object.values()[0].bool or std.mem.sliceTo(value, '=').len == 0) return error.UnsupportedFilter;
+            result.label = value;
+        } else return error.UnsupportedFilter;
     }
-    return null;
+    return result;
 }
 
 // OCI config.md created, RFC 3339 UTC as emitted by BuildKit.
@@ -240,6 +263,7 @@ fn list(store: Store, arena: Allocator, response: Response, query: Str) !void {
         RepoDigests: []const Str,
         Size: u64,
         Created: i64 = 0,
+        Labels: std.json.Value,
         Containers: i64 = -1,
         SharedSize: i64 = -1,
     };
@@ -258,7 +282,7 @@ fn list(store: Store, arena: Allocator, response: Response, query: Str) !void {
             if (!std.mem.eql(u8, &entry.digest, &other.digest)) continue;
             seen[j] = true;
             const ref = try image.Ref.parseName(other.label);
-            if (wanted) |name| {
+            if (wanted.reference) |name| {
                 if (!std.mem.eql(u8, name, other.label) and
                     !std.mem.eql(u8, name, ref.name)) continue;
             }
@@ -267,11 +291,14 @@ fn list(store: Store, arena: Allocator, response: Response, query: Str) !void {
         }
         if (tags.items.len + digests.items.len == 0) continue;
         const bytes = try metadata(store, arena, try image.key(m.config.digest));
-        const Info = struct { created: ?Str = null };
+        const Info = struct { created: ?Str = null, config: ?struct { Labels: std.json.Value = .null } = null };
         const info = try std.json.parseFromSliceLeaky(Info, arena, bytes, .{
             .ignore_unknown_fields = true,
         });
+        const labels = if (info.config) |config| config.Labels else std.json.Value.null;
+        if (!wanted.matches(labels)) continue;
         rows[count] = .{
+            .Labels = labels,
             .Id = m.config.digest,
             .RepoTags = tags.items,
             .RepoDigests = digests.items,
@@ -457,4 +484,16 @@ test "OCI history returns latest ID, missing ancestors and empty-layer ordering"
         "{\"history\":[{\"empty_layer\":true}]}",
         &.{},
     ));
+}
+
+test "ImageList matches exact Compose Bridge labels" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const wanted = try filter("filters=%7B%22label%22%3A%7B%22com.docker.compose.bridge%3Dtransformation%22%3Atrue%7D%7D", a);
+    const labels = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"com.docker.compose.bridge\":\"transformation\"}", .{});
+    try std.testing.expect(wanted.matches(labels));
+    try std.testing.expect(!wanted.matches(.null));
+    try std.testing.expect(!(Filter{ .label = "com.docker.compose.bridge=transform" }).matches(labels));
+    try std.testing.expectError(error.UnsupportedFilter, filter("filters={\"label\":{\"=bad\":true}}", a));
 }

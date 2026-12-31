@@ -392,6 +392,40 @@ pub const ExecConfig = struct {
 // The seven-byte legacy greetings always mean two slots. A space and
 // decimal capacity before LF select a different bounded service pool.
 const slots = @import("slots.zig");
+
+// Wick pool v1. Each suffix selects one pinned service by bank and ID.
+// The tag encodes a nonempty subset of PID, network and IPC joins.
+pub const NamespaceJoin = enum(u8) {
+    pid = 'P',
+    network = 'N',
+    pid_network = 'Q',
+    ipc = 'I',
+    pid_ipc = 'J',
+    network_ipc = 'B',
+    pid_network_ipc = 'A',
+
+    pub const Flags = packed struct(u3) {
+        pid: bool,
+        network: bool,
+        ipc: bool,
+    };
+
+    const tags = [_]NamespaceJoin{ .pid, .network, .pid_network, .ipc, .pid_ipc, .network_ipc, .pid_network_ipc };
+
+    pub fn encode(flags: Flags) NamespaceJoin {
+        const bits: u3 = @bitCast(flags);
+        std.debug.assert(bits != 0);
+        return tags[bits - 1];
+    }
+
+    fn decode(tag: u8) !Flags {
+        for (tags, 1..) |kind, bits| {
+            if (@backingInt(kind) == tag) return @bitCast(@as(u3, @intCast(bits)));
+        }
+        return error.BadServiceCommand;
+    }
+};
+
 // Wick pool v1 DET/PUB suffix after the stream digit. H selects
 // the guest's initial namespace. P names a private owner by bank and ID.
 // S and L are mutually exclusive PIPE grants for secrets and launch JSON.
@@ -401,6 +435,17 @@ pub const StartOptions = struct {
     mode: @import("stream_wire.zig").Mode = .none,
     packet: enum { none, secrets, settings } = .none,
     pid: union(enum) { private, host, service: u16 } = .private,
+    network_peer: ?u16 = null,
+    ipc_peer: ?u16 = null,
+    shareable_shm: ?u32 = null,
+
+    // Pool v1 has three printable bytes left after the settings marker.
+    // Encode a 4 KiB page count minus one as 2 + 6 + 6 bits.
+    pub fn shareable(bytes: u32) [3]u8 {
+        std.debug.assert(bytes >= 4096 and bytes <= 64 << 20 and bytes % 4096 == 0);
+        const pages = bytes / 4096 - 1;
+        return .{ @intCast('a' + (pages >> 12)), @intCast('0' + ((pages >> 6) & 63)), @intCast('0' + (pages & 63)) };
+    }
 
     pub fn decode(bytes: []const u8, count: usize, allow_host: bool) !StartOptions {
         var result = StartOptions{};
@@ -413,17 +458,46 @@ pub const StartOptions = struct {
         if (tail.len == 0) return result;
         if (std.mem.eql(u8, tail, "H") and allow_host) {
             result.pid = .host;
-        } else if (tail.len == 3 and tail[0] == 'P') {
-            result.pid = .{ .service = try slots.resolve(tail[1], tail[2], count) };
+        } else if (tail.len == 3 and tail[0] >= 'a' and tail[0] <= 'd') {
+            for (tail[1..]) |c| if (c < '0' or c > '0' + 63) return error.BadServiceCommand;
+            const pages = (@as(u32, tail[0] - 'a') << 12) | (@as(u32, tail[1] - '0') << 6) | (tail[2] - '0');
+            result.shareable_shm = (pages + 1) * 4096;
+        } else if (tail.len == 3) {
+            const flags = try NamespaceJoin.decode(tail[0]);
+            const peer = try slots.resolve(tail[1], tail[2], count);
+            if (flags.ipc) result.ipc_peer = peer;
+            if (flags.network) result.network_peer = peer;
+            if (flags.pid) result.pid = .{ .service = peer };
         } else return error.BadServiceCommand;
         return result;
     }
 };
 
+test "service namespace tags select only the requested joins" {
+    const t = std.testing;
+    for ("PNQIJBA", 1..) |tag, mask| {
+        const suffix = [_]u8{ 'L', tag, ' ', '2' };
+        const options = try StartOptions.decode(&suffix, 2, false);
+        try t.expectEqual(mask & 1 != 0, options.pid == .service);
+        if (options.pid == .service) try t.expectEqual(1, options.pid.service);
+        try t.expectEqual(mask & 2 != 0, options.network_peer == 1);
+        try t.expectEqual(mask & 4 != 0, options.ipc_peer == 1);
+        try t.expectEqual(tag, @backingInt(NamespaceJoin.encode(.{
+            .pid = options.pid == .service,
+            .network = options.network_peer != null,
+            .ipc = options.ipc_peer != null,
+        })));
+    }
+    try t.expectError(error.BadServiceCommand, StartOptions.decode("Z 2", 2, false));
+}
+
 test "guest host PID requires negotiated support and a distinct suffix" {
     const t = std.testing;
     const start = try StartOptions.decode("SH", 3, true);
     try t.expect(start.packet == .secrets and start.pid == .host);
+    const joined = try StartOptions.decode("LN 2", 3, false);
+    try t.expect(joined.packet == .settings and joined.pid == .private and joined.network_peer == 1);
+    try t.expectError(error.BadServiceCommand, StartOptions.decode("N 2P 1", 3, true));
     const launch = try StartOptions.decode("LP 2", 3, false);
     try t.expect(launch.packet == .settings and launch.pid.service == 1);
     try t.expect((try StartOptions.decode("", 3, true)).pid == .private);
@@ -673,4 +747,69 @@ test "detached exec suffix preserves staged and inline command modes" {
         .Cmd = &.{"true"},
         .AttachStdout = true,
     }).validate());
+}
+
+test "pool IPC suffix retains all supported page counts and rejects malformed frames" {
+    const t = std.testing;
+    var size: u32 = 4096;
+    while (size <= 64 << 20) : (size += 4096) {
+        const payload = StartOptions.shareable(size);
+        const decoded = try StartOptions.decode(&payload, 2, false);
+        try t.expectEqual(size, decoded.shareable_shm.?);
+        try t.expect(decoded.pid == .private and decoded.ipc_peer == null);
+    }
+    const both = try StartOptions.decode("LB 2", 2, false);
+    try t.expect(both.ipc_peer == 1 and both.network_peer == 1 and both.pid == .private);
+    const joined = try StartOptions.decode("LI 2", 2, false);
+    try t.expect(joined.ipc_peer == 1 and joined.packet == .settings and joined.pid == .private);
+    for ([_][]const u8{ "a0", "a/0", "e00", "dp0", "I 2N 1" }) |suffix| {
+        try t.expectError(error.BadServiceCommand, StartOptions.decode(suffix, 2, false));
+    }
+}
+
+// Optional final-sample prefixes. A tag and two big-endian byte counts
+// fit the same console record as Sample without narrowing Linux counters.
+pub const Meter = struct {
+    kind: enum(u8) { network = 'N', block = 'B', cache = 'M' },
+    input: u64 = 0,
+    output: u64 = 0,
+
+    pub fn encode(self: Meter) [23]u8 {
+        var bytes: [16]u8 = undefined;
+        std.mem.writeInt(u64, bytes[0..8], self.input, .big);
+        std.mem.writeInt(u64, bytes[8..16], self.output, .big);
+        var result: [23]u8 = undefined;
+        result[0] = @backingInt(self.kind);
+        _ = std.base64.standard_no_pad.Encoder.encode(result[1..], &bytes);
+        return result;
+    }
+
+    pub fn decode(data: []const u8) !Meter {
+        if (data.len != 23) return error.BadGuestFrame;
+        var bytes: [16]u8 = undefined;
+        std.base64.standard_no_pad.Decoder.decode(&bytes, data[1..]) catch return error.BadGuestFrame;
+        const value = Meter{
+            .kind = switch (data[0]) {
+                'N' => .network,
+                'B' => .block,
+                'M' => .cache,
+                else => return error.BadGuestFrame,
+            },
+            .input = std.mem.readInt(u64, bytes[0..8], .big),
+            .output = std.mem.readInt(u64, bytes[8..16], .big),
+        };
+        if (value.kind == .cache and value.output != 0) return error.BadGuestFrame;
+        if (!std.mem.eql(u8, data, &value.encode())) return error.BadGuestFrame;
+        return value;
+    }
+};
+
+test "stats extensions preserve full width and reject invalid encodings" {
+    const meter = Meter{ .kind = .network, .input = std.math.maxInt(u64), .output = 42 };
+    var wire = meter.encode();
+    try std.testing.expectEqual(meter, try Meter.decode(&wire));
+    wire[0] = 'M';
+    try std.testing.expectError(error.BadGuestFrame, Meter.decode(&wire));
+    wire[1] = '!';
+    try std.testing.expectError(error.BadGuestFrame, Meter.decode(&wire));
 }

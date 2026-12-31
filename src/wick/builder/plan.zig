@@ -69,7 +69,14 @@ fn expand(a: A, scope: V, input: V, depth: u8) anyerror!V {
             var rest = s;
             while (std.mem.indexOf(u8, rest, "${")) |i| {
                 try out.writer.writeAll(rest[0..i]);
+                // HCL native syntax, template interpolation escape. The
+                // first dollar has already been copied. Never rescan it.
+                const escaped = i != 0 and rest[i - 1] == '$';
                 rest = rest[i + 2 ..];
+                if (escaped) {
+                    try out.writer.writeByte('{');
+                    continue;
+                }
                 const end = std.mem.findScalar(u8, rest, '}') orelse return error.UnterminatedExpression;
                 const v = u.get(scope, rest[0..end]) orelse return error.UnknownVariable;
                 if (i == 0 and end + 1 == rest.len and out.written().len == 0) return v;
@@ -350,4 +357,15 @@ test "Bake SSH overrides replace or append to inherited target grants" {
     const appended = try evaluate(arena, .empty, doc, append);
     const appended_target = u.get(u.get(appended, "target").?, "default").?;
     try std.testing.expectEqual(@as(usize, 3), (try u.list(appended_target, "ssh")).len);
+}
+
+test "Bake expands variables once and preserves escaped Dockerfile expressions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scope = empty;
+    try u.put(a, &scope, "MODE", .{ .string = "release" });
+    const v = try expand(a, scope, .{ .string = "$${MODE}:${MODE}:$$${OTHER}:$${" }, 0);
+    try std.testing.expectEqualStrings("${MODE}:release:$${OTHER}:${", v.string);
+    try std.testing.expectError(error.UnknownVariable, expand(a, scope, .{ .string = "$${SAFE}:${UNKNOWN}" }, 0));
 }

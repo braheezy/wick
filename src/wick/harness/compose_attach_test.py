@@ -156,6 +156,11 @@ def mock(binary, home):
                                  b"101 UPGRADED", hold=True) as stream:
                         with request(listener, "POST", prefix + "/wait?condition=not-running",
                                      b"200 OK", hold=True) as waiter:
+                            if interactive:
+                                proc.stdin.write(b"late\x00input\n")
+                                proc.stdin.close()
+                                received(stream, b"late\x00input\n")
+                                assert stream.recv(1) == b""
                             if "--sig-proxy=false" not in flags:
                                 proc.send_signal(signal.SIGUSR1)
                                 request(listener, "POST", prefix + "/kill?signal=USR1",
@@ -262,17 +267,41 @@ def runtime(binary, home):
         stack("down")
         assert not ids()
 
+        # A detached non-TTY workload reads a line from a late subscriber.
+        # A fresh process receives a new writer after starting a saved root.
+        config.write_text(f"""services:
+  pipe:
+    image: {IMAGE}
+    stdin_open: true
+    command: ["sh", "-ec", "read -r line; echo got:$$line"]
+""")
+        stack("up", "-d")
+        pipes = ids()
+        stack("restart", "-t", "0", "pipe")
+        assert ids() == pipes
+        for line in ("first", "second"):
+            if line == "second":
+                stack("start", "pipe")
+            result = subprocess.run([binary, "compose", "-p", "attachtrial", "attach", "pipe"],
+                                    cwd=home, env=env, input=line + "\n", text=True,
+                                    capture_output=True, timeout=15)
+            assert result.returncode == 0 and result.stdout.strip() == "got:" + line, result
+        stack("down")
+        assert not ids()
+
         config.write_text(f"""services:
   shell:
     image: {IMAGE}
     tty: true
     stdin_open: true
     scale: 2
-    command: ["sh", "-ec", "while read -r line; do echo got:$line; done"]
+    command: ["sh", "-ec", "while read -r line; do echo got:$$line; done"]
 """)
         stack("up", "-d")
         terminals = ids()
         assert len(terminals) == 2
+        stack("restart", "-t", "0", "shell")
+        assert ids() == terminals
         master, slave = pty.openpty()
         saved = termios.tcgetattr(slave)
         with subprocess.Popen(

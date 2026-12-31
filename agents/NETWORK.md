@@ -19,9 +19,32 @@ compatible reservations. A different project can use the bridge in between.
 The user-created reservation, ID and labels survive engine restarts in
 the local store. The bridge supports one network per VM. A native Compose
 endpoint keeps its service label. A custom container name that is also a
-valid single DNS label resolves to the same slot. Service labels take
+valid local DNS name resolves to the same slot. Service labels take
 priority over custom aliases. Remove all members, including stopped containers, before running
 `wick network rm team-dev`. The guest creates the data path on first use.
+
+An attachable native Compose bridge permits manual joins by name or ID.
+The engine derives its network view from created and running slots. A
+manual endpoint stores bridge membership separately from service labels.
+It cannot supply an identity to Compose reconciliation, project cleanup
+or PID joins. A manual endpoint retains its bridge when project services
+are removed and must pass network admission again on restart.
+
+Native Compose can assign distinct aliases on up to eight bridges. In
+the private setup datagram an explicit alias can start with a two-digit
+hexadecimal mask and a colon. Each bit corresponds to the final bridge
+order. An unprefixed alias applies to every attached bridge. Engine
+admission checks the mask against membership. The guest intersects the
+mask with both slots’ memberships before choosing an address.
+
+Wick translates Compose links to Engine v1.52 `HostConfig.Links` entries
+in `container:alias` form. The private setup datagram separates these
+pairs from public aliases with byte 1. Byte 0 separates entries. A leading
+`@` in the container-name position identifies a non-DNS container name.
+The resolver selects the caller by its bridge address and applies links
+only to that caller's queries, after filtering slots by network membership
+and readiness. A missing target returns NXDOMAIN even if another service
+advertises the same alias.
 
 Run `python3 src/wick/harness/network_test.py zig-out/bin/wick` with Docker
 Compose on PATH. It uses a disposable home and BusyBox to check formatted
@@ -33,6 +56,17 @@ One RTM_NEWLINK creates both veth ends, attaches the outer end to the
 bridge and places svc0 in the child's network namespace. Slots use
 10.74.0.2 and 10.74.0.3 with stable MACs. Linux switches service traffic
 inside the VM. Namespace teardown removes the veth pair.
+
+A [Compose network sidecar](COMPOSE.md#service-network-sharing) skips
+veth and interface setup. The engine pins the target container ID and
+uses the pool start suffix `N<bank><slot>` to select a service. This
+suffix is distinct from the host-network marker before the stream mode.
+The supervisor duplicates the target pidfd. The child calls
+`setns(pidfd, CLONE_NEWNET)` before root setup, leaving the supervisor
+in its original namespace. A missing or stale target fails launch.
+The guest uses the same pidfd for automatic retries and sends SIGKILL
+to sidecar init processes when it reaps the target. See Linux 6.12.121
+`kernel/nsproxy.c` and `kernel/pid.c`.
 
 PID 1 polls UDP port 53 alongside service control and handles at most one
 512-byte datagram per turn. Each lookup reads live slots after successful
@@ -57,7 +91,7 @@ Linux configures the project address on the service veth alongside its
 internal transport address. The project subnet is connected in the service
 namespace. PID 1 holds only the gateway /32 on the bridge, avoiding an
 additional forwarded route from unrelated networks. The default route uses
-the custom gateway and a preferred source on Wick's internal /22 for
+the selected service gateway and a preferred source on its transport /22 for
 libslirp return traffic. The internal address remains visible in the guest
 and carries port relays and resolver traffic. Service DNS answers, hosts
 files and inspect use the project address.
@@ -163,8 +197,18 @@ the three installed binaries load only system libraries.
 
 ## Managed DNS and outbound traffic
 
-The managed runtime enables IPv4 egress even without published ports.
-Each default or Compose container holds a reference to the NAT stack.
+The managed runtime normally enables IPv4 egress even without published ports.
+Native Compose marks internal attachments with a mask in the container
+owner record. All active members must agree on the internal flag for each
+shared bridge. Internal-only slots skip NAT and default route installation,
+retain the local DNS route and cannot forward to the host resolver.
+The guest supervisor reads the egress decision from the shared launch
+record on each DNS request, including after restarts. Mixed attachments
+select a regular bridge first. The Engine validates each service's
+gateway against the attached non-internal bridges. The selected lane
+drives the guest default route and port relay. The DNS route stays on
+the first attached lane for source address validation.
+Each online container holds a reference to the NAT stack.
 PID 1 routes the two /22 bridges through eth0. The libslirp adapter
 resolves their next hop at 10.73.0.2. Child routes reject the opposite
 bridge and the router's eth0 address before installing the default route.
@@ -172,8 +216,19 @@ Workloads lack NET_ADMIN and NET_RAW. Explicit `--network none` has only
 loopback. As with any outbound access, reachable LAN and VPN destinations
 are in scope for networked workloads.
 
-Compose uses 10.74.0.1 for local service names. Unknown single labels stay
-local. PID 1 relays qualified names through a connected UDP socket, checking
+Compose uses 10.74.0.1 for local service names. For explicit `dns`
+entries the trusted child opens up to three connected UDP sockets
+inside the service network namespace after routing is configured.
+PID 1 duplicates them via pidfd_getfd during launch and sends queries
+only on those connected sockets. It never opens a user-selected endpoint
+in the supervisor namespace. Unreachable servers and the resolver itself
+are skipped. An empty explicit socket set fails closed. A slot releases
+its sockets and cancels outstanding questions before reuse.
+Compose names and aliases can include dots
+and underscores within the 63-byte setup limit. The resolver checks
+the full question against private links and shared bridge names first.
+Unknown single labels and retired private links stay local. PID 1 relays
+unmatched qualified names through a connected UDP socket, checking
 both the transaction and question before replying. Standalone containers
 use the virtual DNS endpoint 10.73.0.3 directly.
 

@@ -74,7 +74,7 @@ fn link(s: *Selection, name: Str, depth: u8) anyerror!void {
     }
     for ([_]Str{ "secret", "cache-from", "cache-to" }) |key| {
         if (u.get(target, key)) |values| {
-            try u.put(s.a, &target, key, try s.descriptors(try u.items(values)));
+            try u.put(s.a, &target, key, try s.descriptors(try u.items(values), !std.mem.eql(u8, key, "secret")));
         }
     }
     const attest = try @import("attest.zig").options(s.a, try u.list(target, "attest"), s.options);
@@ -100,7 +100,7 @@ fn outputs(s: Selection, target: *V, requested: bool) !void {
             try values.append(.{ .string = "type=docker" });
         } else return;
     }
-    const exports = try s.descriptors(values.items);
+    const exports = try s.descriptors(values.items, false);
     if (s.options.push) {
         for (exports.array.items) |*item| {
             if (u.eq(u8, try u.field(item.*, "type"), "image")) {
@@ -111,7 +111,7 @@ fn outputs(s: Selection, target: *V, requested: bool) !void {
     try u.put(s.a, target, "output", exports);
 }
 
-fn descriptors(s: Selection, values: []const V) !V {
+fn descriptors(s: Selection, values: []const V, cache: bool) !V {
     var result = std.json.Array.init(s.a);
     for (values) |value| {
         var descriptor = empty;
@@ -119,7 +119,14 @@ fn descriptors(s: Selection, values: []const V) !V {
             const obj = value.object;
             for (obj.keys(), obj.values()) |key, v| try u.put(s.a, &descriptor, key, v);
         } else {
-            const fields = try Fields.parse(s.a, try u.str(value));
+            const raw = try u.str(value);
+            if (cache and std.mem.findScalar(u8, raw, '=') == null) {
+                try u.put(s.a, &descriptor, "type", .{ .string = "registry" });
+                try u.put(s.a, &descriptor, "ref", value);
+                try result.append(descriptor);
+                continue;
+            }
+            const fields = try Fields.parse(s.a, raw);
             var it = fields.values.iterator();
             while (it.next()) |entry| {
                 try u.put(s.a, &descriptor, entry.key_ptr.*, .{ .string = entry.value_ptr.* });
@@ -128,4 +135,17 @@ fn descriptors(s: Selection, values: []const V) !V {
         try result.append(descriptor);
     }
     return .{ .array = result };
+}
+
+test "Bake cache descriptors turn image shorthand into registry providers" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const selection = Selection{ .a = a, .groups = empty, .targets = empty, .options = .{} };
+    const entries = try selection.descriptors(&.{ .{ .string = "demo:cache" }, .{ .string = "type=local,src=./cache" } }, true);
+    const items = try u.items(entries);
+    try t.expectEqualStrings("registry", try u.field(items[0], "type"));
+    try t.expectEqualStrings("demo:cache", try u.field(items[0], "ref"));
+    try t.expectEqualStrings("./cache", try u.field(items[1], "src"));
 }

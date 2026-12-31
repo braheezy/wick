@@ -12,12 +12,17 @@ const mounts_api = @import("../container/mount.zig");
 // Container metadata outlives request storage. Keep only the relative
 // source for binds and reconstruct the inspect path from the pinned grant.
 const StoredMount = struct {
+    shareable: bool = false,
+    no_copy: bool = false,
+    subpath: [256]u8 = @splat(0),
+    subpath_len: u16 = 0,
     source: [256]u8 = undefined,
     source_len: u16,
     target: [256]u8 = undefined,
     target_len: u16,
     read_only: bool,
     bind: bool,
+    image_mount: bool = false,
     live: bool,
     file: bool,
     created: bool,
@@ -30,6 +35,7 @@ const StoredMount = struct {
 const health = @import("../container/health.zig");
 policy: @import("../container/restart.zig") = .{},
 restarting: bool = false,
+manual_handoff: bool = false,
 restart_count: u32 = 0,
 startup_exits: u32 = 0,
 last_startup_exit: u8 = 0,
@@ -42,6 +48,7 @@ paused: bool = false,
 control_fd: i32 = -1,
 control: u8 = 0,
 pending_control: bool = false,
+stop_timeout: ?u8 = null,
 stop_signal: Lifecycle.StoredSignal = .{},
 stop_override: ?u8 = null,
 restart_override: ?u8 = null,
@@ -66,31 +73,58 @@ annotations: @import("../container/Annotations.zig") = .{},
 user: @import("../container/identity.zig").Stored = .{},
 extra_hosts: @import("../network/extra_hosts.zig").Stored = .{},
 limits: @import("../container/Limits.zig") = .{},
+cpuset: [@import("../container/Limits.zig").cpuset_max]u8 = @splat(0),
+cpuset_len: u8 = 0,
+interface_names: [8][16]u8 = @splat(@splat(0)),
+gateway_priorities: [8]i64 = @splat(0),
+link_local: ?@import("../network/LinkLocal.zig") = null,
+macs: @import("../network/interfaces.zig").Macs = @splat(@splat(0)),
+sysctls: @import("../container/Sysctls.zig") = .{},
+process_limits: @import("../container/ProcessLimits.zig") = .{},
+container_init: ?bool = null,
+group_add: @import("../container/identity.zig").GroupNames = .{},
 blkio_weight_discarded: bool = false,
 mounts: [mounts_api.limit]StoredMount = undefined,
 mount_count: usize = 0,
 read_only: bool = true,
 read_only_root: bool = false,
 private_tmp: bool = false,
+mount_limits: @import("../container/MountLimits.zig") = .{},
 host_pid: bool = false,
 host_network: bool = false,
 control_socket: bool = false,
 guest_pid: u32 = 0,
 explicit_private_pid: bool = false,
 pid_peer: ?PidPeer = null,
+network_peer: ?PidPeer = null,
+ipc_peer: ?PidPeer = null,
+ipc_shareable: bool = false,
+explicit_private_ipc: bool = false,
 project: bool = false,
 created_s: i64 = 0,
 created_ns: i96 = 0,
 started_ns: u64 = 0,
 private: bool = false,
 added: @import("../container/capabilities.zig") = .{},
+dropped: @import("../container/capabilities.zig").Drops = .{},
 first_member: bool = false,
 alias: [63]u8 = undefined,
 alias_len: usize = 0,
 network_aliases: @import("../network/discovery.zig").Aliases = .{},
-endpoint: ?@import("../network/ipam.zig").Endpoint = null,
+endpoints: @import("../network/ipam.zig").Endpoints = @splat(null),
+binding_defaults: @import("../network/publish.zig").Defaults = @splat(null),
+network_labels: @import("../network/NetworkLabels.zig") = .{},
+auxiliary: @import("../network/Auxiliary.zig") = .{},
+reservations: [8]@import("../network/ipam.zig").Reservations = @splat(.{}),
 hostname: [64]u8 = @splat(0),
 hostname_len: usize = 0,
+domainname: [64]u8 = @splat(0),
+domain_len: usize = 0,
+links: @import("../network/extra_hosts.zig").Stored = .{},
+exposed: @import("../network/Exposed.zig") = .{},
+dns_servers: @import("../network/resolv.zig").Stored = .{},
+dns_search: @import("../network/resolv.zig").Stored = .{},
+dns_options: @import("../network/resolv.zig").Stored = .{},
 name: [64]u8 = undefined,
 name_len: usize = 0,
 image: [256]u8 = undefined,
@@ -98,7 +132,7 @@ image_len: usize = 0,
 stats: @import("Stats.zig") = .{},
 stop_fd: i32 = -1,
 remove_on_exit: bool = false,
-wait_fd: i32 = -1,
+waiters: [8]struct { fd: i32 = -1, removal: bool = false } = @splat(.{}),
 grace: ?u8 = null,
 logs: @import("Logs.zig") = .{},
 // Console-only transports enforce a cumulative wire budget.
@@ -107,9 +141,8 @@ used: usize = 0,
 // Linux v6.12.121 include/linux/threads.h, PID_MAX_LIMIT on arm64.
 // This is display metadata only. Never use it to signal a host process.
 pub fn pidFrame(self: *Detached, data: []const u8) !void {
-    // A manual restart replaces the process in place before its control ACK.
-    const replacing = self.control >= Lifecycle.restart and self.control_fd >= 0 and !self.pending_control;
-    if (self.guest_pid != 0 and !replacing) return error.BadGuestFrame;
+    // Policy and manual handoffs clear the previous PID at process exit.
+    if (self.guest_pid != 0) return error.BadGuestFrame;
     if (data.len == 0 or data.len > 7 or data[0] == '0')
         return error.BadGuestFrame;
     for (data) |ch| if (!std.ascii.isDigit(ch)) return error.BadGuestFrame;
@@ -118,13 +151,25 @@ pub fn pidFrame(self: *Detached, data: []const u8) !void {
     self.guest_pid = pid;
 }
 
-pub const PidPeer = struct { index: u16, id: [64]u8 };
+pub const PidPeer = struct {
+    index: u16,
+    id: [64]u8,
+    kind: protocol.NamespaceJoin = .pid,
+};
 
 pub fn setMounts(self: *Detached, entries: []const mounts_api.Named) void {
     self.read_only = true;
     self.project = false;
     self.mount_count = entries.len;
     for (self.mounts[0..entries.len], entries) |*entry, item| {
+        entry.shareable = item.source == .volume or item.source == .live or item.source.localBind();
+        entry.subpath_len = 0;
+        entry.no_copy = item.no_copy;
+        if (item.source == .volume or item.source == .image) {
+            entry.subpath_len = @intCast(item.relative.len);
+            @memcpy(entry.subpath[0..item.relative.len], item.relative);
+        }
+        entry.image_mount = item.source == .image;
         entry.bind = item.source != .volume;
         entry.created = false;
         entry.live = item.source == .live;
@@ -139,6 +184,40 @@ pub fn setMounts(self: *Detached, entries: []const mounts_api.Named) void {
         @memcpy(entry.source[0..src.len], src);
         @memcpy(entry.target[0..item.target.len], item.target);
         entry.read_only = item.read_only;
+    }
+}
+
+pub fn protectMounts(self: *Detached, specs: []const mounts_api.Mount) void {
+    for (specs) |spec| {
+        if (!spec.WickPrivate) continue;
+        for (self.mounts[0..self.mount_count]) |*entry| {
+            if (std.mem.eql(u8, spec.Target, entry.target[0..entry.target_len])) entry.shareable = false;
+        }
+    }
+}
+
+// Engine v1.52 HostConfig.VolumesFrom. Borrow mount details only during
+// synchronous create. setMounts copies them before the pool can advance.
+pub fn inheritMounts(self: *const Detached, selected: *mounts_api.List, order: *mounts_api.Inheritance, ro: bool, project: ?mounts_api.Project, volumes: bool) !void {
+    for (self.mounts[0..self.mount_count]) |*entry| {
+        if (!entry.shareable) continue;
+        const target = entry.target[0..entry.target_len];
+        if (!order.claim(selected, target)) continue;
+        const read_only = ro or entry.read_only;
+        if (entry.bind) {
+            const export_root = project orelse return error.NoExport;
+            if (!export_root.shared()) return error.NoExport;
+            if (!read_only and !export_root.writable) return error.ReadOnlyProject;
+        } else if (!volumes) return error.NoVolumeDisk;
+        try selected.insert(.{
+            .source = if (!entry.bind) .volume else if (entry.live) .live else .local,
+            .name = if (entry.live) "project" else entry.name(),
+            .relative = if (entry.live) entry.name() else entry.subpath[0..entry.subpath_len],
+            .file = entry.file,
+            .target = target,
+            .read_only = read_only,
+            .no_copy = true,
+        });
     }
 }
 
@@ -296,6 +375,12 @@ pub fn matches(self: *const Detached, path: []const u8) ?[]const u8 {
 pub fn clearMetadata(self: *Detached) void {
     self.labels.clear();
     self.annotations.clear();
+    self.auxiliary.clear();
+    self.network_labels.clear();
+    self.links.clear();
+    self.dns_servers.clear();
+    self.dns_search.clear();
+    self.dns_options.clear();
     self.extra_hosts.clear();
     self.command.clear();
     self.environment.clear();
@@ -303,8 +388,8 @@ pub fn clearMetadata(self: *Detached) void {
 
 pub fn entryExtra(self: *const Detached) usize {
     // A control byte in Command may expand to a six-byte JSON escape.
-    const endpoint: usize = if (self.private) 320 * @as(usize, @popCount(self.identity.membership)) else 0;
-    return self.annotations.json.len + self.labels.json.len + 6 * self.command.text.len + endpoint;
+    const endpoint: usize = if (self.private) 560 * @as(usize, @popCount(self.identity.membership)) else 0;
+    return 80 * self.exposed.len + self.annotations.json.len + self.labels.json.len + 6 * self.command.text.len + endpoint;
 }
 
 // Engine v1.52 ContainerList. Emit a single snapshot of all occupied slots.
@@ -385,15 +470,21 @@ pub fn writeEntry(self: *const Detached, server: *const Server, writer: *std.Io.
     var volumes: [mounts_api.limit]struct { Type: []const u8, Name: []const u8 } = undefined;
     for (self.mounts[0..self.mount_count], 0..) |*item, i| {
         volumes[i] = .{
-            .Type = if (item.bind) "bind" else "volume",
+            .Type = if (item.image_mount) "image" else if (item.bind) "bind" else "volume",
             .Name = if (item.bind) "" else item.name(),
         };
     }
     var network_buffer: [network_max]u8 = undefined;
     const publish = @import("../network/publish.zig");
-    var ports: [publish.per_service]publish.ListPort = undefined;
+    var ports: [publish.per_service + @import("../network/Exposed.zig").limit]publish.ListPort = undefined;
     for (server.bindings.slice(), 0..) |binding, i| {
         ports[i] = .{ .Type = @tagName(binding.protocol), .IP = binding.address.text(), .PublicPort = binding.host, .PrivatePort = binding.guest };
+    }
+    var port_count = server.bindings.len;
+    for (self.exposed.slice()) |entry| {
+        if (entry.published(server.bindings.slice())) continue;
+        ports[port_count] = .{ .IP = "", .Type = @tagName(entry.protocol), .PrivatePort = entry.number };
+        port_count += 1;
     }
     try std.json.Stringify.value(.{
         .Mounts = volumes[0..self.mount_count],
@@ -405,7 +496,7 @@ pub fn writeEntry(self: *const Detached, server: *const Server, writer: *std.Io.
         .Created = self.created_s,
         .Labels = self.labels.view(self.identity),
         .HostConfig = .{ .Annotations = self.annotations },
-        .Ports = ports[0..if (server.state == .running) server.bindings.len else 0],
+        .Ports = ports[0..if (server.state == .running) port_count else 0],
         .State = self.listState(server),
         .Status = switch (server.state) {
             .running => self.runningStatus(),
@@ -440,17 +531,35 @@ pub fn networks(self: *const Detached, server: *const Server, buffer: *[network_
         .extra = self.network_aliases,
     };
     if (bridge.length != 0) return .{
+        .interface_names = self.interface_names,
+        .reservations = &self.reservations,
+        .gateway_priorities = self.gateway_priorities,
+        .link_local = self.link_local,
+        .macs = self.macs,
         .name = bridge.name(),
         .id = &bridge.id,
         .ip = ip,
-        .endpoint = self.endpoint,
+        .endpoints = self.endpoints,
         .aliases = aliases,
     };
-    const name = if (self.identity.get()) |owner| owner.networkName(buffer) else "wick";
-    return .{ .name = name, .ip = ip, .endpoint = self.endpoint, .layout = self.identity.layout[0..self.identity.layout_len], .membership = self.identity.membership, .aliases = aliases };
+    const name = if (self.identity.networkOwner()) |owner| owner.networkName(buffer) else "wick";
+    return .{
+        .interface_names = self.interface_names,
+        .reservations = &self.reservations,
+        .gateway_priorities = self.gateway_priorities,
+        .link_local = self.link_local,
+        .macs = self.macs,
+        .name = name,
+        .ip = ip,
+        .endpoints = self.endpoints,
+        .layout = self.identity.layout[0..self.identity.layout_len],
+        .membership = self.identity.membership,
+        .aliases = aliases,
+    };
 }
 
 const EndpointAliases = struct {
+    lane: u3 = 0,
     container: []const u8 = "",
     primary: []const u8 = "",
     extra: @import("../network/discovery.zig").Aliases = .{},
@@ -458,12 +567,15 @@ const EndpointAliases = struct {
     pub fn jsonStringify(self: EndpointAliases, writer: *std.json.Stringify) !void {
         const dns = @import("../network/discovery.zig");
         try writer.beginArray();
-        if (dns.valid(self.container)) try writer.write(self.container);
-        if (dns.valid(self.primary) and !std.ascii.eqlIgnoreCase(self.container, self.primary))
+        if (dns.validName(self.container)) try writer.write(self.container);
+        if (dns.validName(self.primary) and !std.ascii.eqlIgnoreCase(self.container, self.primary))
             try writer.write(self.primary);
         if (self.extra.len != 0) {
             var names = std.mem.splitScalar(u8, self.extra.slice(), 0);
-            while (names.next()) |name| {
+            while (names.next()) |raw| {
+                const alias = dns.parseAlias(raw) orelse continue;
+                if (alias.bits & (@as(u8, 1) << self.lane) == 0) continue;
+                const name = alias.name;
                 if (std.ascii.eqlIgnoreCase(name, self.container)) continue;
                 if (std.ascii.eqlIgnoreCase(name, self.primary)) continue;
                 try writer.write(name);
@@ -474,8 +586,16 @@ const EndpointAliases = struct {
 };
 
 const Networks = struct {
+    binding_defaults: @import("../network/publish.zig").Defaults = @splat(null),
+    network_labels: ?*const @import("../network/NetworkLabels.zig") = null,
+    auxiliary: ?*const @import("../network/Auxiliary.zig") = null,
+    interface_names: [8][16]u8 = @splat(@splat(0)),
+    reservations: ?*const [8]@import("../network/ipam.zig").Reservations = null,
+    gateway_priorities: [8]i64 = @splat(0),
+    link_local: ?@import("../network/LinkLocal.zig") = null,
+    macs: @import("../network/interfaces.zig").Macs = @splat(@splat(0)),
     aliases: EndpointAliases = .{},
-    endpoint: ?@import("../network/ipam.zig").Endpoint = null,
+    endpoints: @import("../network/ipam.zig").Endpoints = @splat(null),
     layout: []const u8 = "",
     membership: u8 = 1,
 
@@ -517,13 +637,175 @@ const Networks = struct {
         else
             "";
         try writer.objectField(name);
-        if (self.endpoint) |ep| {
+        var aliases = self.aliases;
+        aliases.lane = @intCast(lane);
+        const mac = self.macs[lane];
+        const buffer = @import("../network/interfaces.zig").formatMac(mac);
+        const text: []const u8 = if (std.mem.eql(u8, &mac, &@import("../network/interfaces.zig").empty)) "" else &buffer;
+        // Moby v1.57.0 types/network/endpoint.go. IPAddress is the live
+        // lease. IPAMConfig.IPv4Address holds only an explicit request.
+        const Options = struct { @"com.docker.network.endpoint.ifname": []const u8 };
+        const interface = std.mem.sliceTo(&self.interface_names[lane], 0);
+        const opts: ?Options = if (interface.len == 0) null else .{ .@"com.docker.network.endpoint.ifname" = interface };
+        const metadata = if (self.network_labels) |labels| labels.view(lane) else null;
+        const local = if (self.link_local) |ll| (if (ll.lane == lane) ll else null) else null;
+        var config: @import("../network/LinkLocal.zig").Inspect = .{ .local = local };
+        if (self.endpoints[lane]) |ep| {
             const ipam = @import("../network/ipam.zig");
             var gw: [15]u8 = undefined;
-            try writer.write(.{ .IPAddress = if (self.ip != null) ipam.text(&bytes, ep.ip) else @as([]const u8, ""), .IPPrefixLen = ep.pool.prefix, .Gateway = ipam.text(&gw, ep.pool.gateway), .Aliases = self.aliases, .NetworkID = if (self.id.len != 0) self.id else @as([]const u8, &ipam.networkId(name, ep.pool)) });
-        } else try writer.write(.{ .IPAddress = address, .NetworkID = self.id, .Aliases = self.aliases });
+            var cidr: [18]u8 = undefined;
+            var dynamic: ?[]const u8 = null;
+            if (self.reservations) |limits| {
+                if (limits[lane].requested) config.requested = ep.ip;
+                if (limits[lane].dynamic) |r| dynamic = try r.cidrText(&cidr);
+            }
+            try writer.write(.{
+                .DriverOpts = opts,
+                .WickBindingDefault = if (self.binding_defaults[lane]) |bind_ip| bind_ip.text() else null,
+                .WickNetworkLabels = metadata,
+                .WickIPRange = dynamic,
+                .WickAuxAddresses = if (self.auxiliary) |aux| aux.lanes[lane] else null,
+                .GwPriority = self.gateway_priorities[lane],
+                .IPAMConfig = if (config.requested != null or local != null) config else null,
+                .MacAddress = text,
+                .IPAddress = if (self.ip != null) ipam.text(&bytes, ep.ip) else @as([]const u8, ""),
+                .IPPrefixLen = ep.pool.prefix,
+                .Gateway = ipam.text(&gw, ep.pool.gateway),
+                .Aliases = aliases,
+                .NetworkID = if (self.id.len != 0) self.id else @as([]const u8, &ipam.networkId(name, ep.pool)),
+            });
+        } else {
+            const ipam = @import("../network/ipam.zig");
+            const generated = ipam.networkId(name, ipam.lanePool(@intCast(lane)));
+            const id: []const u8 = if (self.id.len != 0) self.id else &generated;
+            try writer.write(.{
+                .DriverOpts = opts,
+                .WickBindingDefault = if (self.binding_defaults[lane]) |bind_ip| bind_ip.text() else null,
+                .WickNetworkLabels = metadata,
+                .GwPriority = self.gateway_priorities[lane],
+                .IPAMConfig = if (local != null) config else null,
+                .MacAddress = text,
+                .IPAddress = address,
+                .NetworkID = id,
+                .Aliases = aliases,
+            });
+        }
     }
 };
+
+pub fn namespacePeer(self: *const Detached) ?PidPeer {
+    var peer = self.pid_peer orelse self.network_peer orelse self.ipc_peer orelse return null;
+    peer.kind = protocol.NamespaceJoin.encode(.{
+        .pid = self.pid_peer != null,
+        .network = self.network_peer != null,
+        .ipc = self.ipc_peer != null,
+    });
+    return peer;
+}
+
+fn inspectDrops(self: *const Detached) @import("../container/capabilities.zig").Drops {
+    if (!self.dropped.empty()) return self.dropped;
+    return .{ .all = !std.mem.eql(u8, self.user.get(), "0:0") };
+}
+
+fn inspectIpcMode(self: *const Detached, buffer: []u8) ![]const u8 {
+    if (self.ipc_peer) |peer| return std.fmt.bufPrint(buffer, "container:{s}", .{peer.id});
+    if (self.ipc_shareable) return "shareable";
+    return if (self.explicit_private_ipc) "private" else "";
+}
+
+fn inspectPidMode(self: *const Detached, buffer: []u8) ![]const u8 {
+    if (self.pid_peer) |peer| return std.fmt.bufPrint(buffer, "container:{s}", .{peer.id});
+    if (self.host_pid) return "host";
+    return if (self.explicit_private_pid) "private" else "";
+}
+
+fn inspectNetworkMode(self: *const Detached, online: bool, name: []const u8) []const u8 {
+    if (self.host_network) return "host";
+    if (self.private) return name;
+    return if (online) "default" else "none";
+}
+
+// The settings limit bounds argv, env and cwd together. Inspect emits
+// argv twice and the pre-encoded environment and directory once.
+const InspectBuffer = [
+    24576 + @import("../network/NetworkLabels.zig").bytes_max + @import("../network/Auxiliary.zig").bytes_max + 8 * 240 + mounts_api.limit * 2048 + 40 * @import("../network/Exposed.zig").limit + @import("../compose/dependency_label.zig").max_bytes + @import("../container/labels.zig").bytes_max + @import("../compose/wire.zig").ProjectSource.bytes_max + 5120 + 64 +
+        @import("../container/Annotations.zig").bytes_max +
+        2 * @import("../container/launch.zig").settings_max
+]u8;
+
+// Engine API v1.52 ContainerInspect.HostConfig.Mounts carries the
+// requested options that the top-level MountPoint view omits.
+const StorageMounts = struct {
+    entries: []const StoredMount,
+
+    pub fn jsonStringify(self: StorageMounts, writer: *std.json.Stringify) !void {
+        try writer.beginArray();
+        for (self.entries) |*entry| {
+            if (entry.bind and !entry.image_mount) continue;
+            const subpath = entry.subpath[0..entry.subpath_len];
+            const target = entry.target[0..entry.target_len];
+            if (entry.image_mount) {
+                try writer.write(.{
+                    .Type = "image",
+                    .Source = entry.name(),
+                    .Target = target,
+                    .ReadOnly = true,
+                    .ImageOptions = .{ .Subpath = subpath },
+                });
+            } else {
+                try writer.write(.{
+                    .Type = "volume",
+                    .Source = entry.name(),
+                    .Target = target,
+                    .ReadOnly = entry.read_only,
+                    .VolumeOptions = .{ .Subpath = subpath, .NoCopy = entry.no_copy },
+                });
+            }
+        }
+        try writer.endArray();
+    }
+};
+
+const InspectMount = struct {
+    Type: []const u8 = "volume",
+    Driver: []const u8 = "local",
+    Name: []const u8,
+    Source: []const u8,
+    Destination: []const u8,
+    RW: bool,
+};
+
+fn inspectMounts(
+    self: *const Detached,
+    server: *const Server,
+    paths: *[mounts_api.limit][1281]u8,
+    mounts: *[mounts_api.limit]InspectMount,
+) ![]const InspectMount {
+    for (self.mounts[0..self.mount_count], 0..) |*item, i| {
+        const src = if (item.image_mount or !item.bind or std.mem.startsWith(u8, item.name(), "/")) item.name() else if (item.source_len == 0)
+            server.project.?.path
+        else
+            try std.fmt.bufPrint(&paths[i], "{s}/{s}", .{ server.project.?.path, item.name() });
+        mounts[i] = .{
+            .Type = if (item.image_mount) "image" else if (item.bind) "bind" else "volume",
+            .Driver = if (item.bind) "" else "local",
+            .Source = src,
+            .Name = if (item.bind) "" else item.name(),
+            .Destination = item.target[0..item.target_len],
+            .RW = !item.read_only,
+        };
+    }
+    return mounts[0..self.mount_count];
+}
+
+fn inspectEndpoints(self: *const Detached, server: *const Server, buffer: *[network_max]u8) Networks {
+    var result = self.networks(server, buffer);
+    result.auxiliary = &self.auxiliary;
+    result.binding_defaults = self.binding_defaults;
+    result.network_labels = &self.network_labels;
+    return result;
+}
 
 pub fn inspect(
     self: *const Detached,
@@ -532,63 +814,38 @@ pub fn inspect(
     id: []const u8,
     sizes: ?@import("../container/inspect_size.zig").Sizes,
 ) !void {
+    var mount_buffer: [48]u8 = undefined;
+    var network_peer_buffer: ["container:".len + 64]u8 = undefined;
+    var ipc_buffer: ["container:".len + 64]u8 = undefined;
     var pid_buffer: ["container:".len + 64]u8 = undefined;
-    const pid_mode: []const u8 = if (self.pid_peer) |peer|
-        try std.fmt.bufPrint(&pid_buffer, "container:{s}", .{peer.id})
-    else if (self.host_pid) "host" else if (self.explicit_private_pid) "private" else "";
     var timestamp: [31]u8 = undefined;
     var health_args: [33][]const u8 = undefined;
     var network_buffer: [network_max]u8 = undefined;
-    const endpoints = self.networks(server, &network_buffer);
+    const endpoints = self.inspectEndpoints(server, &network_buffer);
     const Command = @import("../container/Command.zig");
     var args_buffer: [Command.count_max][]const u8 = undefined;
     const argv = self.command.argv(&args_buffer);
     const parts = self.command.parts(argv);
-    // The settings limit bounds argv, env and cwd together. Inspect emits
-    // argv twice and the pre-encoded environment and directory once.
-    var buffer: [
-        24576 + @import("../container/labels.zig").bytes_max + 5120 + 64 +
-            @import("../container/Annotations.zig").bytes_max +
-            2 * @import("../container/launch.zig").settings_max
-    ]u8 = undefined;
+    // Safety: only the prefix initialized by the fixed writer is sent.
+    var buffer: InspectBuffer = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     const name = if (self.name_len == 0) id else self.name[0..self.name_len];
     var full: [65]u8 = undefined;
-    const Mount = struct {
-        Type: []const u8 = "volume",
-        Driver: []const u8 = "local",
-        Name: []const u8,
-        Source: []const u8,
-        Destination: []const u8,
-        RW: bool,
-    };
     var paths: [mounts_api.limit][1281]u8 = undefined;
-    var mounts: [mounts_api.limit]Mount = undefined;
-    for (self.mounts[0..self.mount_count], 0..) |*item, i| {
-        const src = if (!item.bind or std.mem.startsWith(u8, item.name(), "/")) item.name() else if (item.source_len == 0)
-            server.project.?.path
-        else
-            try std.fmt.bufPrint(&paths[i], "{s}/{s}", .{ server.project.?.path, item.name() });
-        mounts[i] = .{
-            .Type = if (item.bind) "bind" else "volume",
-            .Driver = if (item.bind) "" else "local",
-            .Source = src,
-            .Name = if (item.bind) "" else item.name(),
-            .Destination = item.target[0..item.target_len],
-            .RW = !item.read_only,
-        };
-    }
+    var mounts: [mounts_api.limit]InspectMount = undefined;
     try std.json.Stringify.value(.{
-        .Mounts = mounts[0..self.mount_count],
+        .Mounts = try self.inspectMounts(server, &paths, &mounts),
         .Id = id,
         .Name = try std.fmt.bufPrint(&full, "/{s}", .{name}),
         .Path = if (argv.len != 0) argv[0] else "",
         .Args = if (argv.len != 0) argv[1..] else argv,
         .Config = .{
+            .ExposedPorts = self.exposed,
             .Entrypoint = parts.entrypoint,
             .Cmd = parts.cmd,
             .Env = self.environment,
             .WorkingDir = parts.working_dir,
+            .Domainname = self.domainname[0..self.domain_len],
             .Hostname = self.hostname[0..self.hostname_len],
             .Healthcheck = self.probe.load(&health_args),
             .Tty = self.tty,
@@ -600,30 +857,57 @@ pub fn inspect(
             .Image = self.image[0..self.image_len],
             .User = self.user.get(),
             .StopSignal = self.stop_signal.get(),
+            .StopTimeout = self.stop_timeout,
         },
         .RestartCount = self.restart_count,
         .HostConfig = .{
+            .Mounts = StorageMounts{ .entries = self.mounts[0..self.mount_count] },
             .Annotations = self.annotations,
+            .LogConfig = self.logs.config,
             .RestartPolicy = self.policy.wire(),
             .AutoRemove = server.automatic,
             .PortBindings = @import("../network/publish.zig").Ports{ .bindings = server.requested_bindings.slice() },
+            .Links = self.links,
+            .Dns = self.dns_servers,
+            .DnsSearch = self.dns_search,
+            .DnsOptions = self.dns_options,
             .ExtraHosts = self.extra_hosts,
-            .NetworkMode = if (self.host_network) "host" else if (self.private) endpoints.name else if (server.online) "default" else "none",
-            .PidMode = pid_mode,
+            .NetworkMode = if (self.network_peer) |peer|
+                try std.fmt.bufPrint(&network_peer_buffer, "container:{s}", .{peer.id})
+            else
+                self.inspectNetworkMode(server.online, endpoints.name),
+            .IpcMode = try self.inspectIpcMode(&ipc_buffer),
+            .PidMode = try self.inspectPidMode(&pid_buffer),
             .Privileged = false,
             .ReadonlyRootfs = self.read_only_root,
-            .Tmpfs = if (self.private_tmp) .{ .@"/tmp" = "" } else null,
+            .ShmSize = self.mount_limits.shm,
+            .StorageOpt = if (self.mount_limits.upper) |bytes| .{ .size = try std.fmt.bufPrint(&mount_buffer, "{d}", .{bytes}) } else null,
+            .Tmpfs = if (self.private_tmp) @import("../container/MountLimits.zig").Wire{ .limits = &self.mount_limits } else null,
             .CapAdd = self.added,
-            .CapDrop = if (std.mem.eql(u8, self.user.get(), "0:0")) @as([]const []const u8, &.{}) else @as([]const []const u8, &.{"ALL"}),
+            .CapDrop = self.inspectDrops(),
             .SecurityOpt = &[_][]const u8{"no-new-privileges"},
             .PidsLimit = self.limits.pids,
+            .Ulimits = self.process_limits.slice(),
+            .Sysctls = self.sysctls,
+            .GroupAdd = self.group_add,
+            .Umask = self.process_limits.mask,
+            .Init = self.container_init,
             .BlkioWeight = @as(u16, 0),
+            .CgroupnsMode = if (self.limits.cgroup_mode == .default) "" else @tagName(self.limits.cgroup_mode),
             .CgroupParent = if (self.limits.parent) |*parent| parent.get() else "",
+            .MemorySwap = self.limits.memory_swap,
+            .CpusetCpus = self.cpuset[0..self.cpuset_len],
+            .OomScoreAdj = self.limits.oom_score,
+            .MemoryReservation = self.limits.reservation_bytes,
+            .CpuShares = self.limits.cpu_shares,
             .Memory = self.limits.memory_bytes,
             .NanoCpus = self.limits.nano_cpus,
+            .CpuPeriod = self.limits.cpu_period_us,
+            .CpuQuota = self.limits.cpu_quota_us,
         },
         .NetworkSettings = .{ .Networks = endpoints, .Ports = @import("../network/publish.zig").Ports{
             .bindings = if (server.state == .running) server.bindings.slice() else &.{},
+            .exposed = if (server.state == .running) self.exposed.slice() else &.{},
         } },
         .State = .{
             .Pid = self.guest_pid,
@@ -660,7 +944,7 @@ fn handleInspect(
 // Wick pool v1 P carries the last exit code while waiting, then + after
 // successful setup. The slot, waiters, logs and port reservations survive.
 pub fn policyFrame(self: *Detached, server: *Server, data: []const u8) !void {
-    if (self.policy.mode == .no) return error.BadGuestFrame;
+    if (self.policy.mode == .no or self.manual_handoff) return error.BadGuestFrame;
     if (std.mem.eql(u8, data, "+")) {
         if (!self.restarting) return error.BadGuestFrame;
         self.restarting = false;
@@ -692,6 +976,10 @@ pub fn blocksExec(self: *const Detached) bool {
 
 pub fn completeControl(self: *Detached, success: bool) void {
     if (self.control_fd < 0) return;
+    if (self.manual_handoff and success) {
+        self.restarting = false;
+        self.manual_handoff = false;
+    }
     if (success) {
         if (self.control >= Lifecycle.restart) {
             self.resetHealth();
@@ -715,7 +1003,11 @@ const StopOptions = struct {
     signal: ?u8 = null,
 
     fn parse(path: []const u8) !StopOptions {
-        var result = StopOptions{};
+        return parseDefault(path, 10);
+    }
+
+    fn parseDefault(path: []const u8, fallback_s: u8) !StopOptions {
+        var result = StopOptions{ .seconds = fallback_s };
         const at = std.mem.findScalar(u8, path, '?') orelse return result;
         var parts = std.mem.splitScalar(u8, path[at + 1 ..], '&');
         var timeout = false;
@@ -740,8 +1032,12 @@ pub fn graceSeconds(path: []const u8) !u8 {
     return (try StopOptions.parse(path)).seconds;
 }
 
+fn stopOptions(self: *const Detached, path: []const u8) !StopOptions {
+    return StopOptions.parseDefault(path, self.stop_timeout orelse 10);
+}
+
 fn queueStop(self: *Detached, fd: i32, path: []const u8, kill: bool) !void {
-    const options = if (kill) StopOptions{ .seconds = 0 } else try StopOptions.parse(path);
+    const options = if (kill) StopOptions{ .seconds = 0 } else try self.stopOptions(path);
     self.stop_override = options.signal;
     self.grace = options.seconds;
     self.stop_fd = fd;
@@ -780,38 +1076,42 @@ pub fn handle(
             try Server.respond(fd, "304 Not Modified", "");
             return true;
         }
-        const conflict = "{\"message\":\"container lifecycle conflict\"}";
-        if (server.state != .running or self.stop_fd >= 0 or self.control_fd >= 0) {
-            try Server.respond(fd, "409 Conflict", conflict);
-            return true;
-        }
-        const query = request.path[std.mem.indexOfScalar(u8, request.path, '?') orelse request.path.len ..];
-        const sig = if (kill) try Lifecycle.signal(query) else 0;
-        if (sig == 9 or std.mem.eql(u8, action, "/stop")) {
-            try self.queueStop(fd, request.path, kill);
-            return true;
-        }
-        const restart = std.mem.eql(u8, action, "/restart");
-        const thaw = std.mem.eql(u8, action, "/unpause");
-        // A live export retains its grant across in-place pool restart.
-        // Replica and writeback sessions require a fresh sync boundary.
-        const needs_sync = self.project and (server.pool == null or
-            server.project.?.replica or server.project.?.writeback);
-        if (self.restarting or self.paused != thaw or (restart and ((server.pool == null and server.online) or
-            self.attach.mode.attached() or server.execution.state == .running or
-            self.stats.fd >= 0 or server.refresh != .idle or needs_sync)))
-        {
-            try Server.respond(fd, "409 Conflict", conflict);
-            return true;
-        }
-        if (!kill and !restart and query.len != 0) return error.UnsupportedQuery;
-        const options = if (restart) try StopOptions.parse(request.path) else StopOptions{};
-        self.restart_override = options.signal;
-        self.control = if (kill) sig else if (restart) Lifecycle.restart + options.seconds else if (thaw) Lifecycle.unpause else Lifecycle.pause;
-        self.pending_control = true;
-        self.control_fd = fd;
+        try self.queueControl(server, fd, request.path, action, kill);
     } else return false;
     return true;
+}
+
+fn queueControl(self: *Detached, server: *Server, fd: i32, path: []const u8, action: []const u8, kill: bool) !void {
+    const conflict = "{\"message\":\"container lifecycle conflict\"}";
+    if (server.state != .running or self.stop_fd >= 0 or self.control_fd >= 0) {
+        try Server.respond(fd, "409 Conflict", conflict);
+        return;
+    }
+    const query = path[std.mem.indexOfScalar(u8, path, '?') orelse path.len ..];
+    const sig = if (kill) try Lifecycle.signal(query) else 0;
+    if (sig == 9 or std.mem.eql(u8, action, "/stop")) {
+        try self.queueStop(fd, path, kill);
+        return;
+    }
+    const restart = std.mem.eql(u8, action, "/restart");
+    const thaw = std.mem.eql(u8, action, "/unpause");
+    // A live export retains its grant across in-place pool restart.
+    // Replica and writeback sessions require a fresh sync boundary.
+    const needs_sync = self.project and (server.pool == null or
+        server.project.?.replica or server.project.?.writeback);
+    if (self.restarting or self.paused != thaw or (restart and ((server.pool == null and server.online) or
+        server.execution.state == .running or
+        self.stats.fd >= 0 or server.refresh != .idle or needs_sync)))
+    {
+        try Server.respond(fd, "409 Conflict", conflict);
+        return;
+    }
+    if (!kill and !restart and query.len != 0) return error.UnsupportedQuery;
+    const options = if (restart) try self.stopOptions(path) else StopOptions{};
+    self.restart_override = options.signal;
+    self.control = if (kill) sig else if (restart) Lifecycle.restart + options.seconds else if (thaw) Lifecycle.unpause else Lifecycle.pause;
+    self.pending_control = true;
+    self.control_fd = fd;
 }
 
 pub fn canRemoveRunning(self: *const Detached, force: bool) bool {
@@ -1130,6 +1430,9 @@ test "restart notifications require ordered transitions and an enabled policy" {
 
 test "stop and restart accept signal and timeout in either order" {
     const t = std.testing;
+    try t.expectEqual(0, (try StopOptions.parseDefault("/stop", 0)).seconds);
+    try t.expectEqual(5, (try StopOptions.parseDefault("/restart?signal=10", 5)).seconds);
+    try t.expectEqual(2, (try StopOptions.parseDefault("/stop?t=2", 5)).seconds);
     const expected = StopOptions{ .seconds = 2, .signal = 10 };
     try t.expectEqual(expected, try StopOptions.parse("/stop?signal=SIGUSR1&t=2"));
     try t.expectEqual(expected, try StopOptions.parse("/restart?t=2&signal=10"));
@@ -1169,4 +1472,68 @@ test "endpoint inspection includes the primary name and explicit aliases once" {
     const json = try std.json.Stringify.valueAlloc(t.allocator, aliases, .{});
     defer t.allocator.free(json);
     try t.expectEqualStrings("[\"target\",\"alpha\",\"beta\"]", json);
+}
+
+test "endpoint inspection retains signed gateway priorities per bridge" {
+    const t = std.testing;
+    var view = Networks{ .layout = "back,front", .membership = 3 };
+    var limits: [8]@import("../network/ipam.zig").Reservations = @splat(.{});
+    limits[1].requested = true;
+    limits[1].dynamic = .{ .base = 0xac1c0040, .prefix = 26 };
+    view.reservations = &limits;
+    @memcpy(view.interface_names[1][0..5], "data0");
+    view.link_local = .{ .lane = 1 };
+    view.link_local.?.ips[0] = 0xa9fe0506;
+    view.gateway_priorities[0] = -1;
+    view.gateway_priorities[1] = 4;
+    view.endpoints[1] = .{ .ip = 0xac1c0007, .pool = try @import("../network/ipam.zig").Pool.init("172.28.0.0/24", null) };
+    const data = try std.json.Stringify.valueAlloc(t.allocator, view, .{});
+    defer t.allocator.free(data);
+    const Endpoint = struct {
+        GwPriority: i64,
+        IPAddress: []const u8,
+        DriverOpts: ?struct { @"com.docker.network.endpoint.ifname": []const u8 },
+        IPAMConfig: ?struct { IPv4Address: []const u8, LinkLocalIPs: []const []const u8 },
+        WickIPRange: ?[]const u8 = null,
+    };
+    const parsed = try std.json.parseFromSlice(struct { back: Endpoint, front: Endpoint }, t.allocator, data, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try t.expectEqual(-1, parsed.value.back.GwPriority);
+    try t.expectEqual(4, parsed.value.front.GwPriority);
+    const front = parsed.value.front;
+    try t.expectEqualStrings("", front.IPAddress);
+    try t.expectEqualStrings("172.28.0.7", front.IPAMConfig.?.IPv4Address);
+    try t.expectEqualStrings("169.254.5.6", front.IPAMConfig.?.LinkLocalIPs[0]);
+    try t.expectEqualStrings("172.28.0.64/26", front.WickIPRange.?);
+    try t.expectEqualStrings("data0", front.DriverOpts.?.@"com.docker.network.endpoint.ifname");
+    try t.expect(parsed.value.back.IPAMConfig == null);
+}
+
+test "endpoint inspection hides aliases outside the selected bridge" {
+    const t = std.testing;
+    var aliases = EndpointAliases{ .container = "box" };
+    try aliases.extra.appendScoped("02:api", 3);
+    try aliases.extra.appendScoped("01:web", 3);
+    for ([_][]const u8{ "[\"box\",\"web\"]", "[\"box\",\"api\"]" }, 0..) |expected, lane| {
+        aliases.lane = @intCast(lane);
+        const json = try std.json.Stringify.valueAlloc(t.allocator, aliases, .{});
+        defer t.allocator.free(json);
+        try t.expectEqualStrings(expected, json);
+    }
+}
+
+test "inspect keeps volume and image options separate from binds" {
+    const t = std.testing;
+    var state: Detached = .{};
+    state.setMounts(&.{
+        .{ .name = "assets:local", .target = "/assets", .source = .image, .relative = "static", .read_only = true },
+        .{ .name = "db", .target = "/data", .relative = "rows", .no_copy = true },
+        .{ .name = "/tmp/local", .target = "/local", .source = .local },
+    });
+    const view = StorageMounts{ .entries = state.mounts[0..state.mount_count] };
+    const data = try std.json.Stringify.valueAlloc(t.allocator, view, .{});
+    defer t.allocator.free(data);
+    try t.expect(std.mem.indexOf(u8, data, "\"ImageOptions\":{\"Subpath\":\"static\"}") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"VolumeOptions\":{\"Subpath\":\"rows\",\"NoCopy\":true}") != null);
+    try t.expect(std.mem.indexOf(u8, data, "/local") == null);
 }

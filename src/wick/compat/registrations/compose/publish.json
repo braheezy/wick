@@ -1,0 +1,1 @@
+{"flags":["app","dry-run","insecure-registry","oci-version","resolve-image-digests","with-env","yes"],"allow_false":["app","dry-run","insecure-registry","resolve-image-digests","with-env","yes"]}

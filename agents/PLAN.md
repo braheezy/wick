@@ -87,8 +87,10 @@ alone does not establish engine support.
    Compose terminal exec, resize, interrupt and terminal restoration.
    Verify [Develop watch](COMPOSE.md#develop-and-watch) with
    `python3 -B src/wick/harness/compose_watch_test.py zig-out/bin/wick`.
-   Remaining watch work includes large-file streaming, directory metadata,
-   service log multiplexing and scoped dangling-image cleanup.
+   Verify large-file sync in the managed guest. For disposable socket
+   coverage run `compose_watch_sync_test.py` and `compose_menu_test.py`
+   from the same harness directory with the client path. These cover
+   streaming, filters, foreground logs and standalone Watch actions.
    The curl fixture uses 8080. Check private port 80 binds, hostname
    consistency and log reopening with `src/wick/harness/ephemeral_test.py`.
 2. Extend Docker lifecycle tests for ephemeral loopback ports and

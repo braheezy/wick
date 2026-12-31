@@ -34,12 +34,15 @@ def respond(listener, route, requests=None):
     return conn
 
 
-def exercise(binary, cwd, listener, mode, color=False, fail=False, aggregate=False):
+def exercise(binary, cwd, listener, mode, color=False, fail=False, aggregate=False, from_env=False):
     command = [binary, "compose", "pull"]
     env = dict(HOME=str(cwd), TERM="xterm-256color", DOCKER_HOST=f"unix://{cwd}/sock")
     if not color:
         env["NO_COLOR"] = "1"
-    if mode:
+    if from_env:
+        env["COMPOSE_PROGRESS"] = mode
+    elif mode:
+        env["COMPOSE_PROGRESS"] = "invalid"
         command += ["--progress", mode]
     master, slave = pty.openpty()
     resize(slave, 110 if aggregate else 90)
@@ -89,7 +92,9 @@ def exercise(binary, cwd, listener, mode, color=False, fail=False, aggregate=Fal
                     assert rows[1]["transfer"] == message["wickTransfer"]
                     assert rows[1]["estimate"]["remaining"] == 1572864
                 assert rows[-1]["phase"] == ("failed" if fail else "completed")
-            if mode == "quiet":
+            if mode == "tty":
+                assert b"\x1b[" in data and b"alpine" in data, data
+            if mode in ("quiet", "none"):
                 assert data == b"", data
             if mode == "plain":
                 assert data == b"Pulled alpine\n", data
@@ -235,6 +240,10 @@ if __name__ == "__main__":
         (home / "compose.yaml").write_text("services: {db: {image: alpine}}\n")
         for progress in ("plain", "quiet", "json", None):
             exercise(binary_path, home, server, progress)
+        for progress in ("tty", "none", "json", "plain"):
+            exercise(binary_path, home, server, progress, from_env=True)
+        exercise(binary_path, home, server, "tty")
+        exercise(binary_path, home, server, "none")
         exercise(binary_path, home, server, "json", fail=True)
         exercise(binary_path, home, server, None, color=True)
         for progress in (None, "auto", "json"):

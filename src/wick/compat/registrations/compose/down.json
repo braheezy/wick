@@ -1,1 +1,1 @@
-{"flags": ["dry-run", "remove-orphans", "rmi", "timeout", "volumes"], "allow_false": ["remove-orphans"]}
+{"flags": ["dry-run", "remove-orphans", "rmi", "timeout", "volumes"], "allow_false": ["dry-run", "remove-orphans", "volumes"]}

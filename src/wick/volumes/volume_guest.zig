@@ -110,7 +110,7 @@ pub const Trees = struct {
 // Linux v6.12.121 include/uapi/linux/mount.h mount_attr version 0.
 // Apply flags on the detached descriptor before publishing it. Resolving
 // an absolute target again could follow a concurrent rename in a parent.
-fn protect(fd: i32) !void {
+pub fn protect(fd: i32) !void {
     const attrs = [4]u64{ 1 | 2 | 4 | 8, 0, 0, 0 }; // RDONLY, NOSUID, NODEV, NOEXEC
     if (linux.syscall5(.mount_setattr, @intCast(fd), @intFromPtr(""), linux.AT.EMPTY_PATH, @intFromPtr(&attrs), @sizeOf(@TypeOf(attrs))) != 0) return error.ReadOnlyVolume;
 }
@@ -173,8 +173,27 @@ fn localTree(io: Io, volume: mounts.Named) !i32 {
     return cloneTree(dir.handle);
 }
 
+// Linux 6.12.121 open_tree(2) clones only the selected immutable tree.
+// The pool keeps the digest pinned through the last container removal.
+fn imageTree(io: Io, volume: mounts.Named) !i32 {
+    const base = volume.image_base orelse return error.InvalidBase;
+    if (base.index >= @import("../transport/slots.zig").base_max or base.manifest.len != 64) return error.InvalidBase;
+    var buf: [64]u8 = undefined;
+    const root_path = try std.fmt.bufPrint(&buf, "/bases/base{d}", .{@as(u16, base.index) + 1});
+    const root_dir = try Io.Dir.openDirAbsolute(io, root_path, .{ .follow_symlinks = false, .iterate = true });
+    defer root_dir.close(io);
+    if (linux.flock(root_dir.handle, std.posix.LOCK.SH) != 0) return error.BaseLock;
+    var marker: [65]u8 = undefined;
+    if (!std.mem.eql(u8, try root_dir.readFile(io, "ready", &marker), base.manifest)) return error.ImageChanged;
+    const tree = try root_dir.openDir(io, "tree", .{ .follow_symlinks = false, .iterate = true });
+    defer tree.close(io);
+    if (volume.relative.len != 0) return cloneSubdirectory(tree, volume.relative);
+    return cloneTree(tree.handle);
+}
+
 pub fn prepare(io: Io, volume: mounts.Named) !i32 {
     try volume.validate();
+    if (volume.source == .image) return imageTree(io, volume);
     if (volume.source.localBind()) return localTree(io, volume);
     if (volume.source == .writeback) {
         const tree = try @import("../workspace/writeback_guest.zig").prepare(io);
@@ -197,7 +216,28 @@ pub fn prepare(io: Io, volume: mounts.Named) !i32 {
     defer dir.close(io);
     const selected = try dir.openDir(io, volume.name, .{ .follow_symlinks = false, .iterate = true });
     defer selected.close(io);
+    if (volume.relative.len != 0) return cloneSubdirectory(selected, volume.relative);
     return cloneTree(selected.handle);
+}
+
+// Linux v6.12.121 include/uapi/linux/openat2.h, fs/open.c do_sys_openat2.
+// Resolve the whole path in one confined lookup even if another container
+// renames components. Never fall back to walking an unchecked path.
+fn cloneSubdirectory(parent: Io.Dir, relative: []const u8) !i32 {
+    const OpenHow = extern struct { flags: u64, mode: u64, resolve: u64 };
+    comptime std.debug.assert(@sizeOf(OpenHow) == 24 and @offsetOf(OpenHow, "resolve") == 16);
+    const no_xdev = 0x01;
+    const no_symlinks = 0x04;
+    const beneath = 0x08;
+    const flags = linux.O{ .DIRECTORY = true, .CLOEXEC = true, .PATH = true };
+    const how = OpenHow{ .flags = @as(u32, @bitCast(flags)), .mode = 0, .resolve = no_xdev | no_symlinks | beneath };
+    var buffer: [257]u8 = undefined;
+    const subdir = try std.fmt.bufPrintSentinel(&buffer, "{s}", .{relative}, 0);
+    const raw = linux.syscall4(.openat2, @intCast(parent.handle), @intFromPtr(subdir.ptr), @intFromPtr(&how), @sizeOf(OpenHow));
+    if (raw > std.math.maxInt(i32)) return error.InvalidVolumeSubpath;
+    const fd: i32 = @intCast(raw);
+    defer if (linux.close(fd) != 0) std.process.exit(64);
+    return cloneTree(fd);
 }
 
 // Linux v6.12.121 fs/namespace.c open_tree(OPEN_TREE_CLONE).
@@ -229,7 +269,7 @@ fn guestTree(entry: mounts.Named, slot: u16) !i32 {
     return cloneTree(@intCast(fd));
 }
 
-fn cloneTree(fd: i32) !i32 {
+pub fn cloneTree(fd: i32) !i32 {
     const open_tree_clone = 1;
     const flags = open_tree_clone | linux.AT.EMPTY_PATH | @as(u32, @bitCast(linux.O{ .CLOEXEC = true }));
     const raw = linux.syscall3(.open_tree, @intCast(fd), @intFromPtr(""), flags);

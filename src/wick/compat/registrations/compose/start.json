@@ -1,1 +1,1 @@
-{"flags": ["dry-run", "wait", "wait-timeout"], "allow_false": ["wait"]}
+{"flags": ["dry-run", "wait", "wait-timeout"], "allow_false": ["dry-run", "wait"]}

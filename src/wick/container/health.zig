@@ -14,11 +14,24 @@ pub const Config = struct {
     StartInterval: u64 = 0,
     Retries: u16 = 0,
 
-    pub fn resolve(image: ?Config, override: ?Config) !?Config {
+    // Moby v28.5.1 daemon/commit.go merge. A disabled check still
+    // retains inherited timing metadata for inspect and image commit.
+    fn merged(image: ?Config, override: ?Config) Config {
         var config = override orelse Config{};
         const base = image orelse Config{};
         const test_argv = config.Test orelse &.{};
         if (test_argv.len == 0) config.Test = base.Test;
+        inline for (.{ "Interval", "Timeout", "StartPeriod", "StartInterval", "Retries" }) |key| {
+            if (@field(config, key) == 0) @field(config, key) = @field(base, key);
+        }
+        return config;
+    }
+
+    pub fn resolve(image: ?Config, override: ?Config) !?Config {
+        return merged(image, override).active();
+    }
+
+    fn active(config: Config) !?Config {
         const args = config.Test orelse return null;
         if (args.len == 0) return null;
         if (std.mem.eql(u8, args[0], "NONE")) {
@@ -35,21 +48,32 @@ pub const Config = struct {
             if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidHealthTest;
             left -= arg.len + 1;
         }
-        inline for (.{ "Interval", "Timeout", "StartPeriod", "StartInterval", "Retries" }) |key| {
-            if (@field(config, key) == 0) @field(config, key) = @field(base, key);
-        }
         _ = try Timing.init(config);
         return config;
     }
 };
 
 const test_max = 2048;
-// Launch decoding borrows an image arena. Keep a pointer-free copy in the
+// Launch decoding borrows an image arena. Keep a self-contained copy in the
 // host slot for inspect, including when that slot moves during create.
 pub const Stored = struct {
     config: Config = .{},
     bytes: [test_max]u8 = undefined,
     len: usize = 0,
+
+    // len tracks runnable probes only. Inactive checks use static
+    // storage so no request or image slices escape their arena.
+    pub fn resolve(self: *Stored, image: ?Config, override: ?Config) !?Config {
+        const cfg = Config.merged(image, override);
+        if (try cfg.active()) |probe| {
+            self.save(probe);
+            return probe;
+        }
+        self.len = 0;
+        self.config = cfg;
+        self.config.Test = if (cfg.Test == null or cfg.Test.?.len == 0) null else &.{"NONE"};
+        return null;
+    }
 
     pub fn save(self: *Stored, cfg: Config) void {
         self.config = cfg;
@@ -64,7 +88,7 @@ pub const Stored = struct {
     }
 
     pub fn load(self: *const Stored, args: *[33]Str) ?Config {
-        if (self.len == 0) return null;
+        if (self.len == 0) return if (self.config.Test != null) self.config else null;
         var iter = std.mem.splitScalar(u8, self.bytes[0 .. self.len - 1], 0);
         var n: usize = 0;
         while (iter.next()) |arg| : (n += 1) args[n] = arg;
@@ -83,8 +107,8 @@ pub const Timing = struct {
 
     fn duration(ns: u64, fallback_ms: i32) !i32 {
         if (ns == 0) return fallback_ms;
-        if (ns % ms != 0 or ns > max_ms * ms) return error.InvalidHealthDuration;
-        return @intCast(ns / ms);
+        if (ns < ms or ns > max_ms * ms) return error.InvalidHealthDuration;
+        return @intCast((ns + ms - 1) / ms);
     }
 
     pub fn init(cfg: Config) !Timing {
@@ -112,6 +136,13 @@ pub const State = struct {
     }
 };
 
+test "health scheduling rounds up fractional milliseconds after checking bounds" {
+    try std.testing.expectEqual(30000, try Timing.duration(0, 30000));
+    try std.testing.expectEqual(101, try Timing.duration(100 * ms + 1, 30000));
+    try std.testing.expectError(error.InvalidHealthDuration, Timing.duration(ms - 1, 30000));
+    try std.testing.expectError(error.InvalidHealthDuration, Timing.duration(max_ms * ms + 1, 30000));
+}
+
 test "failure grace ends at first success and recovery clears the streak" {
     const t = std.testing;
     const timing = try Timing.init(.{ .StartPeriod = 200 * ms, .Retries = 2 });
@@ -132,13 +163,19 @@ test "image command inheritance, owned inspect data and explicit disable" {
     const t = std.testing;
     const base = Config{ .Test = &.{ "CMD", "true", "" }, .Interval = ms * 500 };
     var stored = Stored{};
-    stored.save((try Config.resolve(base, .{ .Retries = 4 })).?);
+    try t.expect(try stored.resolve(base, .{ .Retries = 4 }) != null);
     var args: [33]Str = undefined;
     const config = stored.load(&args).?;
     try t.expectEqual(4, config.Retries);
     try t.expectEqual(500 * ms, config.Interval);
     try t.expectEqualStrings("", config.Test.?[2]);
-    try t.expect(try Config.resolve(base, .{ .Test = &.{"NONE"} }) == null);
+    try t.expect(try stored.resolve(base, .{ .Test = &.{"NONE"} }) == null);
+    try t.expectEqual(0, stored.len);
+    const disabled = stored.load(&args).?;
+    try t.expectEqualStrings("NONE", disabled.Test.?[0]);
+    try t.expectEqual(500 * ms, disabled.Interval);
+    try t.expect(try stored.resolve(null, null) == null);
+    try t.expect(stored.load(&args) == null);
     try t.expectError(error.InvalidHealthDuration, Config.resolve(base, .{ .Timeout = 1 }));
     try t.expectError(error.InvalidHealthTest, Config.resolve(null, .{ .Test = &.{"CMD"} }));
 }

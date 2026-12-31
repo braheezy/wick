@@ -17,6 +17,8 @@ pub const Options = struct {
     builder: ?Str = null,
     directory: Str = ".",
     print: bool = false,
+    managed_gateway: bool = false,
+    default_platform: Str = "",
     check: bool = false,
     push: bool = false,
     quiet: bool = false,
@@ -44,11 +46,8 @@ pub const Options = struct {
                 continue;
             };
             switch (flag) {
-                .progress => {
-                    if (self.progress_mode != null) return error.Usage;
-                    self.progress_mode = token.value;
-                },
-                .print => self.print = true,
+                .progress => self.progress_mode = token.value,
+                .print => self.print = eq(u8, arg, "true"),
                 .quiet => self.quiet = eq(u8, arg, "true"),
                 .sbom => self.sbom = arg,
                 .provenance => self.provenance = arg,
@@ -65,10 +64,10 @@ pub const Options = struct {
                 .@"force-rm", .@"no-rm" => {},
                 // Compose v5.8.1 accepts this classic-builder limit, but Bake ignores it.
                 .memory => try validateMemory(arena, arg),
-                .@"dry-run" => self.dry = true,
-                .@"with-dependencies" => self.dependencies = true,
-                .pull => self.pull = true,
-                .@"no-cache" => self.no_cache = true,
+                .@"dry-run" => self.dry = eq(u8, arg, "true"),
+                .@"with-dependencies" => self.dependencies = eq(u8, arg, "true"),
+                .pull => self.pull = eq(u8, arg, "true"),
+                .@"no-cache" => self.no_cache = eq(u8, arg, "true"),
                 .builder => self.builder = arg,
                 .ssh => self.ssh = arg,
                 .@"build-arg" => {
@@ -130,6 +129,7 @@ fn validateMemoryNumber(arena: Allocator, number: Str) !void {
 }
 
 pub const Selection = struct {
+    for_start: bool = false,
     selected: [model.services_max]bool = @splat(false),
 
     // An explicit build traverses runtime dependencies only on request.
@@ -153,7 +153,7 @@ pub const Selection = struct {
 
     pub fn startupFor(services: Map, runtime: Map, images: []const wire.Image, options: Options) !Selection {
         if (runtime.count() != images.len) return error.MissingImageStatus;
-        var result = Selection{};
+        var result = Selection{ .for_start = true };
         for (runtime.keys(), runtime.values(), images) |key, service, image| {
             const i = services.getIndex(key).?;
             if (@import("replicas.zig").count(service.object) == 0) continue;
@@ -181,7 +181,7 @@ pub const Selection = struct {
                 if (runtime) {
                     if (item.object.get("depends_on")) |deps| {
                         for (deps.object.keys()) |key| {
-                            const j = services.getIndex(key).?;
+                            const j = services.getIndex(key) orelse continue;
                             if (!self.selected[j]) changed = true;
                             self.selected[j] = true;
                         }
@@ -239,11 +239,190 @@ fn targetName(arena: Allocator, services: Map, i: usize) !Str {
     return id;
 }
 
-fn addTag(arena: Allocator, tags: *std.json.Array, seen: *Map, name: Str, push: bool) !void {
-    const canonical = try Ref.buildTag(arena, name, push);
+// Compose v5.8.1 build --print. Allocate identifiers in name order so
+// links to later targets also see the final collision suffix.
+fn documentNames(a: Allocator, services: Map, selection: Selection, preview: bool) ![model.services_max]Str {
+    var result: [model.services_max]Str = @splat("");
+    var keys: [model.services_max]Str = @splat("");
+    var count: usize = 0;
+    for (services.keys(), 0..) |name, i| {
+        if (!selection.selected[i]) continue;
+        if (!preview) {
+            result[i] = try targetName(a, services, i);
+            continue;
+        }
+        keys[count] = name;
+        count += 1;
+    }
+    std.mem.sort(Str, keys[0..count], {}, struct {
+        fn less(_: void, l: Str, r: Str) bool {
+            return std.mem.lessThan(u8, l, r);
+        }
+    }.less);
+    var taken: Map = .empty;
+    for (keys[0..count]) |name| {
+        const storage = try a.alloc(u8, name.len + count);
+        @memcpy(storage[0..name.len], name);
+        std.mem.replaceScalar(u8, storage[0..name.len], '.', '_');
+        @memset(storage[name.len..], '_');
+        var n = name.len;
+        while (taken.contains(storage[0..n])) n += 1;
+        result[services.getIndex(name).?] = storage[0..n];
+        try taken.putNoClobber(a, storage[0..n], .null);
+    }
+    return result;
+}
+
+fn addTag(arena: Allocator, tags: *std.json.Array, seen: *Map, name: Str, push: bool, implicit_preview: bool) !void {
+    // Compose v5.8.1 can print a derived name even when it cannot be
+    // loaded into the image store (for example, a project ending in "_").
+    const canonical = Ref.buildTag(arena, name, push) catch |err| switch (err) {
+        error.InvalidReference => if (implicit_preview) name else return err,
+        else => return err,
+    };
     if (seen.contains(canonical)) return error.DuplicateBuildTag;
     try seen.putNoClobber(arena, canonical, .null);
     try tags.append(.{ .string = name });
+}
+
+fn buildSecrets(arena: Allocator, target: *Map, project: Map, build: Map) !void {
+    if (build.get("secrets")) |grants| {
+        const secrets = try @import("secrets.zig").descriptors(arena, project, grants);
+        if (secrets.array.items.len != 0) try target.put(arena, "secret", secrets);
+    }
+}
+
+// Compose 5.8.1 internal/build/bake.go adds implicit grants after
+// explicit entries. The managed builder cannot authorize elevated solves.
+fn buildEntitlements(arena: Allocator, target: *Map, build: Map, preview: bool) !void {
+    var grants = std.json.Array.init(arena);
+    if (build.get("entitlements")) |items| try grants.appendSlice(items.array.items);
+    if (build.get("privileged")) |flag| {
+        if (flag.bool) try imply(&grants, "security.insecure");
+    }
+    if (build.get("network")) |mode| {
+        if (eq(u8, mode.string, "host")) try imply(&grants, "network.host");
+    }
+    if (grants.items.len == 0) return;
+    if (!preview) return error.UnsupportedBuildEntitlements;
+    try target.put(arena, "entitlements", .{ .array = grants });
+}
+
+fn imply(grants: *std.json.Array, name: Str) !void {
+    for (grants.items) |item| {
+        if (eq(u8, item.string, name)) return;
+    }
+    try grants.append(.{ .string = name });
+}
+
+// Compose v5.8.1 build --print and BuildKit solves share these labels.
+// Copy before overriding reserved keys so config and service hashes stay stable.
+fn buildLabels(a: Allocator, project: Map, name: Str, build: Map) !Value {
+    const Scope = @import("image_scope.zig");
+    var labels: Map = .empty;
+    if (build.get("labels")) |input| {
+        for (input.object.keys(), input.object.values()) |key, value| try labels.put(a, key, value);
+    }
+    try labels.put(a, Scope.project_label, project.get("name").?);
+    try labels.put(a, Scope.service_label, .{ .string = name });
+    try labels.put(a, Scope.version_label, .{ .string = "5.8.1" });
+    return .{ .object = labels };
+}
+
+// Compose v5.8.1 internal/build/bake.go prepareBakeBuild. Bake parses
+// HCL JSON, so the Dockerfile and argument values need one escape layer.
+fn literal(a: Allocator, value: Value) !Value {
+    if (value != .string) return error.ExpectedBuildString;
+    if (std.mem.find(u8, value.string, "${") == null) return value;
+    return .{ .string = try std.mem.replaceOwned(u8, a, value.string, "${", "$${") };
+}
+
+fn checkTemplates(bytes: Str) !void {
+    if (std.mem.find(u8, bytes, "%{") != null) return error.UnsupportedInterpolation;
+    var rest = bytes;
+    while (std.mem.find(u8, rest, "${")) |i| {
+        if (i == 0 or rest[i - 1] != '$') return error.UnsupportedInterpolation;
+        rest = rest[i + 2 ..];
+    }
+}
+
+// Compose v5.8.1 internal/build/bake.go prepareBakeBuild.
+// An unresolved CLI name masks a YAML default. NAME= remains explicit.
+fn buildArgs(a: Allocator, target: *Map, build: Map, overrides: Map) !void {
+    var args: Map = .empty;
+    if (build.get("args")) |defaults| {
+        for (defaults.object.keys(), defaults.object.values()) |key, value| {
+            if (value != .null and !overrides.contains(key)) try args.put(a, key, try literal(a, value));
+        }
+    }
+    for (overrides.keys(), overrides.values()) |key, value| {
+        if (value != .null) try args.put(a, key, try literal(a, value));
+    }
+    if (args.count() != 0) try target.put(a, "args", .{ .object = args });
+}
+
+fn buildFields(arena: Allocator, target: *Map, project: Map, name: Str, build: Map) !void {
+    try target.put(arena, "labels", try buildLabels(arena, project, name, build));
+    for ([_]Str{ "context", "dockerfile", "target", "network" }) |key| {
+        if (build.get(key)) |value| try target.put(arena, key, value);
+    }
+    if (build.get("dockerfile_inline")) |inline_file| {
+        try target.put(arena, "dockerfile-inline", try literal(arena, inline_file));
+    }
+}
+
+// Compose v5.8.1 internal/build/bake.go. Explicit builds keep the
+// platform list. Startup must export one runnable image to the Engine.
+fn outputSettings(a: Allocator, target: *Map, service: Map, build: Map, opts: Options, startup: bool) !void {
+    if (opts.print) {
+        if (target.getPtr("dockerfile")) |file| {
+            const context = target.get("context").?.string;
+            if (!config.remote(context)) file.string = try std.fs.path.resolveAlloc(a, &.{ context, file.string });
+        }
+    }
+    var platforms = std.json.Array.init(a);
+    if (build.get("platforms")) |list| {
+        try platforms.appendSlice(list.array.items);
+    } else if (service.get("platform")) |item| try platforms.append(item);
+    if (opts.default_platform.len != 0) {
+        if (platforms.items.len == 0) try platforms.append(.{ .string = opts.default_platform });
+        for (platforms.items) |item| {
+            if (eq(u8, item.string, opts.default_platform)) break;
+        } else return error.PlatformMismatch;
+    }
+    if (platforms.items.len == 0 and !opts.print) try platforms.append(.{ .string = "linux/arm64" });
+    if (startup) {
+        const chosen = try startupPlatform(platforms.items, service, opts.default_platform);
+        platforms.clearRetainingCapacity();
+        try platforms.append(chosen);
+    }
+    if (!opts.print) for (platforms.items) |item| {
+        if (!config.nativePlatform(item.string) and !eq(u8, item.string, "linux/amd64")) return error.UnsupportedPlatform;
+    };
+    if (platforms.items.len != 0) try target.put(a, "platforms", .{ .array = platforms });
+}
+
+fn startupPlatform(items: []const Value, service: Map, fallback: Str) !Value {
+    const preferred = if (service.get("platform")) |value| value.string else fallback;
+    for (items) |item| {
+        if (preferred.len != 0 and !eq(u8, item.string, preferred)) continue;
+        if (config.nativePlatform(item.string)) return item;
+    }
+    return error.UnsupportedPlatform;
+}
+
+fn buildContexts(arena: Allocator, target: *Map, inputs: Map, services: Map, ids: []const Str) !void {
+    var contexts: Map = .empty;
+    for (inputs.keys(), inputs.values()) |key, v| {
+        const path = if (config.dependency(v)) |dep| blk: {
+            const j = services.getIndex(dep).?;
+            std.debug.assert(ids[j].len != 0);
+            const linked = ids[j];
+            break :blk try std.fmt.allocPrint(arena, "target:{s}", .{linked});
+        } else v.string;
+        try contexts.put(arena, key, .{ .string = path });
+    }
+    if (contexts.count() != 0) try target.put(arena, "contexts", .{ .object = contexts });
 }
 
 pub fn document(arena: Allocator, project: Map, selection: Selection, opts: Options) !Str {
@@ -251,79 +430,57 @@ pub fn document(arena: Allocator, project: Map, selection: Selection, opts: Opti
     var targets: Map = .empty;
     var names = std.json.Array.init(arena);
     var seen: Map = .empty;
+    const ids = try documentNames(arena, services, selection, opts.print);
     for (services.keys(), services.values(), 0..) |name, service, i| {
         if (!selection.selected[i]) continue;
-        const id = try targetName(arena, services, i);
+        const id = ids[i];
         try names.append(.{ .string = id });
         const build = service.object.get("build").?.object;
         var target: Map = .empty;
+        try buildEntitlements(arena, &target, build, opts.print);
         try attestTarget(arena, &target, build);
         const push = opts.push and service.object.contains("image");
-        try buildOutput(arena, &target, opts.check, push);
-        if (build.get("secrets")) |grants| {
-            const secrets = try @import("secrets.zig").descriptors(arena, project, grants);
-            try target.put(arena, "secret", secrets);
-        }
+        try buildFields(arena, &target, project, name, build);
+        try outputSettings(arena, &target, service.object, build, opts, selection.for_start);
+        try buildOutput(arena, &target, opts, push);
+        try buildSecrets(arena, &target, project, build);
         try @import("ssh.zig").addTarget(arena, &target, build.get("ssh"), opts.ssh);
         var tags = std.json.Array.init(arena);
-        try addTag(arena, &tags, &seen, try model.imageName(arena, project, name), push);
+        try addTag(arena, &tags, &seen, try model.imageName(arena, project, name), push, (opts.print or opts.dry) and !service.object.contains("image"));
         if (build.get("tags")) |extra| {
-            for (extra.array.items) |tag| try addTag(arena, &tags, &seen, tag.string, push);
+            for (extra.array.items) |tag| try addTag(arena, &tags, &seen, tag.string, push, false);
         }
         try target.put(arena, "tags", .{ .array = tags });
-        var platforms = std.json.Array.init(arena);
-        try platforms.append(.{ .string = "linux/arm64" });
-        try target.put(arena, "platforms", .{ .array = platforms });
-        for ([_]Str{ "context", "dockerfile", "target", "labels", "network" }) |key| {
-            if (build.get(key)) |value| try target.put(arena, key, value);
-        }
-        if (build.get("dockerfile_inline")) |inline_file| {
-            try target.put(arena, "dockerfile-inline", inline_file);
-        }
+        try @import("build_options.zig").bake(arena, &target, build, if (opts.print) .preview else if (opts.managed_gateway) .managed else .external);
         if (opts.no_cache or build.contains("no_cache")) {
             try target.put(arena, "no-cache", .{ .bool = true });
         }
         if (opts.pull or build.contains("pull")) try target.put(arena, "pull", .{ .bool = true });
-        var args: Map = .empty;
-        if (build.get("args")) |defaults| {
-            for (defaults.object.keys(), defaults.object.values()) |key, v| {
-                try args.put(arena, key, v);
-            }
-        }
-        for (opts.arguments.keys(), opts.arguments.values()) |key, v| {
-            try args.put(arena, key, v);
-        }
-        if (args.count() != 0) try target.put(arena, "args", .{ .object = args });
-        var contexts: Map = .empty;
-        const inputs = config.contexts(service.object);
-        for (inputs.keys(), inputs.values()) |key, v| {
-            const path = if (config.dependency(v)) |dep| blk: {
-                const j = services.getIndex(dep).?;
-                std.debug.assert(selection.selected[j]);
-                const linked = try targetName(arena, services, j);
-                break :blk try std.fmt.allocPrint(arena, "target:{s}", .{linked});
-            } else v.string;
-            try contexts.put(arena, key, .{ .string = path });
-        }
-        if (contexts.count() != 0) try target.put(arena, "contexts", .{ .object = contexts });
+        try buildArgs(arena, &target, build, opts.arguments);
+        try buildContexts(arena, &target, config.contexts(service.object), services, &ids);
         try targets.putNoClobber(arena, id, .{ .object = target });
     }
+    if (!opts.print and !opts.check and !selection.for_start)
+        try @import("linked_platforms.zig").expand(arena, services, &ids, &targets);
     const bytes = try std.json.Stringify.valueAlloc(arena, .{
         .group = .{ .default = .{ .targets = Value{ .array = names } } },
         .target = Value{ .object = targets },
     }, .{ .whitespace = .indent_2 });
     // Bake accepts HCL JSON. Never let literal inputs become HCL expressions.
-    if (std.mem.find(u8, bytes, "${") != null or std.mem.find(u8, bytes, "%{") != null) {
-        return error.UnsupportedInterpolation;
-    }
+    try checkTemplates(bytes);
     return bytes;
 }
 
-// Compose v5.8.1 pkg/compose/build_bake.go selects registry output only
+// Compose v5.8.1 internal/build/bake.go selects registry output only
 // for services with an explicit image. Build tags alone do not enable a push.
-fn buildOutput(arena: Allocator, target: *Map, check: bool, push: bool) !void {
-    if (check) return target.put(arena, "call", .{ .string = "lint" });
-    const exporter = if (push)
+fn buildOutput(arena: Allocator, target: *Map, opts: Options, push: bool) !void {
+    if (opts.check) return target.put(arena, "call", .{ .string = "lint" });
+    const items: []const Value = if (target.get("platforms")) |list| list.array.items else &.{};
+    // Foreign images cannot be loaded by the ARM64-only runtime.
+    const foreign = items.len == 1 and !config.nativePlatform(items[0].string);
+    const exporter = if (items.len > 1 or (foreign and !opts.print and !push))
+        (if (push) "type=image,push=true" else "type=image,push=false")
+    else if (push)
         "type=registry"
     else
         "type=docker";
@@ -389,11 +546,11 @@ pub const Solve = struct {
         const services = project.get("services").?.object;
         try @import("secrets.zig").preflight(project, &selection.selected, self.environ);
         const groups = Groups.init(services, selection);
-        if (self.opts.check and groups.linked) return error.UnsupportedLinkedBuildCheck;
         std.debug.assert(self.limit > 0 and groups.count > 0);
         if (!groups.linked or groups.count <= self.limit) {
             return self.invoke(bytes, !groups.linked, &.{});
         }
+        var failed_check = false;
         var start: usize = 0;
         while (start < groups.count) : (start += self.limit) {
             var targets: std.ArrayList(Str) = .empty;
@@ -405,8 +562,12 @@ pub const Solve = struct {
                 }
             }
             std.debug.assert(targets.items.len > 0);
-            try self.invoke(bytes, false, targets.items);
+            self.invoke(bytes, false, targets.items) catch |err| {
+                if (!self.opts.check or err != error.BuildCheckFailed) return err;
+                failed_check = true;
+            };
         }
+        if (failed_check) return error.BuildCheckFailed;
     }
 
     fn invoke(self: Solve, bytes: Str, jobs_flag: bool, targets: []const Str) !void {
@@ -460,6 +621,12 @@ test "selected Bake graph preserves explicit args and resolves target links" {
         \\      context: ../src
         \\      args: {MODE: old}
         \\      tags: [demo:second]
+        \\      cache_from: [demo:cache]
+        \\      cache_to: [type=inline]
+        \\      no_cache_filter: runner
+        \\      extra_hosts: [mirror=127.0.0.1]
+        \\      shm_size: 64m
+        \\      ulimits: {nofile: {soft: 128, hard: 256}, core: 0, fsize: {soft: 0, hard: 20}}
         \\      additional_contexts: [foundation=service:base, assets=./assets]
         \\    depends_on: [db]
         \\  db: {image: test/db, build: .}
@@ -475,10 +642,22 @@ test "selected Bake graph preserves explicit args and resolves target links" {
     const targets = result.object.get("target").?.object;
     try t.expectEqual(2, targets.count());
     const api = targets.get("svc-0-api").?.object;
+    const labels = api.get("labels").?.object;
+    try t.expectEqualStrings("demo", labels.get("com.docker.compose.project").?.string);
+    try t.expectEqualStrings("api", labels.get("com.docker.compose.service").?.string);
+    try t.expectEqualStrings("5.8.1", labels.get("com.docker.compose.version").?.string);
     try t.expectEqualStrings("/work/src", api.get("context").?.string);
     try t.expectEqualStrings("a=b", api.get("args").?.object.get("MODE").?.string);
     try t.expectEqualStrings("demo-api", api.get("tags").?.array.items[0].string);
     try t.expectEqualStrings("demo:second", api.get("tags").?.array.items[1].string);
+    try t.expectEqualStrings("runner", api.get("no-cache-filter").?.array.items[0].string);
+    try t.expectEqualStrings("demo:cache", api.get("cache-from").?.array.items[0].string);
+    try t.expectEqualStrings("type=inline", api.get("cache-to").?.array.items[0].string);
+    try t.expectEqualStrings("67108864", api.get("shm-size").?.string);
+    try t.expectEqualStrings("127.0.0.1", api.get("extra-hosts").?.object.get("mirror").?.string);
+    try t.expectEqualStrings("nofile=128:256", api.get("ulimits").?.array.items[0].string);
+    try t.expectEqualStrings("core=0:0", api.get("ulimits").?.array.items[1].string);
+    try t.expectEqualStrings("fsize=0:20", api.get("ulimits").?.array.items[2].string);
     try t.expect(api.get("no-cache").?.bool and api.get("pull").?.bool);
     const ctx = api.get("contexts").?.object;
     try t.expectEqualStrings("target:svc-2-base", ctx.get("foundation").?.string);
@@ -575,4 +754,83 @@ test "Compose runtime attestation overrides replace YAML per type" {
     try std.testing.expect(values[1].object.get("disabled").?.bool);
     const output = target.get("output").?.array.items[0].object;
     try std.testing.expectEqualStrings("registry", output.get("type").?.string);
+}
+
+test "Compose build prints explicit and implicit entitlements without allowing elevated solves" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const project = (try model.normalize(arena,
+        \\services:
+        \\  api:
+        \\    build: {network: host, privileged: true, entitlements: [device, security.insecure]}
+        \\  regular: {build: .}
+    , .{ .fallback = "demo" })).object;
+    const services = project.get("services").?.object;
+    const all = try Selection.explicit(services, .{});
+    const bytes = try document(arena, project, all, .{ .print = true });
+    const parsed = try std.json.parseFromSliceLeaky(Value, arena, bytes, .{});
+    const targets = parsed.object.get("target").?.object;
+    const grants = targets.get("api").?.object.get("entitlements").?.array.items;
+    try std.testing.expectEqual(3, grants.len);
+    for (grants, [_]Str{ "device", "security.insecure", "network.host" }) |grant, name| try std.testing.expectEqualStrings(name, grant.string);
+    try std.testing.expectError(error.UnsupportedBuildEntitlements, document(arena, project, all, .{}));
+    var opts = Options{};
+    try opts.parse(arena, &.{"regular"});
+    _ = try document(arena, project, try Selection.explicit(services, opts), opts);
+}
+
+test "platform choice keeps explicit builds separate from native startup" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    var target: Map = .empty;
+    const project = try model.normalize(a, "services: {app: {build: {context: ., platforms: [linux/amd64, linux/arm64]}}}", .{ .fallback = "demo" });
+    const app = project.object.get("services").?.object.get("app").?.object;
+    const build = app.get("build").?.object;
+    try outputSettings(a, &target, app, build, .{}, true);
+    try t.expectEqual(1, target.get("platforms").?.array.items.len);
+    try t.expectEqualStrings("linux/arm64", target.get("platforms").?.array.items[0].string);
+    try t.expectError(error.UnsupportedPlatform, outputSettings(a, &target, app, build, .{ .default_platform = "linux/amd64" }, true));
+    try t.expectError(error.PlatformMismatch, outputSettings(a, &target, app, build, .{ .default_platform = "linux/s390x" }, false));
+    try outputSettings(a, &target, .empty, .empty, .{ .default_platform = "linux/amd64" }, false);
+    try t.expectEqualStrings("linux/amd64", target.get("platforms").?.array.items[0].string);
+    try buildOutput(a, &target, .{}, false);
+    try t.expectEqualStrings("type=image,push=false", target.get("output").?.array.items[0].string);
+}
+
+test "implicit build platforms propagate through a diamond without publishing intermediate variants" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const project = (try model.normalize(a,
+        \\services:
+        \\  root: {image: example/root, build: {context: ., cache_to: [type=inline]}}
+        \\  left: {build: {context: ., additional_contexts: [src=service:root]}}
+        \\  right: {build: {context: ., additional_contexts: [src=service:root]}}
+        \\  pinned: {build: {context: ., platforms: [linux/arm64]}}
+        \\  app:
+        \\    build:
+        \\      context: .
+        \\      platforms: [linux/amd64, linux/arm64]
+        \\      additional_contexts: [one=service:left, two=service:right, fixed=service:pinned]
+    , .{ .fallback = "demo" })).object;
+    const opts = Options{ .push = true };
+    const selection = try Selection.explicit(project.get("services").?.object, opts);
+    const bytes = try document(a, project, selection, opts);
+    const result = try std.json.parseFromSliceLeaky(Value, a, bytes, .{});
+    const targets = result.object.get("target").?.object;
+    try t.expectEqual(8, targets.count());
+    try t.expectEqual(5, result.object.get("group").?.object.get("default").?.object.get("targets").?.array.items.len);
+    const root = targets.get("input-both-svc-0-root").?.object;
+    for ([_]Str{ "tags", "output", "cache-to", "attest" }) |key| try t.expect(!root.contains(key));
+    try t.expectEqualStrings("type=registry", targets.get("svc-0-root").?.object.get("output").?.array.items[0].string);
+    for ([_]Str{ "input-both-svc-1-left", "input-both-svc-2-right" }) |key| {
+        const inputs = targets.get(key).?.object.get("contexts").?.object;
+        try t.expectEqualStrings("target:input-both-svc-0-root", inputs.get("src").?.string);
+    }
+    const app = targets.get("svc-4-app").?.object.get("contexts").?.object;
+    try t.expectEqualStrings("target:svc-3-pinned", app.get("fixed").?.string);
 }

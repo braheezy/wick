@@ -9,17 +9,26 @@ fn defaultsOnly(mode: Str) bool {
     return mode.len == 0 or std.mem.eql(u8, mode, "private");
 }
 
+// Guest image launch creates IPC, UTS, mount, PID and network namespaces.
+// User namespaces stay those of the guest. A private cgroup view is optional.
+fn guestNamespace(mode: Str, image: bool) bool {
+    return mode.len == 0 or (image and std.mem.eql(u8, mode, "host"));
+}
+
+fn cgroupNamespace(mode: Str, image: bool) bool {
+    return guestNamespace(mode, image) or (image and std.mem.eql(u8, mode, "private"));
+}
+
 pub fn accepts(host: Host, identity: Str, image: bool) bool {
     if (host.Privileged or (host.ReadonlyRootfs and !image)) return false;
     if (host.CapAdd) |items| {
         if (items.len != 0 and !image) return false;
         _ = @import("capabilities.zig").parse(items) catch return false;
     }
+    if (!@import("devices.zig").accepts(host, image)) return false;
     const lists = .{
         host.GroupAdd,
-        host.Devices,
         host.DeviceRequests,
-        host.DeviceCgroupRules,
     };
     inline for (lists) |list| {
         if (list) |items| {
@@ -27,7 +36,7 @@ pub fn accepts(host: Host, identity: Str, image: bool) bool {
         }
     }
     if (!defaultsOnly(host.PidMode) or !defaultsOnly(host.IpcMode) or
-        !defaultsOnly(host.UTSMode) or host.UsernsMode.len != 0 or host.CgroupnsMode.len != 0)
+        !defaultsOnly(host.UTSMode) or !guestNamespace(host.UsernsMode, image) or !cgroupNamespace(host.CgroupnsMode, image))
     {
         return false;
     }
@@ -39,8 +48,8 @@ pub fn accepts(host: Host, identity: Str, image: bool) bool {
         _ = @import("identity.zig").Spec.parse(identity) catch return false;
     }
     const drops: []const Str = host.CapDrop orelse &.{};
-    if (drops.len > 1) return false;
-    if (drops.len == 1 and (!image or !std.ascii.eqlIgnoreCase(drops[0], "ALL"))) return false;
+    if (drops.len != 0 and !image) return false;
+    _ = @import("capabilities.zig").Drops.parse(drops) catch return false;
     const opts: []const Str = host.SecurityOpt orelse &.{};
     if (opts.len == 0) return true;
     if (!image or opts.len != 1) return false;
@@ -64,7 +73,15 @@ test "image policy accepts only requests matching enforced restrictions" {
     host.SecurityOpt = &.{ "no-new-privileges", "seccomp=unconfined" };
     try t.expect(!accepts(host, "", true));
     host.SecurityOpt = null;
-    inline for (.{ "PidMode", "IpcMode", "UTSMode", "UsernsMode", "CgroupnsMode" }) |field| {
+    inline for (.{ "UsernsMode", "CgroupnsMode" }) |field| {
+        var changed = host;
+        @field(changed, field) = "host";
+        try t.expect(accepts(changed, "", true));
+        @field(changed, field) = "private";
+        try t.expectEqual(std.mem.eql(u8, field, "CgroupnsMode"), accepts(changed, "", true));
+        try t.expect(!accepts(changed, "", false));
+    }
+    inline for (.{ "PidMode", "IpcMode", "UTSMode" }) |field| {
         var changed = host;
         @field(changed, field) = "host";
         try t.expect(!accepts(changed, "", true));

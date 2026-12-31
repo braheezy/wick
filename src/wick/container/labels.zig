@@ -1,12 +1,16 @@
 // Docker Engine v1.52 ContainerCreate.Labels, ContainerList.Labels and
 // ContainerInspect.Config.Labels. The engine owns the Compose namespace.
 const std = @import("std");
+const dependency = @import("../compose/dependency_label.zig");
 const wire = @import("../compose/wire.zig");
 const Map = std.json.ObjectMap;
 const Str = []const u8;
 
 pub const bytes_max = 4096;
 pub const count_max = 128;
+const stored_max = bytes_max + wire.ProjectSource.bytes_max + dependency.max_bytes + 704;
+// The event adds timestamps, IDs, action, name and two image references.
+pub const event_max = stored_max + 2048;
 // A single Darwin page per small label map would dominate dense pools.
 const storage = std.heap.smp_allocator;
 
@@ -182,10 +186,51 @@ pub const Query = struct {
     }
 };
 
-// Encode once at create. Never retain a borrowed request slice or allocate
+// OCI v1.1.1 config.md Labels and Moby v28.5.1 daemon/commit.go
+// merge. Only the explicit request may supply Compose identity metadata.
+// Borrowed during synchronous staging. The slot retains only encoded JSON.
+pub const Create = struct {
+    destination: *Stored,
+    identity: *const wire.Identity,
+    input: ?std.json.Value = null,
+    name: Str = "",
+    source: ?wire.ProjectSource = null,
+    deps: ?Str = null,
+    optional_dependencies: ?dependency.Mask = null,
+
+    pub fn save(self: Create, input: ?std.json.Value) !void {
+        if (self.optional_dependencies) |mask| try dependency.validateMask(self.deps orelse return error.InvalidDependencyLabel, mask);
+        var next = try Stored.withMetadata(self.identity.*, input, self.name, self.source, self.deps);
+        next.optional_dependencies = self.optional_dependencies;
+        self.destination.clear();
+        self.destination.* = next;
+    }
+
+    pub fn inherit(self: Create, image: ?std.json.Value) !void {
+        const defaults = image orelse return;
+        if (defaults != .object) return error.InvalidLabels;
+        if (defaults.object.count() == 0) return;
+        var arena = std.heap.ArenaAllocator.init(storage);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const explicit = self.input orelse std.json.Value{ .object = .empty };
+        if (explicit != .object) return error.InvalidLabels;
+        var merged = try explicit.object.clone(a);
+        for (defaults.object.keys(), defaults.object.values()) |key, value| {
+            if (std.mem.startsWith(u8, key, "com.docker.compose.") or merged.contains(key)) continue;
+            if (merged.count() >= count_max) return error.TooManyLabels;
+            try merged.putNoClobber(a, key, value);
+        }
+        if (merged.count() != explicit.object.count()) try self.save(.{ .object = merged });
+    }
+};
+
+// Never retain a borrowed request slice or allocate
 // for an unlabeled slot. The complete object includes the verified owner.
 pub const Stored = struct {
     external: External = .none,
+    has_dependencies: bool = false,
+    optional_dependencies: ?dependency.Mask = null,
     display: wire.Identity = .{},
     json: Str = "",
 
@@ -194,25 +239,51 @@ pub const Stored = struct {
     }
 
     pub fn create(identity: wire.Identity, input: ?std.json.Value, name: Str) !Stored {
-        const value = input orelse return .{};
+        return withSource(identity, input, name, null);
+    }
+
+    pub fn withSource(identity: wire.Identity, input: ?std.json.Value, name: Str, source: ?wire.ProjectSource) !Stored {
+        return withMetadata(identity, input, name, source, null);
+    }
+
+    pub fn withMetadata(identity: wire.Identity, input: ?std.json.Value, name: Str, source: ?wire.ProjectSource, deps: ?Str) !Stored {
+        if (deps) |text| {
+            if (identity.get() == null) return error.ReservedLabel;
+            try dependency.validate(text);
+        }
+        if (source) |meta| {
+            if (identity.get() == null) return error.ReservedLabel;
+            try meta.validate();
+        }
+        const value = input orelse std.json.Value{ .object = .empty };
         if (value != .object) return error.InvalidLabels;
-        if (value.object.count() == 0) return .{};
+        if (value.object.count() == 0 and source == null and deps == null) return .{};
         const external = identity.get() == null and name.len != 0 and
             value.object.contains("com.docker.compose.config-hash");
         try validateMap(value.object, external);
         var display: wire.Identity = .{};
         const kind = if (external) try validateExternal(value.object, name, &display) else .none;
-        var bytes: [bytes_max + 512]u8 = undefined;
+        var bytes: [stored_max]u8 = undefined;
         var out = std.Io.Writer.fixed(&bytes);
         var writer = std.json.Stringify{ .writer = &out };
         try writer.beginObject();
         if (identity.get()) |owner| try owner.writeLabelFields(&writer);
+        if (deps) |text| {
+            try writer.objectField(dependency.key);
+            try writer.write(text);
+        }
+        if (source) |meta| {
+            try writer.objectField(wire.ProjectSource.files_label);
+            try writer.write(meta.files);
+            try writer.objectField(wire.ProjectSource.directory_label);
+            try writer.write(meta.directory);
+        }
         for (value.object.keys(), value.object.values()) |key, entry| {
             try writer.objectField(key);
             try writer.write(entry.string);
         }
         try writer.endObject();
-        return .{ .external = kind, .display = display, .json = try storage.dupe(u8, out.buffered()) };
+        return .{ .has_dependencies = deps != null and deps.?.len != 0, .external = kind, .display = display, .json = try storage.dupe(u8, out.buffered()) };
     }
 
     // Engine v1.52 VolumeCreate labels describe disk metadata only.
@@ -237,7 +308,7 @@ pub const Stored = struct {
     }
 };
 
-const View = struct {
+pub const View = struct {
     json: Str,
     identity: wire.Identity,
 
@@ -288,6 +359,35 @@ test "serialized labels outlive create input and clear on repeated teardown" {
     try t.expectEqualStrings("{\"tier\":\"api\"}", encoded);
     labels.clear();
     try t.expectEqual(0, labels.json.len);
+}
+
+test "project files require a native identity and survive label serialization" {
+    const t = std.testing;
+    const name = "trial-api-1";
+    const native = try wire.Identity.init(.{
+        .project = "trial",
+        .service = "api",
+        .hash = &@as([64]u8, @splat('b')),
+    }, name);
+    const meta = wire.ProjectSource{ .files = "/trial/a.yml,/trial/b.yml", .directory = "/trial" };
+    try t.expectError(error.ReservedLabel, Stored.withSource(.{}, null, name, meta));
+    try t.expectError(error.InvalidLabelValue, Stored.withSource(native, null, name, .{ .files = "a\nb", .directory = "/trial" }));
+    const large: [wire.ProjectSource.bytes_max]u8 = @splat('x');
+    try t.expectError(error.LabelsTooLarge, Stored.withSource(native, null, name, .{ .files = &large, .directory = "/trial" }));
+    const edges = "db:service_healthy:true";
+    try t.expectError(error.ReservedLabel, Stored.withMetadata(.{}, null, name, null, edges));
+    try t.expectError(error.InvalidDependencyLabel, Stored.withMetadata(native, null, name, null, "bad"));
+    var labels = try Stored.withMetadata(native, null, name, meta, edges);
+    try t.expect(labels.has_dependencies);
+    defer labels.clear();
+    const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, labels.json, .{});
+    defer parsed.deinit();
+    const fields = parsed.value.object;
+    try t.expectEqualStrings(edges, fields.get(dependency.key).?.string);
+    try t.expectEqualStrings(meta.files, fields.get(wire.ProjectSource.files_label).?.string);
+    try t.expectEqualStrings(meta.directory, fields.get(wire.ProjectSource.directory_label).?.string);
+    try t.expectEqualStrings("trial", fields.get("com.docker.compose.project").?.string);
+    try t.expectError(error.ReservedLabel, Stored.withSource(native, parsed.value, name, meta));
 }
 
 test "Docker Compose service metadata cannot confer native identity or override it" {
@@ -386,4 +486,59 @@ test "ContainerList limit includes stopped containers and respects explicit stat
     }
     try t.expectError(error.UnsupportedListFilter, Query.parse(a, "?limit=1"));
     try t.expectError(error.UnsupportedListFilter, Query.parseFor(a, "?limit=1", .networks));
+}
+
+test "image labels cannot replace service labels, project metadata or dependency edges" {
+    const t = std.testing;
+    const identity = try wire.Identity.init(.{
+        .project = "trial",
+        .service = "app",
+        .hash = &@as([64]u8, @splat('c')),
+    }, "trial-app-1");
+    var stored: Stored = .{};
+    defer stored.clear();
+    {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const input = try std.json.parseFromSliceLeaky(std.json.Value, a,
+            \\{"tier":"service","empty":""}
+        , .{});
+        const request = Create{
+            .destination = &stored,
+            .input = input,
+            .identity = &identity,
+            .source = .{ .directory = "/project", .files = "/project/compose.yaml" },
+            .deps = "db:service_started:true",
+            .optional_dependencies = .{ 1, 0, 0, 0 },
+        };
+        try request.save(input);
+        try request.inherit(try std.json.parseFromSliceLeaky(std.json.Value, a,
+            \\{"tier":"image","empty":"image","version":"1.2","com.docker.compose.project":"evil",
+            \\ "com.docker.compose.project.working_dir":"/evil","com.docker.compose.depends_on":"evil",
+            \\ "com.docker.compose.fake":"fake"}
+        , .{}));
+        const before = stored.json;
+        try t.expectError(error.InvalidLabelValue, request.inherit(try std.json.parseFromSliceLeaky(std.json.Value, a,
+            \\{"nested":{}}
+        , .{})));
+        try t.expectEqualStrings(before, stored.json);
+        var oversized: Map = .empty;
+        try oversized.put(a, "long", .{ .string = &@as([bytes_max]u8, @splat('a')) });
+        try t.expectError(error.LabelsTooLarge, request.inherit(.{ .object = oversized }));
+    }
+    try t.expect(stored.has_dependencies);
+    try t.expectEqual(@as(u32, 1), stored.optional_dependencies.?[0]);
+    const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, stored.json, .{});
+    defer parsed.deinit();
+    const map = parsed.value.object;
+    try t.expectEqualStrings("service", map.get("tier").?.string);
+    try t.expectEqualStrings("", map.get("empty").?.string);
+    try t.expectEqualStrings("trial", map.get("com.docker.compose.project").?.string);
+    try t.expectEqualStrings("/project", map.get(wire.ProjectSource.directory_label).?.string);
+    try t.expectEqualStrings("db:service_started:true", map.get(dependency.key).?.string);
+    try t.expect(!map.contains("com.docker.compose.fake"));
+    var query: Query = .{};
+    try query.add("version=1.2");
+    try t.expect(try query.matches(stored, identity));
 }

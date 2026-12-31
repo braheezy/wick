@@ -1,1 +1,1 @@
-{"flags": ["dry-run", "format", "short"]}
+{"flags": ["dry-run", "format", "short"], "allow_false": ["dry-run", "short"]}

@@ -33,8 +33,8 @@ services:
     container_name: portainer
     command: -H unix:///var/run/docker.sock
     ports: ["127.0.0.1:{port}:9000"]
+    use_api_socket: true
     volumes:
-      - "/var/run/docker.sock:/var/run/docker.sock"
       - "portainer_data:/data"
     restart: always
 volumes:

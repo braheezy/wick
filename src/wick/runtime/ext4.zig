@@ -16,7 +16,7 @@ const inodes_per_block = block_bytes / inode_bytes;
 const journal_inode = 8;
 const root_inode = 2;
 const first_inode = 11;
-const max_entries = 32;
+const max_entries = 64;
 const Block = [block_bytes]u8;
 const Inode = [inode_bytes]u8;
 const UUID = [16]u8;
@@ -37,12 +37,13 @@ pub const Entry = struct {
         file: Io.File,
         executable: Io.File,
         text: Str,
+        program: Str,
     } = .directory,
 
     fn size(self: Entry, io: Io) !u32 {
         const bytes = switch (self.source) {
             .directory => return block_bytes,
-            .text => |text| text.len,
+            .text, .program => |text| text.len,
             .file, .executable => |file| blk: {
                 const stat = try file.stat(io);
                 if (stat.kind != .file) return error.InvalidSeedFile;
@@ -267,7 +268,7 @@ fn writeTree(image: *const Image, entries: []const Entry) !Usage {
         var info = FileInfo{
             .mode = switch (node.entry.source) {
                 .directory => if (node.number == first_inode) 0o40700 else 0o40755,
-                .executable => 0o100755,
+                .executable, .program => 0o100755,
                 .file, .text => 0o100644,
             },
             .links = 1,
@@ -280,7 +281,7 @@ fn writeTree(image: *const Image, entries: []const Entry) !Usage {
                 usage.directories += 1;
                 info.links = try writeDirectory(image, node, nodes, next);
             },
-            .text => |text| try image.write(next, text),
+            .text, .program => |text| try image.write(next, text),
             .file, .executable => |file| try copyFile(image, file, info),
         }
         var inode = info.encode(image.time);

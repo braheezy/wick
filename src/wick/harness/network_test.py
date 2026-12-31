@@ -67,6 +67,28 @@ services:
         run("exec", "first-web-1", "test", "-f", "/tmp/retained")
         for project in ("first", "second"):
             stack(project, "down", "-t", "0")
+        (home / "sidecars.yaml").write_text("""
+services:
+  web:
+    image: busybox:1.37
+    command: ["sh", "-c", "echo joined >/tmp/index.html; exec httpd -f -p 127.0.0.1:8080 -h /tmp"]
+  probe:
+    image: busybox:1.37
+    network_mode: service:web
+    command: ["sleep", "120"]
+""")
+        stack("sidecars", "up", "-d")
+        probe = "sidecars-probe-1"
+        web = "sidecars-web-1"
+        owner_id = json.loads(run("inspect", web))[0]["Id"]
+        details = json.loads(run("inspect", probe))[0]["HostConfig"]
+        assert details["NetworkMode"] == "container:" + owner_id, details
+        assert not details.get("PidMode"), details
+        assert run("exec", probe, "wget", "-qO-", "http://127.0.0.1:8080/").strip() == "joined"
+        run("exec", probe, "test", "!", "-f", "/tmp/index.html")
+        run("stop", "-t", "0", web)
+        run("wait", probe)
+        stack("sidecars", "down", "-t", "0")
         (home / "private.yaml").write_text("""
 services:
   api:
@@ -76,6 +98,7 @@ services:
   web:
     image: busybox:1.37
     command: ["sleep", "120"]
+    links: [api:backend-api]
     networks: {backend: {}}
 networks:
   backend: {driver: bridge}
@@ -85,14 +108,43 @@ services:
   router: {image: busybox:1.37, command: ["sleep", "120"], networks: [front, back]}
 networks:
   front: {}
-  back: {}
+  back: {attachable: true, internal: true}
 """)
         assert set(stack("split", "config", "--networks").splitlines()) == {"front", "back"}
         stack("split", "up", "-d")
         info = json.loads(run("inspect", "split-router-1"))[0]
         assert set(info["NetworkSettings"]["Networks"]) == {"split_front", "split_back"}
-        stack("split", "down", "-t", "0")
+        backend = info["NetworkSettings"]["Networks"]["split_back"]
+        network = json.loads(run("network", "inspect", "split_back"))[0]
+        assert network["Attachable"] and network["Internal"], network
+        assert backend["NetworkID"] == network["Id"]
+        run("run", "--rm", "--network", "split_front", "busybox:1.37", "true", fail=True)
+        run("run", "-d", "--network", network["Id"], "--name", "debug", "--network-alias", "tester",
+            "busybox:1.37", "sleep", "120")
+        assert backend["IPAddress"] in run("exec", "debug", "nslookup", "router")
+        assert "default" not in run("exec", "debug", "ip", "route")
+        stack("split", "exec", "-T", "router", "nslookup", "tester")
+        stack("split", "up", "-d", "--remove-orphans")
+        stack("split", "down", "-t", "0", "--remove-orphans")
+        run("exec", "debug", "true")
+        run("rm", "-f", "debug")
+        run("network", "inspect", "split_back", fail=True)
         split = home / "split.yaml"
+        original = split.read_text()
+        split.write_text(original.replace("front: {}", """front:
+    attachable: true
+    driver_opts: {com.docker.network.bridge.host_binding_ipv4: 127.0.0.1}"""))
+        stack("split", "up", "-d")
+        run("run", "-d", "--network", "split_front", "--name", "bindtest",
+            "-p", "8080", "-p", "0.0.0.0::8081", "busybox:1.37", "sleep", "120")
+        try:
+            ports = json.loads(run("inspect", "bindtest"))[0]["NetworkSettings"]["Ports"]
+            assert ports["8080/tcp"][0]["HostIp"] == "127.0.0.1", ports
+            assert ports["8081/tcp"][0]["HostIp"] == "0.0.0.0", ports
+        finally:
+            run("rm", "-f", "bindtest")
+            stack("split", "down", "-t", "0")
+        split.write_text(original)
         split.write_text(split.read_text().replace("front: {}", "front: {ipam: {config: [{subnet: 172.20.0.0/24}]}}"))
         stack("split", "up", "-d", fail=True)
         assert not stack("split", "ps", "-q").strip()
@@ -101,12 +153,20 @@ networks:
             stack("private", "up", "-d")
             response = stack("private", "exec", "-T", "web", "wget", "-qO-", "http://api:8080")
             assert response.strip() == "private", response
+            linked = ("wget", "-qO-", "http://backend-api:8080")
+            assert stack("private", "exec", "-T", "web", *linked).strip() == "private"
+            stack("private", "exec", "-T", "api", *linked, fail=True)
+            numbered = ("wget", "-qO-", "http://api-1:8080")
+            assert stack("private", "exec", "-T", "web", *numbered).strip() == "private"
+            stack("private", "exec", "-T", "api", *numbered, fail=True)
             info = json.loads(run("inspect", "private-web-1"))[0]
             assert "private_backend" in info["NetworkSettings"]["Networks"], info
         finally:
             stack("private", "down", "-t", "0")
         fixture("front", "client", ["sleep", "120"], True)
         fixture("back", "api", ["sh", "-c", "echo shared >/tmp/index.html; exec httpd -f -p 8080 -h /tmp"], False)
+        front = home / "front.yaml"
+        front.write_text(front.read_text().replace("    networks: [shared]", "    external_links: [back-api-1:upstream]\n    networks: [shared]"))
         stack("front", "up", "-d", fail=True)
         run("network", "create", "--driver", "overlay", "bad", fail=True)
         first = run("network", "create", "team-dev").strip()
@@ -132,6 +192,9 @@ networks:
         stack("front", "up", "-d")
         assert inspect(key, "len .Containers") == "3"
         run("network", "rm", key, fail=True)
+        linked = ("wget", "-qO-", "http://upstream:8080")
+        assert stack("front", "exec", "-T", "client", *linked).strip() == "shared"
+        run("exec", "helper", *linked, fail=True)
         wget = ("wget", "-qO-", "http://api:8080")
         assert run("exec", "helper", *wget).strip() == "shared"
         assert stack("front", "exec", "-T", "client", *wget).strip() == "shared"

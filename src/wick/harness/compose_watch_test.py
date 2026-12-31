@@ -1,4 +1,5 @@
 """Watch a disposable project with real macOS events and a private Wick pool."""
+import os
 import signal
 from pathlib import Path
 import subprocess
@@ -14,6 +15,18 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
     env = dict(HOME=tmp, PATH=tmp)
     src = root / "src"
     src.mkdir()
+    folders = root / "folders"
+    empty = folders / "nested/empty"
+    empty.mkdir(parents=True)
+    empty.chmod(0o751)
+    for ignored in ("Dockerfile", "compose.override.yml", ".file.swp", "4913", "file~"):
+        (folders / ignored).write_text("ignored")
+    (folders / ".idea").mkdir()
+    (folders / ".idea/settings").write_text("ignored")
+    stamped = folders / "nested/data"
+    stamped.write_text("first")
+    os.utime(stamped, (1700000000, 1700000000))
+    os.utime(empty.parent, (1600000000, 1600000000))
     (src / "keep.txt").write_text("first")
     (src / "ignore.txt").write_text("excluded")
     (src / "secret.txt").write_text("excluded")
@@ -41,6 +54,7 @@ services:
           include: "**/*.txt"
           ignore: [ignore.txt]
           initial_sync: true
+        - {action: sync, path: folders, target: /folders, x-initialSync: true}
         - action: sync+exec
           path: trigger
           target: /trigger
@@ -106,6 +120,40 @@ services:
         assert read("/work/keep.txt") == "first"
         assert cli("compose", "exec", "-T", "app", "ls", "/work").strip() == "keep.txt"
         old = cli("compose", "ps", "-q", "app")
+        def guest(*args):
+            return cli("compose", "exec", "-T", "app", *args).strip()
+
+        assert guest("ls", "-A", "/folders") == "nested"
+        edit("sync", lambda: (folders / "Dockerfile").write_text("changed"))
+        assert read("/folders/Dockerfile") == "changed"
+        path = "/folders/nested/empty"
+        assert guest("stat", "-c", "%Y", "/folders/nested/data") == "1700000000"
+        assert guest("stat", "-c", "%Y", "/folders/nested") == "1600000000"
+        edit("sync", lambda: stamped.write_text("second"))
+        assert read("/folders/nested/data") == "second"
+        assert guest("stat", "-c", "%Y", "/folders/nested") == "1600000000"
+        edit("sync", stamped.unlink)
+        # Larger than one pool archive, with a partial final transfer frame.
+        large = folders / "large"
+        with (root / "source").open("wb") as stream:
+            stream.seek(17 * 1024 * 1024)
+            stream.write(b"tail")
+        edit("sync", lambda: (root / "source").rename(large))
+        assert guest("stat", "-c", "%s", "/folders/large") == str(17 * 1024 * 1024 + 4)
+        assert guest("tail", "-c", "4", "/folders/large") == "tail"
+        edit("sync", large.unlink)
+        assert guest("stat", "-c", "%a", path) == "751"
+        edit("sync", lambda: empty.chmod(0o700))
+        assert guest("stat", "-c", "%a", path) == "700"
+        guest("touch", "/folders/nested/guest")
+        edit("sync", empty.rmdir)
+        assert guest("ls", "/folders/nested") == "guest"
+        edit("sync", lambda: empty.write_text("replacement"))
+        assert read(path) == "replacement"
+        edit("sync", lambda: (empty.unlink(), empty.mkdir()))
+        assert guest("stat", "-c", "%F", path) == "directory"
+        edit("sync", lambda: (empty.rmdir(), empty.parent.rmdir()))
+        assert guest("ls", "/folders/nested") == "guest"
         (src / "new").mkdir()
         edit("sync", lambda: (src / "new/file.txt").write_text("data"))
         assert read("/work/new/file.txt") == "data"

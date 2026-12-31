@@ -169,13 +169,18 @@ def live_engine(wick, home):
     image: alpine
     command: [sleep, "120"]
     cgroup_parent: /ci/app
+    cpu_period: 75001
+    cpu_quota: 12345
   peer:
     image: alpine
     command: [sleep, "120"]
 """)
         app = "cgcheck-app-1"
         run(*compose, "up", "-d")
-        assert inspect(app)["HostConfig"]["CgroupParent"] == "/ci/app"
+        resources = inspect(app)["HostConfig"]
+        assert resources["CgroupParent"] == "/ci/app"
+        assert resources["CpuPeriod"] == 75001 and resources["CpuQuota"] == 12345
+        assert resources["NanoCpus"] == 0
         first = inspect(app)["Id"]
         peer = inspect("cgcheck-peer-1")["Id"]
         placement(app, "/ci/app")

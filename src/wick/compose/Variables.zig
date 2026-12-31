@@ -32,6 +32,15 @@ pub const Scope = struct {
     }
 };
 
+pub fn home(self: *const Variables) Str {
+    const host = self.host orelse return "";
+    return host.getPosix("HOME") orelse "";
+}
+
+pub fn paths(self: *const Variables, directory: ?Str) @import("paths.zig").Base {
+    return .{ .directory = directory, .home = self.home() };
+}
+
 pub fn lookup(self: *const Variables, key: Str) ?Str {
     if (std.mem.eql(u8, key, "COMPOSE_PROJECT_NAME")) {
         if (self.project_name) |name| return name;

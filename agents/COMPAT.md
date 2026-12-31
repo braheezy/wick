@@ -42,21 +42,60 @@ These classifications apply to configuration and launch. Partial means
 Wick handles some forms. The list of restrictions is not exhaustive.
 
 - `attach` — Foreground up log selection. Explicit --attach overrides the service default and --no-attach wins.
-- `cap_add` — Only NET_ADMIN, NET_BIND_SERVICE, SYS_NICE and SYS_TIME.
-- `cap_drop` — Only ALL.
+- `cap_add` — At launch, only NET_ADMIN, NET_BIND_SERVICE, SYS_NICE and SYS_TIME.
+- `cap_drop` — Linux 6.12 capability names or ALL. Named drops cannot overlap explicit additions at launch.
+- `cgroup` — Host uses the guest namespace. Private roots the process view at the service cgroup.
 - `cgroup_parent` — Managed pool cgroupfs paths, up to 96 bytes and four components.
-- `depends_on` — Optional dependencies and restart propagation are unsupported.
+- `configs` — External grants fail before launch. Read-only file binds retain host permissions. Inline and environment configs support numeric UID, GID and modes through 0777, up to eight files totaling 4096 bytes.
+- `cpu_period` — 1000 through 1000000 microseconds, default 100000, without cpus.
+- `cpu_quota` — 1000 microseconds through the Linux CFS bandwidth maximum or -1 for unlimited, without cpus.
+- `cpu_rt_period` — Signed microseconds in config. Only zero at launch on cgroup v2.
+- `cpu_rt_runtime` — Signed microseconds in config. Only zero at launch on cgroup v2.
+- `cpuset` — Lists and ranges in config. At launch, up to 128 bytes selecting CPU 0 on the single-vCPU guest.
+- `depends_on` — Optional job and health failures are tolerated. Engine and transport errors still abort startup.
+- `device_cgroup_rules` — At launch, exact rwm character rules for the five built-in guest devices.
+- `devices` — At launch, guest null, zero, tty, random and urandom at identical paths with rwm permissions.
+- `expose` — Config preserves private port strings. Launch accepts up to 128 distinct TCP or UDP port/protocol pairs including published targets and inherited image ports.
+- `group_add` — At launch, up to 16 nonzero image groups or GIDs with a private PID namespace.
+- `healthcheck` — Launch supports up to 65535 retries, 32 command arguments and 2048 bytes. A start_interval requires start_period. A disabled probe overrides an inherited test.
 - `image` — Config digest resolution uses Docker Hub or GitLab.com service images.
-- `network_mode` — Only host and none.
-- `stdin_open` — Compose run overrides this field with --interactive and supports CLI terminal allocation. Live pipe stdin cannot be attached.
-- `tmpfs` — Only /tmp without options, limited to 16 MiB per container.
-- `tty` — Managed service terminals without restart policies. Compose run supports CLI terminal allocation.
-- `user` — Explicit UID zero is rejected.
-- `volumes` — Up to eight mounts per container.
+- `init` — Managed images with a private PID namespace.
+- `ipc` — At launch, private and shareable IPC plus same-project joins to shareable services by service (replica 1) or existing container name or ID.
+- `isolation` — At launch, explicit default isolation only on Linux.
+- `labels` — Service labels override image defaults. Up to 128 combined entries within 4 KiB. Image labels cannot supply Compose identity.
+- `links` — Private DNS aliases, including numbered aliases and one-off service links. Up to 24 expanded pairs including external links. No legacy link environment variables.
+- `mem_swappiness` — 0 through 100 in config. Only zero at launch on cgroup v2.
+- `memswap_limit` — Combined RAM and swap ceiling with mem_limit, or -1 for no swap ceiling. The guest has no swap device.
+- `network_mode` — At launch, host, none and same-project service targets. Service joins select replica 1. Explicit names and IDs select existing same-project replicas with private networking in a managed pool.
+- `oom_kill_disable` — Both booleans in config. The guest requires OOM handling at launch.
+- `oom_score_adj` — -1000 through 1000 for the workload, exec and health checks.
+- `pid` — Service joins select replica 1. Explicit container names and IDs select existing same-project replicas with private PID namespaces.
+- `ports` — Config accepts IPv4 and IPv6 host addresses and SCTP. Local publishing requires TCP or UDP, loopback or wildcard IPv4, and host or ingress mode.
+- `post_start` — Noninteractive service exec after planned startup, without privileged execution.
+- `pre_start` — Ordered ephemeral containers before service bring-up, optionally per replica.
+- `pre_stop` — Noninteractive service exec before planned shutdown, without privileged execution.
+- `privileged` — Config retains both values. Privileged service containers remain unsupported at launch.
+- `provider` — Configuration and selectors only. Startup does not execute external provider binaries.
+- `restart` — Session-local restart policies, including any and none aliases. Retry counts fit uint32. One-off runs clear automatic restarts.
+- `secrets` — Local file and environment sources. External grants fail before launch or solve. Driver metadata is preserved without plugin execution.
+- `security_opt` — At launch, only no-new-privileges, optionally set to true.
+- `shm_size` — Byte sizes through 64 MiB, charged in 4 KiB pages.
+- `stdin_open` — Managed services accept live pipe and terminal input with compose attach. Compose run overrides this field with --interactive.
+- `storage_opt` — Config preserves driver options. Launch accepts size for a private memory-backed overlay upper with byte sizes through 64 MiB, charged in 4 KiB pages.
+- `sysctls` — At launch, private network namespace only. Bounded TCP timers, retries, SYN backlog, TIME_WAIT reuse, slow start after idle, somaxconn, nonlocal bind and ephemeral and unprivileged port ranges.
+- `tmpfs` — Up to four private targets with size, mode, numeric uid and gid, and read-only access, sharing 16 MiB per container in 4 KiB pages. Always nodev, nosuid and noexec.
+- `tty` — Managed service terminals, including fresh terminals on manual restarts and policy retries. Compose run supports CLI terminal allocation.
+- `ulimits` — Config retains other limit names and values. Launch supports all 15 Docker names within guest hard limits. nice and rtprio require zero.
+- `umask` — Permission bits 0000 through 0777.
+- `user` — At launch, explicit UID zero is rejected.
+- `userns_mode` — At launch, host only, using the Linux guest user namespace with normal UID restrictions.
+- `uts` — At launch, private UTS namespace only.
+- `volumes` — Up to eight mounts per container including anonymous image VOLUME targets in volume-enabled pools. Offline plans omit image defaults.
+- `volumes_from` — Service references select replica 1. Existing same-project containers can share named and anonymous volumes and live binds by name or ID. Excludes configs, secrets, tmpfs, image and control mounts.
 
 **Unsupported project fields**
 
-`configs`, `jobs`
+None
 
 **Ignored project fields**
 
@@ -72,11 +111,11 @@ Wick handles some forms. The list of restrictions is not exhaustive.
 
 **Unsupported service fields**
 
-`annotations`, `cgroup`, `configs`, `cpu_period`, `cpu_quota`, `cpu_rt_period`, `cpu_rt_runtime`, `cpu_shares`, `cpuset`, `device_cgroup_rules`, `devices`, `dns`, `dns_opt`, `dns_search`, `domainname`, `external_links`, `group_add`, `init`, `ipc`, `isolation`, `links`, `logging`, `mac_address`, `mem_reservation`, `mem_swappiness`, `memswap_limit`, `oom_kill_disable`, `oom_score_adj`, `post_start`, `pre_start`, `pre_stop`, `privileged`, `provider`, `pull_refresh_after`, `security_opt`, `shm_size`, `storage_opt`, `sysctls`, `ulimits`, `umask`, `use_api_socket`, `userns_mode`, `uts`, `volumes_from`
+None
 
 **Partially supported service fields**
 
-`attach`, `build`, `cap_add`, `cap_drop`, `cgroup_parent`, `command`, `container_name`, `cpus`, `depends_on`, `develop`, `entrypoint`, `env_file`, `environment`, `expose`, `extends`, `extra_hosts`, `healthcheck`, `hostname`, `image`, `label_file`, `labels`, `mem_limit`, `network_mode`, `networks`, `pid`, `pids_limit`, `platform`, `ports`, `profiles`, `pull_policy`, `read_only`, `restart`, `scale`, `secrets`, `stdin_open`, `stop_grace_period`, `stop_signal`, `tmpfs`, `tty`, `user`, `volumes`, `working_dir`
+`annotations`, `attach`, `build`, `cap_add`, `cap_drop`, `cgroup`, `cgroup_parent`, `command`, `configs`, `container_name`, `cpu_period`, `cpu_quota`, `cpu_rt_period`, `cpu_rt_runtime`, `cpu_shares`, `cpus`, `cpuset`, `depends_on`, `develop`, `device_cgroup_rules`, `devices`, `dns`, `dns_opt`, `dns_search`, `domainname`, `entrypoint`, `env_file`, `environment`, `expose`, `extends`, `external_links`, `extra_hosts`, `group_add`, `healthcheck`, `hostname`, `image`, `init`, `ipc`, `isolation`, `label_file`, `labels`, `links`, `logging`, `mac_address`, `mem_limit`, `mem_reservation`, `mem_swappiness`, `memswap_limit`, `network_mode`, `networks`, `oom_kill_disable`, `oom_score_adj`, `pid`, `pids_limit`, `platform`, `ports`, `post_start`, `pre_start`, `pre_stop`, `privileged`, `profiles`, `provider`, `pull_policy`, `pull_refresh_after`, `read_only`, `restart`, `scale`, `secrets`, `security_opt`, `shm_size`, `stdin_open`, `stop_grace_period`, `stop_signal`, `storage_opt`, `sysctls`, `tmpfs`, `tty`, `ulimits`, `umask`, `use_api_socket`, `user`, `userns_mode`, `uts`, `volumes`, `volumes_from`, `working_dir`
 
 </details>
 
@@ -85,15 +124,15 @@ Wick handles some forms. The list of restrictions is not exhaustive.
 
 **Partial support**
 
-`container_spec.networks.aliases`, `container_spec.networks.ipv4_address`, `container_spec.volumes.bind`, `container_spec.volumes.bind.create_host_path`, `container_spec.volumes.read_only`, `container_spec.volumes.source`, `container_spec.volumes.target`, `container_spec.volumes.type`, `container_spec.volumes.volume`, `container_spec.volumes.volume.nocopy`, `development.watch`, `development.watch.action`, `development.watch.exec`, `development.watch.ignore`, `development.watch.include`, `development.watch.initial_sync`, `development.watch.path`, `development.watch.target`, `env_file.path`, `env_file.required`, `healthcheck.disable`, `healthcheck.interval`, `healthcheck.retries`, `healthcheck.start_interval`, `healthcheck.start_period`, `healthcheck.test`, `healthcheck.timeout`, `include.path`, `network.driver`, `network.external`, `network.ipam`, `network.ipam.config`, `network.ipam.config.gateway`, `network.ipam.config.subnet`, `network.ipam.driver`, `network.name`, `secret.environment`, `secret.file`, `secret.name`, `service.extends.file`, `service.extends.service`, `service_config_or_secret.gid`, `service_config_or_secret.mode`, `service_config_or_secret.source`, `service_config_or_secret.target`, `service_config_or_secret.uid`, `workload_spec.build.additional_contexts`, `workload_spec.build.args`, `workload_spec.build.context`, `workload_spec.build.dockerfile`, `workload_spec.build.dockerfile_inline`, `workload_spec.build.labels`, `workload_spec.build.network`, `workload_spec.build.no_cache`, `workload_spec.build.platforms`, `workload_spec.build.provenance`, `workload_spec.build.pull`, `workload_spec.build.sbom`, `workload_spec.build.secrets`, `workload_spec.build.ssh`, `workload_spec.build.tags`, `workload_spec.build.target`, `workload_spec.depends_on.condition`, `workload_spec.ports.host_ip`, `workload_spec.ports.protocol`, `workload_spec.ports.published`, `workload_spec.ports.target`
+`config.content`, `config.environment`, `config.external`, `config.external.name`, `config.file`, `config.labels`, `config.name`, `config.template_driver`, `container_spec.devices.permissions`, `container_spec.devices.source`, `container_spec.devices.target`, `container_spec.logging.driver`, `container_spec.logging.options`, `container_spec.networks.aliases`, `container_spec.networks.driver_opts`, `container_spec.networks.gw_priority`, `container_spec.networks.interface_name`, `container_spec.networks.ipv4_address`, `container_spec.networks.ipv6_address`, `container_spec.networks.link_local_ips`, `container_spec.networks.mac_address`, `container_spec.networks.priority`, `container_spec.networks.use_service_name_alias`, `container_spec.volumes.bind`, `container_spec.volumes.bind.create_host_path`, `container_spec.volumes.bind.propagation`, `container_spec.volumes.bind.recursive`, `container_spec.volumes.bind.selinux`, `container_spec.volumes.consistency`, `container_spec.volumes.image`, `container_spec.volumes.image.subpath`, `container_spec.volumes.read_only`, `container_spec.volumes.source`, `container_spec.volumes.target`, `container_spec.volumes.tmpfs`, `container_spec.volumes.tmpfs.mode`, `container_spec.volumes.tmpfs.size`, `container_spec.volumes.type`, `container_spec.volumes.volume`, `container_spec.volumes.volume.labels`, `container_spec.volumes.volume.nocopy`, `container_spec.volumes.volume.subpath`, `development.watch`, `development.watch.action`, `development.watch.exec`, `development.watch.ignore`, `development.watch.include`, `development.watch.initial_sync`, `development.watch.path`, `development.watch.target`, `env_file.format`, `env_file.path`, `env_file.required`, `healthcheck.disable`, `healthcheck.interval`, `healthcheck.retries`, `healthcheck.start_interval`, `healthcheck.start_period`, `healthcheck.test`, `healthcheck.timeout`, `include.env_file`, `include.path`, `include.project_directory`, `job.extends`, `job.extends.file`, `job.extends.service`, `job.profiles`, `job.triggers`, `job.triggers.manual`, `job.triggers.schedule`, `network.attachable`, `network.driver`, `network.driver_opts`, `network.enable_ipv4`, `network.enable_ipv6`, `network.external`, `network.external.name`, `network.internal`, `network.ipam`, `network.ipam.config`, `network.ipam.config.aux_addresses`, `network.ipam.config.gateway`, `network.ipam.config.ip_range`, `network.ipam.config.subnet`, `network.ipam.driver`, `network.ipam.options`, `network.labels`, `network.name`, `pre_start_hook.per_replica`, `schedule.concurrency`, `schedule.cron`, `schedule.missed_fires`, `schedule.timezone`, `secret.driver`, `secret.driver_opts`, `secret.environment`, `secret.external`, `secret.external.name`, `secret.file`, `secret.labels`, `secret.name`, `secret.template_driver`, `service.extends.file`, `service.extends.service`, `service.provider.options`, `service.provider.type`, `service_config_or_secret.gid`, `service_config_or_secret.mode`, `service_config_or_secret.source`, `service_config_or_secret.target`, `service_config_or_secret.uid`, `service_hook.command`, `service_hook.environment`, `service_hook.privileged`, `service_hook.user`, `service_hook.working_dir`, `ulimits.hard`, `ulimits.soft`, `volume.driver`, `volume.driver_opts`, `volume.external`, `volume.external.name`, `volume.labels`, `volume.name`, `workload_spec.build.additional_contexts`, `workload_spec.build.args`, `workload_spec.build.cache_from`, `workload_spec.build.cache_to`, `workload_spec.build.context`, `workload_spec.build.dockerfile`, `workload_spec.build.dockerfile_inline`, `workload_spec.build.entitlements`, `workload_spec.build.extra_hosts`, `workload_spec.build.isolation`, `workload_spec.build.labels`, `workload_spec.build.network`, `workload_spec.build.no_cache`, `workload_spec.build.no_cache_filter`, `workload_spec.build.platforms`, `workload_spec.build.privileged`, `workload_spec.build.provenance`, `workload_spec.build.pull`, `workload_spec.build.sbom`, `workload_spec.build.secrets`, `workload_spec.build.shm_size`, `workload_spec.build.ssh`, `workload_spec.build.tags`, `workload_spec.build.target`, `workload_spec.build.ulimits`, `workload_spec.depends_on.condition`, `workload_spec.depends_on.required`, `workload_spec.depends_on.restart`, `workload_spec.ports.app_protocol`, `workload_spec.ports.host_ip`, `workload_spec.ports.mode`, `workload_spec.ports.name`, `workload_spec.ports.protocol`, `workload_spec.ports.published`, `workload_spec.ports.target`
 
 **Outside Wick’s scope**
 
-`container_spec.models.endpoint_var`, `container_spec.models.model_var`, `deployment.endpoint_mode`, `deployment.labels`, `deployment.mode`, `deployment.placement`, `deployment.placement.constraints`, `deployment.placement.max_replicas_per_node`, `deployment.placement.preferences`, `deployment.placement.preferences.spread`, `deployment.replicas`, `deployment.resources`, `deployment.resources.limits`, `deployment.resources.limits.cpus`, `deployment.resources.limits.memory`, `deployment.resources.limits.pids`, `deployment.resources.reservations`, `deployment.resources.reservations.cpus`, `deployment.resources.reservations.devices`, `deployment.resources.reservations.generic_resources`, `deployment.resources.reservations.memory`, `deployment.restart_policy`, `deployment.restart_policy.condition`, `deployment.restart_policy.delay`, `deployment.restart_policy.max_attempts`, `deployment.restart_policy.window`, `deployment.rollback_config`, `deployment.rollback_config.delay`, `deployment.rollback_config.failure_action`, `deployment.rollback_config.max_failure_ratio`, `deployment.rollback_config.monitor`, `deployment.rollback_config.order`, `deployment.rollback_config.parallelism`, `deployment.update_config`, `deployment.update_config.delay`, `deployment.update_config.failure_action`, `deployment.update_config.max_failure_ratio`, `deployment.update_config.monitor`, `deployment.update_config.order`, `deployment.update_config.parallelism`, `model.context_size`, `model.model`, `model.name`, `model.runtime_flags`
+`blkio_limit.path`, `blkio_limit.rate`, `blkio_weight.path`, `blkio_weight.weight`, `container_spec.blkio_config.device_read_bps`, `container_spec.blkio_config.device_read_iops`, `container_spec.blkio_config.device_write_bps`, `container_spec.blkio_config.device_write_iops`, `container_spec.blkio_config.weight`, `container_spec.blkio_config.weight_device`, `container_spec.credential_spec.config`, `container_spec.credential_spec.file`, `container_spec.credential_spec.registry`, `container_spec.models.endpoint_var`, `container_spec.models.model_var`, `deployment.endpoint_mode`, `deployment.labels`, `deployment.mode`, `deployment.placement`, `deployment.placement.constraints`, `deployment.placement.max_replicas_per_node`, `deployment.placement.preferences`, `deployment.placement.preferences.spread`, `deployment.replicas`, `deployment.resources`, `deployment.resources.limits`, `deployment.resources.limits.cpus`, `deployment.resources.limits.memory`, `deployment.resources.limits.pids`, `deployment.resources.reservations`, `deployment.resources.reservations.cpus`, `deployment.resources.reservations.devices`, `deployment.resources.reservations.generic_resources`, `deployment.resources.reservations.memory`, `deployment.restart_policy`, `deployment.restart_policy.condition`, `deployment.restart_policy.delay`, `deployment.restart_policy.max_attempts`, `deployment.restart_policy.window`, `deployment.rollback_config`, `deployment.rollback_config.delay`, `deployment.rollback_config.failure_action`, `deployment.rollback_config.max_failure_ratio`, `deployment.rollback_config.monitor`, `deployment.rollback_config.order`, `deployment.rollback_config.parallelism`, `deployment.update_config`, `deployment.update_config.delay`, `deployment.update_config.failure_action`, `deployment.update_config.max_failure_ratio`, `deployment.update_config.monitor`, `deployment.update_config.order`, `deployment.update_config.parallelism`, `devices.capabilities`, `devices.count`, `devices.device_ids`, `devices.driver`, `devices.options`, `generic_resources.discrete_resource_spec`, `generic_resources.discrete_resource_spec.kind`, `generic_resources.discrete_resource_spec.value`, `gpus.capabilities`, `gpus.count`, `gpus.device_ids`, `gpus.driver`, `gpus.options`, `model.context_size`, `model.model`, `model.name`, `model.runtime_flags`
 
 **Unclassified**
 
-`blkio_limit.path`, `blkio_limit.rate`, `blkio_weight.path`, `blkio_weight.weight`, `config.content`, `config.environment`, `config.external`, `config.external.name`, `config.file`, `config.labels`, `config.name`, `config.template_driver`, `container_spec.blkio_config.device_read_bps`, `container_spec.blkio_config.device_read_iops`, `container_spec.blkio_config.device_write_bps`, `container_spec.blkio_config.device_write_iops`, `container_spec.blkio_config.weight`, `container_spec.blkio_config.weight_device`, `container_spec.credential_spec.config`, `container_spec.credential_spec.file`, `container_spec.credential_spec.registry`, `container_spec.devices.permissions`, `container_spec.devices.source`, `container_spec.devices.target`, `container_spec.logging.driver`, `container_spec.logging.options`, `container_spec.networks.driver_opts`, `container_spec.networks.gw_priority`, `container_spec.networks.interface_name`, `container_spec.networks.ipv6_address`, `container_spec.networks.link_local_ips`, `container_spec.networks.mac_address`, `container_spec.networks.priority`, `container_spec.networks.use_service_name_alias`, `container_spec.volumes.bind.propagation`, `container_spec.volumes.bind.recursive`, `container_spec.volumes.bind.selinux`, `container_spec.volumes.consistency`, `container_spec.volumes.image`, `container_spec.volumes.image.subpath`, `container_spec.volumes.tmpfs`, `container_spec.volumes.tmpfs.mode`, `container_spec.volumes.tmpfs.size`, `container_spec.volumes.volume.labels`, `container_spec.volumes.volume.subpath`, `devices.capabilities`, `devices.count`, `devices.device_ids`, `devices.driver`, `devices.options`, `env_file.format`, `generic_resources.discrete_resource_spec`, `generic_resources.discrete_resource_spec.kind`, `generic_resources.discrete_resource_spec.value`, `gpus.capabilities`, `gpus.count`, `gpus.device_ids`, `gpus.driver`, `gpus.options`, `include.env_file`, `include.project_directory`, `job.extends`, `job.extends.file`, `job.extends.service`, `job.profiles`, `job.triggers`, `job.triggers.manual`, `job.triggers.schedule`, `network.attachable`, `network.driver_opts`, `network.enable_ipv4`, `network.enable_ipv6`, `network.external.name`, `network.internal`, `network.ipam.config.aux_addresses`, `network.ipam.config.ip_range`, `network.ipam.options`, `network.labels`, `pre_start_hook.per_replica`, `schedule.concurrency`, `schedule.cron`, `schedule.missed_fires`, `schedule.timezone`, `secret.driver`, `secret.driver_opts`, `secret.external`, `secret.external.name`, `secret.labels`, `secret.template_driver`, `service.provider.options`, `service.provider.type`, `service_hook.command`, `service_hook.environment`, `service_hook.privileged`, `service_hook.user`, `service_hook.working_dir`, `ulimits.hard`, `ulimits.soft`, `volume.driver`, `volume.driver_opts`, `volume.external`, `volume.external.name`, `volume.labels`, `volume.name`, `workload_spec.build.cache_from`, `workload_spec.build.cache_to`, `workload_spec.build.entitlements`, `workload_spec.build.extra_hosts`, `workload_spec.build.isolation`, `workload_spec.build.no_cache_filter`, `workload_spec.build.privileged`, `workload_spec.build.shm_size`, `workload_spec.build.ulimits`, `workload_spec.depends_on.required`, `workload_spec.depends_on.restart`, `workload_spec.ports.app_protocol`, `workload_spec.ports.mode`, `workload_spec.ports.name`
+None
 
 </details>
 
@@ -114,15 +153,54 @@ None
 <summary>Compose 5.8.1 commands and flags</summary>
 
 <details>
-<summary>Global flags — 7 of 16 flags accepted</summary>
+<summary>Global flags — 16 of 16 flags accepted</summary>
 
 **Accepted**
 
-`--dry-run`, `--env-file`, `--file`, `--parallel`, `--profile`, `--progress`, `--project-name`
+`--all-resources`, `--ansi`, `--compatibility`, `--dry-run`, `--env-file`, `--file`, `--insecure-registry`, `--no-ansi`, `--parallel`, `--profile`, `--progress`, `--project-directory`, `--project-name`, `--verbose`, `--version`, `--workdir`
 
 **Unsupported**
 
-`--all-resources`, `--ansi`, `--compatibility`, `--insecure-registry`, `--no-ansi`, `--project-directory`, `--verbose`, `--version`, `--workdir`
+None
+
+</details>
+
+<details>
+<summary>alpha — 1 of 1 flags accepted</summary>
+
+**Accepted**
+
+`--dry-run`
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
+<summary>alpha generate — 4 of 4 flags accepted</summary>
+
+**Accepted**
+
+`--dry-run`, `--format`, `--name`, `--project-dir`
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
+<summary>alpha viz — 6 of 6 flags accepted</summary>
+
+**Accepted**
+
+`--dry-run`, `--image`, `--indentation-size`, `--networks`, `--ports`, `--spaces`
+
+**Unsupported**
+
+None
 
 </details>
 
@@ -132,6 +210,77 @@ None
 **Accepted**
 
 `--detach-keys`, `--dry-run`, `--index`, `--no-stdin`, `--sig-proxy`
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
+<summary>bridge — 1 of 1 flags accepted</summary>
+
+**Accepted**
+
+`--dry-run`
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
+<summary>bridge convert — 5 of 5 flags accepted</summary>
+
+**Accepted**
+
+`--dry-run`, `--output`, `--templates`, `--transformation`, `--yes`
+
+- `--dry-run`: Explicit false runs normally. Enabled dry runs fail before Engine access, matching Compose 5.8.1.
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
+<summary>bridge transformations — 1 of 1 flags accepted</summary>
+
+**Accepted**
+
+`--dry-run`
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
+<summary>bridge transformations create — 2 of 2 flags accepted</summary>
+
+**Accepted**
+
+`--dry-run`, `--from`
+
+- `--dry-run`: Explicit false runs normally. Enabled dry runs fail before Engine access, matching Compose 5.8.1.
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
+<summary>bridge transformations list — 3 of 3 flags accepted</summary>
+
+**Accepted**
+
+`--dry-run`, `--format`, `--quiet`
+
+- `--dry-run`: Explicit false runs normally. Enabled dry runs fail before Engine access, matching Compose 5.8.1.
 
 **Unsupported**
 
@@ -153,14 +302,27 @@ None
 </details>
 
 <details>
+<summary>commit — 6 of 6 flags accepted</summary>
+
+**Accepted**
+
+`--author`, `--change`, `--dry-run`, `--index`, `--message`, `--pause`
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
 <summary>config — 19 of 20 flags accepted</summary>
 
 **Accepted**
 
 `--dry-run`, `--environment`, `--format`, `--hash`, `--images`, `--lock-image-digests`, `--networks`, `--no-consistency`, `--no-env-resolution`, `--no-interpolate`, `--no-normalize`, `--no-path-resolution`, `--output`, `--profiles`, `--quiet`, `--resolve-image-digests`, `--services`, `--variables`, `--volumes`
 
-- `--no-normalize`: Variable inventory mode only.
-- `--resolve-image-digests`: Variable inventory mode only; no registry requests.
+- `--no-normalize`: Skips default names, networks and other normalization within supported project fields.
+- `--resolve-image-digests`: Resolves project image references through supported registries.
 
 **Unsupported**
 
@@ -173,11 +335,63 @@ None
 </details>
 
 <details>
+<summary>cp — 5 of 5 flags accepted</summary>
+
+**Accepted**
+
+`--all`, `--archive`, `--dry-run`, `--follow-link`, `--index`
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
+<summary>create — 10 of 10 flags accepted</summary>
+
+**Accepted**
+
+`--build`, `--dry-run`, `--force-recreate`, `--no-build`, `--no-recreate`, `--pull`, `--quiet-pull`, `--remove-orphans`, `--scale`, `--yes`
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
+<summary>docker-cli-plugin-hooks — 1 of 1 flags accepted</summary>
+
+**Accepted**
+
+`--dry-run`
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
 <summary>down — 5 of 5 flags accepted</summary>
 
 **Accepted**
 
 `--dry-run`, `--remove-orphans`, `--rmi`, `--timeout`, `--volumes`
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
+<summary>events — 4 of 4 flags accepted</summary>
+
+**Accepted**
+
+`--dry-run`, `--json`, `--since`, `--until`
 
 **Unsupported**
 
@@ -199,11 +413,89 @@ None
 </details>
 
 <details>
+<summary>export — 3 of 3 flags accepted</summary>
+
+**Accepted**
+
+`--dry-run`, `--index`, `--output`
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
+<summary>images — 3 of 3 flags accepted</summary>
+
+**Accepted**
+
+`--dry-run`, `--format`, `--quiet`
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
+<summary>kill — 3 of 3 flags accepted</summary>
+
+**Accepted**
+
+`--dry-run`, `--remove-orphans`, `--signal`
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
 <summary>logs — 9 of 9 flags accepted</summary>
 
 **Accepted**
 
 `--dry-run`, `--follow`, `--index`, `--no-color`, `--no-log-prefix`, `--since`, `--tail`, `--timestamps`, `--until`
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
+<summary>ls — 5 of 5 flags accepted</summary>
+
+**Accepted**
+
+`--all`, `--dry-run`, `--filter`, `--format`, `--quiet`
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
+<summary>pause — 1 of 1 flags accepted</summary>
+
+**Accepted**
+
+`--dry-run`
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
+<summary>port — 3 of 3 flags accepted</summary>
+
+**Accepted**
+
+`--dry-run`, `--index`, `--protocol`
 
 **Unsupported**
 
@@ -225,11 +517,39 @@ None
 </details>
 
 <details>
+<summary>publish — 7 of 7 flags accepted</summary>
+
+**Accepted**
+
+`--app`, `--dry-run`, `--insecure-registry`, `--oci-version`, `--resolve-image-digests`, `--with-env`, `--yes`
+
+- `--app`: Copies published service and job images by digest. No local build or source tag push.
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
 <summary>pull — 8 of 8 flags accepted</summary>
 
 **Accepted**
 
 `--dry-run`, `--ignore-buildable`, `--ignore-pull-failures`, `--include-deps`, `--no-parallel`, `--parallel`, `--policy`, `--quiet`
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
+<summary>push — 5 of 5 flags accepted</summary>
+
+**Accepted**
+
+`--dry-run`, `--ignore-missing`, `--ignore-push-failures`, `--include-deps`, `--quiet`
 
 **Unsupported**
 
@@ -251,11 +571,37 @@ None
 </details>
 
 <details>
+<summary>rm — 5 of 5 flags accepted</summary>
+
+**Accepted**
+
+`--all`, `--dry-run`, `--force`, `--stop`, `--volumes`
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
 <summary>run — 27 of 27 flags accepted</summary>
 
 **Accepted**
 
 `--build`, `--cap-add`, `--cap-drop`, `--detach`, `--dry-run`, `--entrypoint`, `--env`, `--env-from-file`, `--interactive`, `--label`, `--name`, `--no-deps`, `--no-recreate`, `--no-tty`, `--publish`, `--pull`, `--quiet`, `--quiet-build`, `--quiet-pull`, `--remove-orphans`, `--rm`, `--service-ports`, `--tty`, `--use-aliases`, `--user`, `--volume`, `--workdir`
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
+<summary>scale — 2 of 2 flags accepted</summary>
+
+**Accepted**
+
+`--dry-run`, `--no-deps`
 
 **Unsupported**
 
@@ -277,11 +623,50 @@ None
 </details>
 
 <details>
+<summary>stats — 7 of 7 flags accepted</summary>
+
+**Accepted**
+
+`--aggregate`, `--all`, `--all-projects`, `--dry-run`, `--format`, `--no-stream`, `--no-trunc`
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
 <summary>stop — 2 of 2 flags accepted</summary>
 
 **Accepted**
 
 `--dry-run`, `--timeout`
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
+<summary>top — 1 of 1 flags accepted</summary>
+
+**Accepted**
+
+`--dry-run`
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
+<summary>unpause — 1 of 1 flags accepted</summary>
+
+**Accepted**
+
+`--dry-run`
 
 **Unsupported**
 
@@ -316,6 +701,32 @@ None
 </details>
 
 <details>
+<summary>volumes — 3 of 3 flags accepted</summary>
+
+**Accepted**
+
+`--dry-run`, `--format`, `--quiet`
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
+<summary>wait — 2 of 2 flags accepted</summary>
+
+**Accepted**
+
+`--down-project`, `--dry-run`
+
+**Unsupported**
+
+None
+
+</details>
+
+<details>
 <summary>watch — 4 of 4 flags accepted</summary>
 
 **Accepted**
@@ -331,7 +742,7 @@ None
 
 **No direct handler**
 
-`alpha`, `alpha generate`, `alpha viz`, `bridge`, `bridge convert`, `bridge transformations`, `bridge transformations create`, `bridge transformations list`, `commit`, `cp`, `create`, `docker-cli-plugin-hooks`, `events`, `export`, `images`, `kill`, `ls`, `pause`, `port`, `publish`, `push`, `rm`, `scale`, `stats`, `top`, `unpause`, `volumes`, `wait`
+None
 
 </details>
 
@@ -1429,11 +1840,11 @@ None
 
 **Partially supported**
 
-`args`, `attest`, `cache-from`, `cache-to`, `context`, `contexts`, `dockerfile`, `dockerfile-inline`, `inherits`, `labels`, `matrix`, `name`, `network`, `no-cache`, `output`, `platforms`, `pull`, `secret`, `ssh`, `tags`, `target`
+`args`, `attest`, `cache-from`, `cache-to`, `context`, `contexts`, `dockerfile`, `dockerfile-inline`, `extra-hosts`, `inherits`, `labels`, `matrix`, `name`, `network`, `no-cache`, `no-cache-filter`, `output`, `platforms`, `pull`, `secret`, `shm-size`, `ssh`, `tags`, `target`, `ulimits`
 
 **Unsupported**
 
-`annotations`, `call`, `description`, `entitlements`, `extra-hosts`, `no-cache-filter`, `policy`, `resources`, `shm-size`, `ulimits`
+`annotations`, `call`, `description`, `entitlements`, `policy`, `resources`
 
 </details>
 
@@ -1481,14 +1892,12 @@ The [upstream inventory](../src/wick/compat/engine.json) includes request and re
 </details>
 
 <details>
-<summary>Unsupported operations (8)</summary>
+<summary>Unsupported operations (6)</summary>
 
 | Request | Operation |
 | --- | --- |
 | `GET /containers/{id}/attach/ws` | ContainerAttachWebsocket |
 | `POST /containers/{id}/update` | ContainerUpdate |
-| `POST /commit` | ImageCommit |
-| `POST /images/{name}/push` | ImagePush |
 | `GET /images/search` | ImageSearch |
 | `POST /networks/{id}/connect` | NetworkConnect |
 | `POST /networks/{id}/disconnect` | NetworkDisconnect |
@@ -1497,7 +1906,7 @@ The [upstream inventory](../src/wick/compat/engine.json) includes request and re
 </details>
 
 <details>
-<summary>Partial operations (51)</summary>
+<summary>Partial operations (55)</summary>
 
 | Request | Operation |
 | --- | --- |
@@ -1508,6 +1917,7 @@ The [upstream inventory](../src/wick/compat/engine.json) includes request and re
 | `POST /containers/create` | [ContainerCreate](../src/wick/server.zig) |
 | `DELETE /containers/{id}` | [ContainerDelete](../src/wick/server.zig) |
 | `POST /containers/{id}/exec` | [ContainerExec](../src/wick/server.zig) |
+| `GET /containers/{id}/export` | [ContainerExport](../src/wick/copy/Transaction.zig) |
 | `GET /containers/{id}/json` | [ContainerInspect](../src/wick/engine/Detached.zig) |
 | `POST /containers/{id}/kill` | [ContainerKill](../src/wick/engine/Detached.zig) |
 | `GET /containers/json` | [ContainerList](../src/wick/server.zig) |
@@ -1520,12 +1930,14 @@ The [upstream inventory](../src/wick/compat/engine.json) includes request and re
 | `POST /containers/{id}/start` | [ContainerStart](../src/wick/server.zig) |
 | `GET /containers/{id}/stats` | [ContainerStats](../src/wick/engine/Detached.zig) |
 | `POST /containers/{id}/stop` | [ContainerStop](../src/wick/engine/Detached.zig) |
+| `GET /containers/{id}/top` | [ContainerTop](../src/wick/copy/Transaction.zig) |
 | `POST /containers/{id}/unpause` | [ContainerUnpause](../src/wick/engine/Detached.zig) |
 | `POST /containers/{id}/wait` | [ContainerWait](../src/wick/server.zig) |
 | `GET /distribution/{name}/json` | [DistributionInspect](../src/wick/images/distribution.zig) |
 | `GET /exec/{id}/json` | [ExecInspect](../src/wick/engine/Exec.zig) |
 | `POST /exec/{id}/resize` | [ExecResize](../src/wick/engine/Exec.zig) |
 | `POST /exec/{id}/start` | [ExecStart](../src/wick/engine/Exec.zig) |
+| `POST /commit` | [ImageCommit](../src/wick/images/Commit.zig) |
 | `POST /images/create` | [ImageCreate](../src/wick/server.zig) |
 | `DELETE /images/{name}` | [ImageDelete](../src/wick/images/catalog.zig) |
 | `GET /images/get` | [ImageGetAll](../src/wick/images/archive.zig) |
@@ -1534,6 +1946,7 @@ The [upstream inventory](../src/wick/compat/engine.json) includes request and re
 | `GET /images/json` | [ImageList](../src/wick/images/catalog.zig) |
 | `POST /images/load` | [ImageLoad](../src/wick/images/archive.zig) |
 | `POST /images/prune` | [ImagePrune](../src/wick/images/Prune.zig) |
+| `POST /images/{name}/push` | [ImagePush](../src/wick/images/push.zig) |
 | `POST /images/{name}/tag` | [ImageTag](../src/wick/images/catalog.zig) |
 | `POST /networks/create` | [NetworkCreate](../src/wick/network/ComposeNetwork.zig) |
 | `DELETE /networks/{id}` | [NetworkDelete](../src/wick/network/ComposeNetwork.zig) |
@@ -1556,13 +1969,11 @@ The [upstream inventory](../src/wick/compat/engine.json) includes request and re
 </details>
 
 <details>
-<summary>Unclassified operations (18)</summary>
+<summary>Unclassified operations (16)</summary>
 
 | Request | Operation |
 | --- | --- |
 | `GET /containers/{id}/changes` | ContainerChanges |
-| `GET /containers/{id}/export` | ContainerExport |
-| `GET /containers/{id}/top` | ContainerTop |
 | `GET /plugins/privileges` | GetPluginPrivileges |
 | `POST /build` | ImageBuild |
 | `GET /images/{name}/get` | ImageGet |
@@ -1588,7 +1999,7 @@ These classifications apply to non-default values on `POST /containers/create` o
 
 - **HostConfig** — `BlkioDeviceReadBps`, `BlkioDeviceReadIOps`, `BlkioDeviceWriteBps`, `BlkioDeviceWriteIOps`, `BlkioWeightDevice`, `CpuCount`, `CpuPercent`, `IOMaximumBandwidth`, `IOMaximumIOps`, `Runtime` outside Wick’s scope.
 - **ContainerConfig** — `Volumes` unsupported.
-- **HostConfig** — `DeviceCgroupRules`, `DeviceRequests`, `Devices`, `GroupAdd`, `Privileged`, `Sysctls`, `VolumesFrom` unsupported.
+- **HostConfig** — `DeviceRequests`, `Privileged` unsupported.
 
 See the [image process policy](DETACHED.md#image-process-policy) for capability and identity limits.
 
@@ -1596,9 +2007,9 @@ See the [image process policy](DETACHED.md#image-process-policy) for capability 
 
 ## What we tested
 
-The [comparison suite](../src/wick/compose/compare.py) matched 46 projects across
-352 configuration comparisons. Both tools rejected
-46 invalid inputs. Error wording can differ. These fixtures do not test VM startup.
+The [comparison suite](../src/wick/compose/compare.py) matched 102 projects across
+777 configuration comparisons. Both tools rejected
+155 invalid inputs. Error wording can differ. These fixtures do not test VM startup.
 See [recorded cases and output fields](../src/wick/compat/compose/evidence.json).
 
 ## Reproduce

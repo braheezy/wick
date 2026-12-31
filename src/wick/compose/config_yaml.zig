@@ -10,11 +10,11 @@ pub fn write(project: Value, out: *std.Io.Writer) !void {
     try writer.endDocument();
 }
 
-const Scope = enum { project, services, service, networks, network, other };
+const Scope = enum { project, services, service, build, networks, network, ulimits, ulimit, other };
 
 fn childScope(scope: Scope, key: []const u8) Scope {
     return switch (scope) {
-        .project => if (std.mem.eql(u8, key, "services"))
+        .project => if (std.mem.eql(u8, key, "services") or std.mem.eql(u8, key, "jobs"))
             .services
         else if (std.mem.eql(u8, key, "networks"))
             .networks
@@ -22,6 +22,9 @@ fn childScope(scope: Scope, key: []const u8) Scope {
             .other,
         .services => .service,
         .networks => .network,
+        .service => if (std.mem.eql(u8, key, "build")) .build else if (std.mem.eql(u8, key, "ulimits")) .ulimits else .other,
+        .build => if (std.mem.eql(u8, key, "ulimits")) .ulimits else .other,
+        .ulimits => .ulimit,
         else => .other,
     };
 }
@@ -53,6 +56,13 @@ fn node(writer: *Yaml, value: Value, scope: Scope, depth: usize) Yaml.Error!void
         },
         .object => |object| {
             try writer.beginMapping();
+            if (scope == .ulimit) {
+                for ([_][]const u8{ "soft", "hard" }) |key| {
+                    if (object.contains(key)) continue;
+                    try writer.mappingKey(key);
+                    try writer.write(@as(i64, 0));
+                }
+            }
             for (object.keys(), object.values()) |key, child| {
                 if (omit(scope, key, child)) continue;
                 try writer.mappingKey(key);

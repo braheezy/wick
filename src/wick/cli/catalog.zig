@@ -42,13 +42,33 @@ pub const engine = [_]Row{
     .{
         .name = "provision",
         .summary = "Create a builder disk or add AMD64 build support",
-        .syntax = "DISK [--archive FILE] [--gib N | --add-amd64-emulator]",
+        .syntax = "DISK [--archive FILE] [--gib N] [--with-git | --git-packages DIR] [--add-amd64-emulator]",
     },
     .{ .name = "autostart", .summary = "Control startup at macOS login", .syntax = "on|off" },
 };
+pub const bridge = [_]Row{
+    .{ .name = "convert", .summary = "Transform a Compose project in an isolated container", .syntax = "[OPTIONS]" },
+    .{ .name = "transformations", .summary = "Manage transformation images", .syntax = "COMMAND [OPTIONS]" },
+};
+pub const transformations = [_]Row{
+    .{ .name = "create", .summary = "Create a transformation from image templates", .syntax = "[-f IMAGE] PATH" },
+    .{ .name = "list", .summary = "List transformation images", .syntax = "[--format table|json] [-q]" },
+    .{ .name = "ls", .summary = "Alias for list", .syntax = "[--format table|json] [-q]" },
+};
+
+pub const alpha = [_]Row{
+    .{ .name = "generate", .summary = "Generate a Compose file from selected containers", .syntax = "[OPTIONS] CONTAINER..." },
+    .{ .name = "viz", .summary = "Render a Graphviz dependency graph", .syntax = "[OPTIONS] [SERVICE...]" },
+};
+
 pub const compose = [_]Row{
+    .{ .name = "docker-cli-plugin-hooks", .summary = "Handle Docker CLI plugin hook notifications" },
+    .{ .name = "bridge", .summary = "Compose model transformations", .syntax = "COMMAND [OPTIONS]" },
+    .{ .name = "alpha", .summary = "Experimental commands", .syntax = "COMMAND [OPTIONS]" },
     .{ .name = "Project", .summary = "" },
     .{ .name = "version", .summary = "Show Wick Compose version without starting the engine", .syntax = "[--short] [-f pretty|json]" },
+    .{ .name = "publish", .summary = "Publish Compose files as an OCI artifact", .syntax = "[OPTIONS] REPOSITORY[:TAG]" },
+    .{ .name = "push", .summary = "Push built service images", .syntax = "[--include-deps] [--ignore-missing] [-q] [SERVICE...]" },
     .{ .name = "pull", .summary = "Pull service images without starting containers", .syntax = "[--include-deps] [--ignore-buildable] [--ignore-pull-failures] [--policy missing|always] [-q] [SERVICE...]" },
     .{ .name = "cat", .summary = "Show Compose source with terminal highlighting", .syntax = "[-p | --no-page] [FILE]" },
     .{ .name = "config", .summary = "Validate or render the project", .syntax = "[--no-env-resolution] [--no-path-resolution] [--resolve-image-digests] [--lock-image-digests] [-o FILE] [--format json|yaml | --services | --images | --profiles | --environment | -q]" },
@@ -63,6 +83,23 @@ pub const compose = [_]Row{
     },
     .{ .name = "Lifecycle", .summary = "" },
     .{ .name = "watch", .summary = "Watch local files and update running services", .syntax = "[--no-up] [--quiet] [--prune] [SERVICE...]" },
+    .{ .name = "create", .summary = "Create service containers without starting them", .syntax = "[OPTIONS] [SERVICE...]" },
+    .{ .name = "ls", .summary = "List Compose projects", .syntax = "[-a] [-q] [--filter name=PATTERN] [--format table|json]" },
+    .{ .name = "volumes", .summary = "List project volumes", .syntax = "[-q] [--format FORMAT] [SERVICE...]" },
+    .{ .name = "pause", .summary = "Pause running services", .syntax = "[--dry-run] [SERVICE...]" },
+    .{ .name = "unpause", .summary = "Resume paused services", .syntax = "[--dry-run] [SERVICE...]" },
+    .{ .name = "kill", .summary = "Send a signal to running services", .syntax = "[--dry-run] [-s SIGNAL] [--remove-orphans] [SERVICE...]" },
+    .{ .name = "rm", .summary = "Remove stopped service containers", .syntax = "[--dry-run] [-f] [-s] [-v] [SERVICE...]" },
+    .{ .name = "wait", .summary = "Wait for service containers to exit", .syntax = "[--dry-run] [--down-project] [SERVICE...]" },
+    .{ .name = "top", .summary = "Display running service processes", .syntax = "[--dry-run] [SERVICE...]" },
+    .{ .name = "commit", .summary = "Save a service container as a local image", .syntax = "[OPTIONS] SERVICE [REPOSITORY[:TAG]]" },
+    .{ .name = "export", .summary = "Export a service container filesystem as tar", .syntax = "[OPTIONS] SERVICE" },
+    .{ .name = "cp", .summary = "Copy files between a service and the host", .syntax = "[OPTIONS] SERVICE:PATH LOCAL | LOCAL SERVICE:PATH" },
+    .{ .name = "stats", .summary = "Show service resource usage", .syntax = "[OPTIONS] [SERVICE...]" },
+    .{ .name = "events", .summary = "Stream project container events", .syntax = "[--dry-run] [--json] [--since TIME] [--until TIME] [SERVICE...]" },
+    .{ .name = "port", .summary = "Show published service ports", .syntax = "[--dry-run] [--index N] [--protocol tcp|udp] SERVICE [PRIVATE_PORT]" },
+    .{ .name = "images", .summary = "List images used by service containers", .syntax = "[--dry-run] [-q | --format table|json] [SERVICE...]" },
+    .{ .name = "scale", .summary = "Set service replica counts", .syntax = "[--dry-run] [--no-deps] SERVICE=REPLICAS..." },
     .{ .name = "up", .summary = "Create and start services", .syntax = "[OPTIONS] [SERVICE...]" },
     .{ .name = "start", .summary = "Start existing containers", .syntax = "[SERVICE...]" },
     .{ .name = "stop", .summary = "Stop services", .syntax = "[-t SECONDS] [SERVICE...]" },

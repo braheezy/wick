@@ -70,7 +70,9 @@ pub fn serve(fd: i32, id: u8, connected: bool) !u8 {
 
 const Observer = @import("../monitor/observer.zig");
 const host_ports = @import("../network/host_ports.zig");
+const Upstreams = @import("../network/Upstreams.zig");
 const Live = struct {
+    upstreams: ?Upstreams = null,
     observed: @import("../network/publish.zig").Set = .{},
     scan_ticks: u8 = 0,
     member: ?*Observer.Member = null,
@@ -83,11 +85,6 @@ const Live = struct {
     published: bool,
     name: [@import("../network/discovery.zig").labels_max]u8 = undefined,
     name_len: usize = 0,
-
-    fn address(live: *const Live) [4]u8 {
-        const ep = live.service.saved.endpoint orelse return @splat(0);
-        return @import("../network/ipam.zig").bytes(ep.ip);
-    }
 
     fn membership(live: *const Live) u8 {
         if (live.name_len == 0) return 0;
@@ -155,6 +152,15 @@ const Live = struct {
             _ = linux.sendto(live.ready, "+", 1, linux.MSG.NOSIGNAL, null, 0);
             return;
         }
+        if (count == @sizeOf(Upstreams.Frame) and message[0] == '%') {
+            if (live.name_len == 0 or live.upstreams != null) return error.BadSetup;
+            live.upstreams = Upstreams.acquire(live.service.target, message[0..@sizeOf(Upstreams.Frame)]) catch {
+                _ = linux.sendto(live.ready, "-", 1, linux.MSG.NOSIGNAL, null, 0);
+                return;
+            };
+            _ = linux.sendto(live.ready, "+", 1, linux.MSG.NOSIGNAL, null, 0);
+            return;
+        }
         if (count > live.name.len or live.name_len != 0) return error.BadSetup;
         const isolated = std.mem.eql(u8, message[0..count], @import("../network/bridge.zig").standalone);
         if (!isolated and !@import("../network/discovery.zig").validLabels(message[0..count])) return error.BadSetup;
@@ -171,6 +177,22 @@ const Live = struct {
         fresh,
         restart: *@import("rootfs.zig").LaunchRecord,
     };
+
+    fn pinNamespace(pool: ?*Pool, saved: *@import("rootfs.zig").LaunchRecord, options: protocol.StartOptions) void {
+        if (options.pid == .host) saved.host_pid = true;
+        const index = options.ipc_peer orelse options.network_peer orelse
+            if (options.pid == .service) options.pid.service else return;
+        saved.pid_join = options.pid == .service;
+        saved.network_peer = options.network_peer;
+        saved.ipc_peer = options.ipc_peer;
+        saved.namespace_fd = -1;
+        const s = if (pool.?.slots[index]) |*owner| &owner.service else return;
+        if (s.saved.sharesPid() or s.waiting != null or s.grace_ms >= 0) return;
+        if (options.network_peer != null and (s.saved.host_network or s.saved.network_peer != null)) return;
+        if (options.ipc_peer != null and s.saved.ipc_owner != options.ipc_peer) return;
+        const raw = linux.fcntl(s.target, linux.F.DUPFD_CLOEXEC, 0);
+        if (raw <= std.math.maxInt(i32)) saved.namespace_fd = @intCast(raw);
+    }
 
     fn start(fd: i32, id: u8, connected: bool, pool: ?*Pool, stream_mode: stream.Mode, slot_index: u16, root_fd: i32, source: Source, options: protocol.StartOptions) !Live {
         // The final writer closes on execve or startup failure. Do not join
@@ -192,18 +214,16 @@ const Live = struct {
             }
             pool.?.scan_at = .zero;
         }
-        if (options.pid == .host) saved.host_pid = true;
-        if (options.pid == .service) {
-            const index = options.pid.service;
-            saved.pid_owner = -1;
-            if (pool.?.slots[index]) |*owner| {
-                const s = &owner.service;
-                if (!s.saved.sharesPid() and s.waiting == null and s.grace_ms < 0) {
-                    const raw = linux.fcntl(s.target, linux.F.DUPFD_CLOEXEC, 0);
-                    if (raw <= std.math.maxInt(i32)) saved.pid_owner = @intCast(raw);
-                }
+        if (options.shareable_shm) |size| {
+            // Report a failed mount through normal child startup so the
+            // pool can drain this request and retain unrelated services.
+            if (@import("shared_memory.zig").create(slot_index, size)) |_| {
+                saved.ipc_owner = slot_index;
+            } else |err| {
+                saved.ipc_failure = err;
             }
         }
+        pinNamespace(pool, saved, options);
         saved.extraction = options.extraction;
         saved.root_fd = root_fd;
         saved.prepared = false;
@@ -344,6 +364,8 @@ const Live = struct {
         live.service.channel.deinit(true);
         close(live.job.child.out);
         close(live.job.child.err);
+        if (live.service.pool) |pool| pool.bridge.forward.cancel(live.service.slot_index);
+        if (live.upstreams) |*servers| servers.close();
         close(live.ready);
     }
 
@@ -362,7 +384,7 @@ const Live = struct {
         const fd = service.fd;
         const pool = service.pool;
         const published = live.published;
-        const mode = service.channel.mode;
+        const mode = service.channel.mode.afterRetry();
         const last = service.last;
         const retained = service.retained;
         const overflow = service.log_overflow;
@@ -414,7 +436,7 @@ const Live = struct {
     fn schedule(live: *Live, code: u8) !bool {
         const s = &live.service;
         if (s.saved.policy.mode == .no or s.policy_fd < 0 or s.grace_ms >= 0 or !s.saved.prepared) return false;
-        if (s.saved.pid_owner) |owner| {
+        if (s.saved.namespace_fd) |owner| {
             // The owner may itself be restarting. Its new namespace must
             // never be selected by an old sidecar's automatic retry.
             var event = linux.pollfd{ .fd = owner, .events = linux.POLL.IN, .revents = 0 };
@@ -443,6 +465,15 @@ const Live = struct {
         if (executing) try s.report(125);
         try live.drainRequests();
         return true;
+    }
+
+    // Pool v1 l -CODE marks the exit of a manually restarted process.
+    // Wait for the host to retire its streams before launching a new child.
+    fn manualExit(live: *Live, code: u8) !void {
+        const s = &live.service;
+        var frame: [16]u8 = undefined;
+        try s.send(try std.fmt.bufPrint(&frame, "1 l {c} -{d}\n", .{ s.id, code }));
+        // Keep the old mode until releaseChild closes the PTY or pipe.
     }
 
     fn remaining(live: *Live) i32 {
@@ -531,7 +562,7 @@ const Live = struct {
         const self = &live.service;
         if (self.waiting != null) {
             try live.drainRequests();
-            if (self.saved.pid_owner != null and polls[3].revents != 0 and self.restart_fd >= 0) {
+            if (self.saved.namespace_fd != null and polls[3].revents != 0 and self.restart_fd >= 0) {
                 close(self.restart_fd);
                 self.restart_fd = -1;
             }
@@ -650,11 +681,15 @@ fn signal(self: *Service, sig: linux.SIG) !void {
 
 // Cover a full guest CPU quota period so a throttled service contributes
 // both its running and throttled intervals. Only pending pairs arm a timer.
-const sample_interval_ms = @divExact(@import("../container/Limits.zig").period_us, std.time.us_per_ms);
-
 fn sampleDelay(self: *Service) i32 {
     const first = self.first_sample orelse return 0;
-    return @intCast(@max(0, sample_interval_ms - first.durationTo(now()).toMilliseconds()));
+    return @intCast(@max(0, @as(i64, self.saved.sample_interval_ms) - first.durationTo(now()).toMilliseconds()));
+}
+
+fn sendMeter(self: *Service, reading: anyerror!protocol.Meter) !void {
+    const meter = reading catch return;
+    var buf: [32]u8 = undefined;
+    try self.send(try std.fmt.bufPrint(&buf, "1 s {c} {s}\n", .{ self.id, meter.encode() }));
 }
 
 fn reportSample(self: *Service) !void {
@@ -668,6 +703,13 @@ fn reportSample(self: *Service) !void {
         self.first_sample = null;
         return self.send(try std.fmt.bufPrint(&buf, "1 s {c} !\n", .{self.id}));
     };
+    if (self.samples == 1) {
+        const meters = @import("meters.zig");
+        try self.sendMeter(meters.cache(self.slot_index));
+        try self.sendMeter(meters.block(self.slot_index));
+        if (!self.saved.host_network and self.saved.network_peer == null)
+            try self.sendMeter(meters.network(self.pid));
+    }
     self.samples -= 1;
     self.first_sample = if (self.samples == 0) null else now();
     try self.send(try std.fmt.bufPrint(&buf, "1 s {c} {s}\n", .{ self.id, value.encode() }));
@@ -734,6 +776,8 @@ fn command(self: *Service, buf: []const u8) !void {
         self.action = code;
         return;
     }
+    if (n == 6 and std.mem.startsWith(u8, buf, "1 I ") and self.pool != null)
+        return self.channel.wakeInput();
     if (n >= 8 and std.mem.eql(u8, buf[0..4], "1 W ") and buf[5] == ' ') return self.resize(buf);
     if (n == 8 and std.mem.eql(u8, buf[0..4], "1 S ") and buf[5] == ' ') {
         if (self.pool == null or self.samples != 0 or (buf[6] != '1' and buf[6] != '2'))
@@ -813,7 +857,7 @@ fn applyControl(self: *Service) !void {
     const code = self.action;
     if (self.grace_ms >= 0) return self.ackControl(false);
     if (code >= Lifecycle.restart) {
-        if (self.channel.mode.attached() or self.execution != null or self.frozen)
+        if (self.execution != null or self.frozen)
             return self.ackControl(false);
         self.restart_fd = @import("rootfs.zig").retainRoot(self.target, self.saved) catch |err| {
             std.debug.print("retain root {s}\n", .{@errorName(err)});
@@ -999,7 +1043,13 @@ const Pool = struct {
         if (isolated and (!live.published or service.saved.vip_port != 0)) return error.InvalidPublication;
         const bridge = if (isolated) &self.standalone_bridge else &self.bridge;
         try bridge.attach(service.pid, service.slot_index, isolated, service.saved.membership);
-        if (!isolated) try bridge.gateway(if (service.saved.endpoint) |ep| ep.pool.gateway else 0);
+        if (!isolated) {
+            var bits = service.saved.membership;
+            while (bits != 0) : (bits &= bits - 1) {
+                const lane: u3 = @intCast(@ctz(bits));
+                try bridge.gateway(lane, if (service.saved.endpoints[lane]) |ep| ep.pool.gateway else 0);
+            }
+        }
         const port = service.saved.vip_port;
         const bindings = service.saved.bindings;
         if (!live.published and bindings.len != 0) return error.InvalidPublication;
@@ -1016,7 +1066,7 @@ const Pool = struct {
             relay.destroy();
             self.relay = null;
         };
-        try relay.attach(service.slot_index, name, port, bindings, @ctz(service.saved.membership));
+        try relay.attach(service.slot_index, name, port, bindings, service.saved.gateway_lane);
     }
 
     pub fn routable(self: *Pool, index: usize) bool {
@@ -1061,6 +1111,7 @@ const Pool = struct {
         const service = &live.service;
         if (service.waiting != null or live.joiner_exited) return;
         if (live.polls[4].fd >= 0 or service.channel.mode.attached()) return;
+        if (service.channel.buffer != null or service.channel.blocked) return;
         if (service.action != 0 or service.relaunch) return;
         if (service.grace_ms >= 0 or service.samples != 0) return;
         if (service.pending != 0 or service.execution != null) return;
@@ -1089,6 +1140,17 @@ const Pool = struct {
         return false;
     }
 
+    // A surviving sidecar could retain the old veth or IPC namespace
+    // across slot reuse. Terminate its private init before owner restart.
+    fn stopNamespacePeers(self: *Pool, index: usize) !void {
+        for (self.slots) |*slot| {
+            const live = if (slot.*) |*item| item else continue;
+            const peer = live.service.saved.network_peer orelse live.service.saved.ipc_peer orelse continue;
+            if (peer != index or live.service.waiting != null) continue;
+            try live.service.signal(.KILL);
+        }
+    }
+
     fn startOptions(self: *Pool, buf: []u8) !protocol.StartOptions {
         const n = buf.len;
         var options = protocol.StartOptions{};
@@ -1096,10 +1158,11 @@ const Pool = struct {
             if (n < 27 or n > 31 or std.mem.indexOfScalar(u8, " GNB", buf[24]) == null) return error.BadServiceCommand;
             options = try protocol.StartOptions.decode(buf[26 .. n - 1], self.slots.len, self.host_pid);
             options.extraction = buf[24] == 'G' or buf[24] == 'B';
+            if (options.network_peer != null and buf[24] != ' ' and buf[24] != 'G') return error.BadServiceCommand;
             options.host_network = buf[24] == 'N' or buf[24] == 'B';
             if (self.pages == null and (options.packet != .none or buf[25] != '0')) return error.BadServiceCommand;
             options.mode = switch (buf[25]) {
-                '0' => if (options.packet != .none or options.extraction or options.host_network or options.pid != .private) .none else return error.BadServiceCommand,
+                '0' => if (options.packet != .none or options.extraction or options.host_network or options.pid != .private or options.network_peer != null or options.ipc_peer != null or options.shareable_shm != null) .none else return error.BadServiceCommand,
                 '1'...@backingInt(stream.Mode.output_open) => @fromBackingInt(buf[25]),
                 else => return error.BadServiceCommand,
             };
@@ -1215,9 +1278,9 @@ const Pool = struct {
         @memcpy(frame[0..line.len], line);
         frame[1] = limits.bank(index);
         if (linux.write(self.fd, &frame, line.len) != line.len) return error.Disconnected;
-        // Each slot admits at most one start, one exec, one refresh, one stats request, two resizes, one lifecycle request and one stop before ACK.
+        // Each slot admits at most one start, one exec, one refresh, one stats request, two resizes, one input wake, one lifecycle request and one stop before ACK.
         // One shared volume mutation may also cross the acknowledgement.
-        for (0..8 * self.slots.len + 2) |_| if (try self.receive(id, frame[1])) return;
+        for (0..9 * self.slots.len + 2) |_| if (try self.receive(id, frame[1])) return;
         return error.MissingAck;
     }
 
@@ -1317,18 +1380,24 @@ const Pool = struct {
 
     fn respondDns(self: *Pool) void {
         var names: [limits.max][]const u8 = @splat("");
-        var resolved: [limits.max][4]u8 = @splat(@splat(0));
+        var resolved: [limits.max]@import("../network/discovery.zig").Addresses = @splat(@splat(0));
         var masks: [limits.max]u8 = @splat(0);
+        var upstreams: [limits.max]?Upstreams = @splat(null);
+        var egress: [limits.max]bool = @splat(false);
         for (self.slots, 0..) |*slot, i| {
             const live = if (slot.*) |*live| live else continue;
             masks[i] = live.membership();
-            resolved[i] = live.address();
+            upstreams[i] = live.upstreams;
+            egress[i] = live.service.saved.egress;
+            for (live.service.saved.endpoints, 0..) |entry, lane| {
+                if (entry) |ep| resolved[i][lane] = ep.ip;
+            }
             if (live.polls[4].fd >= 0 or !live.service.saved.prepared) continue;
             if (live.service.grace_ms >= 0 or live.polls[3].revents != 0) continue;
             names[i] = live.dnsName();
         }
         const label = if (self.relay) |relay| relay.label() else "";
-        self.bridge.respond(names[0..self.slots.len], masks[0..self.slots.len], resolved[0..self.slots.len], label);
+        self.bridge.respond(names[0..self.slots.len], masks[0..self.slots.len], resolved[0..self.slots.len], egress[0..self.slots.len], upstreams[0..self.slots.len], label);
     }
 
     fn cycle(self: *Pool) !bool {
@@ -1336,7 +1405,7 @@ const Pool = struct {
         const width = @typeInfo(@FieldType(Live, "polls")).array.len;
         // poll counts disabled entries against RLIMIT_NOFILE. Pack only
         // active descriptors and scatter back before accepting new starts.
-        var storage: [5 + width * limits.max + Balancer.descriptors + @import("Control.zig").limit]linux.pollfd = undefined;
+        var storage: [5 + 64 + width * limits.max + Balancer.descriptors + @import("Control.zig").limit]linux.pollfd = undefined;
         var sources: [width * limits.max]*linux.pollfd = undefined;
         for (storage[0..3], [_]i32{ self.fd, self.bridge.fd, self.epoll }) |*item, fd| {
             item.* = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
@@ -1351,7 +1420,7 @@ const Pool = struct {
             const live = &self.slots[i].?;
             delay = Channel.minimum(delay, try live.prepare());
             if (live.service.waiting != null) {
-                if (live.service.saved.pid_owner) |owner| {
+                if (live.service.saved.namespace_fd) |owner| {
                     // All previous child descriptors were released before
                     // backoff. Watch only the pinned owner during the delay.
                     live.polls[3] = .{ .fd = owner, .events = linux.POLL.IN, .revents = 0 };
@@ -1381,8 +1450,8 @@ const Pool = struct {
         }
         const forward = &self.bridge.forward;
         const dns_index = used;
-        storage[used] = forward.prepare(&delay);
-        used += 1;
+        used += forward.prepare(&delay, storage[used..]);
+        const dns_end = used;
         used += self.control.watch(storage[used..]);
         const flow_start = used;
         if (self.relay) |relay| used += relay.prepare(storage[used..], now(), &delay);
@@ -1390,7 +1459,7 @@ const Pool = struct {
         const count = linux.poll(polls.ptr, polls.len, delay);
         if (linux.errno(count) == .INTR) return false;
         if (count > polls.len) return error.ServicePoll;
-        forward.step(self.bridge.fd, polls[dns_index]);
+        forward.step(self.bridge.fd, polls[dns_index..dns_end]);
         if (monitor_index < dns_index) self.monitor.step(polls[monitor_index], now(), self.slots);
         for (polls[3..monitor_index], sources[0 .. monitor_index - 3]) |event, item| item.revents = event.revents;
         if (polls[2].revents != 0) try self.wakeIdle();
@@ -1407,8 +1476,10 @@ const Pool = struct {
             }
             const code = live.service.waiting orelse blk: {
                 const status = try live.job.reap();
+                try self.stopNamespacePeers(i);
                 self.retireBackend(i);
                 if (try live.schedule(status)) continue;
+                if (live.service.restart_fd >= 0) try live.manualExit(status);
                 break :blk status;
             };
             self.active.unset(i);
@@ -1449,7 +1520,7 @@ pub fn servePool(
     // for setup, streams, pidfds, exec and refresh before admitting work.
     var files: linux.rlimit = undefined;
     if (linux.getrlimit(.NOFILE, &files) != 0) return error.DescriptorBudget;
-    const required = 64 + Balancer.descriptors + @as(usize, greeting.count) * 16;
+    const required = 64 + Balancer.descriptors + @as(usize, greeting.count) * 19;
     if (files.cur < required) {
         files.cur = required;
         files.max = @max(files.max, required);

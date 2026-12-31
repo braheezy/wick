@@ -18,6 +18,15 @@ defaults: [merge.files_max]Map = undefined,
 count: usize = 0,
 remaining: usize = merge.files_max,
 
+pub fn mergeDocument(self: *Loader, resolver: *Resolver, doc: *parser.Document, directory: Str, project: *Map) anyerror!void {
+    if (doc.root != .object) return error.ExpectedProject;
+    const layer = try self.expand(resolver, doc.root.object, directory, &doc.tags);
+    if (project.count() == 0 and doc.tags.count() == 0) {
+        project.* = layer;
+    } else try merge.apply(resolver.vars.arena, project, layer, &doc.tags, self.diagnostic, resolver.mergeMode());
+    if (!resolver.list_variables) try merge.validateLayer(project.*, self.diagnostic);
+}
+
 pub fn expand(
     self: *Loader,
     resolver: *Resolver,
@@ -111,11 +120,12 @@ fn load(self: *Loader, parent: *Resolver, spec: Spec, directory: Str) !Map {
         .budget = parent.budget,
         .remaining = parent.remaining,
         .resolve_paths = parent.resolve_paths,
+        .display_paths = parent.display_paths,
         .raw_config = parent.raw_config,
         .list_variables = parent.list_variables,
     };
     var project: Map = .empty;
-    for (spec.paths, 0..) |path, i| {
+    for (spec.paths) |path| {
         errdefer std.debug.print("{f}: ", .{std.zig.fmtString(path)});
         for (self.active[0..self.count]) |ancestor| {
             if (std.mem.eql(u8, ancestor, path)) return error.IncludeCycle;
@@ -130,14 +140,9 @@ fn load(self: *Loader, parent: *Resolver, spec: Spec, directory: Str) !Map {
             else => err,
         };
         resolver.remaining -= bytes.len;
-        var tags: parser.Tags = .empty;
-        const raw = try parser.parse(arena, bytes, resolver.budget, &tags);
-        if (raw != .object) return error.ExpectedProject;
-        const layer = try self.expand(&resolver, raw.object, spec.directory, &tags);
-        if (i == 0) {
-            if (tags.count() != 0) return error.UnsupportedTag;
-            project = layer;
-        } else try merge.apply(arena, &project, layer, &tags, self.diagnostic, resolver.mergeMode());
+        for (try parser.documents(arena, bytes, resolver.budget)) |*doc| {
+            try self.mergeDocument(&resolver, doc, spec.directory, &project);
+        }
     }
     if (resolver.external_tags.count() != 0) return error.UnsupportedTag;
     parent.remaining = resolver.remaining;
@@ -147,11 +152,12 @@ fn load(self: *Loader, parent: *Resolver, spec: Spec, directory: Str) !Map {
         spec.directory,
         parent.resolve_paths or spec.absolute_directory,
     );
-    try prepare(vars, base, &project, parent.raw_config, parent.list_variables);
+    try prepare(parent, base, &project);
     return project;
 }
 
-fn prepare(vars: *@import("Variables.zig"), directory: Str, project: *Map, raw_config: bool, list_variables: bool) !void {
+fn prepare(resolver: *Resolver, directory: Str, project: *Map) !void {
+    const vars = resolver.vars;
     const arena = vars.arena;
     var index = project.count();
     while (index > 0) {
@@ -160,22 +166,33 @@ fn prepare(vars: *@import("Variables.zig"), directory: Str, project: *Map, raw_c
         if (std.mem.eql(u8, key, "name") or std.mem.eql(u8, key, "version") or
             std.mem.startsWith(u8, key, "x-")) project.orderedRemoveAt(index);
     }
-    if (list_variables) return;
-    if (project.get("secrets")) |secrets| {
+    if (resolver.list_variables) return;
+    try @import("local_volume.zig").rebase(arena, project.*, vars.paths(directory));
+    for ([_]Str{ "secrets", "configs" }) |resource| {
+        const secrets = project.get(resource) orelse continue;
         if (secrets != .object) return error.ExpectedSecrets;
         for (secrets.object.values()) |secret| {
             if (secret != .object) return error.InvalidSecret;
             if (secret.object.getPtr("file")) |file| {
+                if (file.* == .string and @import("paths.zig").homePath(file.string)) continue;
                 const path = try Spec.local(arena, directory, file.*);
                 file.* = .{ .string = path };
             }
         }
     }
-    const services = project.get("services") orelse return;
+    for ([_]Str{ "services", "jobs" }) |section| {
+        const entries = project.get(section) orelse continue;
+        try prepareEntries(resolver, directory, entries);
+    }
+}
+
+fn prepareEntries(resolver: *Resolver, directory: Str, services: Value) !void {
+    const vars = resolver.vars;
+    const arena = vars.arena;
     if (services != .object) return error.ExpectedServices;
     for (services.object.values()) |*service| {
         if (service.* != .object) return error.ExpectedService;
-        if (!raw_config) if (service.object.getPtr("environment")) |env| {
+        if (!resolver.raw_config) if (service.object.getPtr("environment")) |env| {
             const entries = try dotenv.mapping(vars, env.*, false);
             env.* = .{ .object = entries };
         };
@@ -183,11 +200,7 @@ fn prepare(vars: *@import("Variables.zig"), directory: Str, project: *Map, raw_c
             if (build.* == .object and !build.object.contains("context"))
                 try build.object.put(arena, "context", .{ .string = "." });
         }
-        if (raw_config) {
-            try @import("raw_config.zig").rebase(arena, directory, service.object);
-        } else {
-            try Resolver.rebase(arena, directory, service.object);
-        }
+        try resolver.rebaseService(directory, service.object);
     }
 }
 

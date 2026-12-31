@@ -1,11 +1,49 @@
 // Docker Engine API v1.52 Config.User and OCI image-spec v1.1.0
-// config.md User. Service launch requires a nonzero UID and clears supplementary groups.
+// config.md User. Supplementary groups require explicit HostConfig.GroupAdd grants.
 const std = @import("std");
 const Str = []const u8;
 const Io = std.Io;
 const max = 127;
 pub const fallback = "65534:65534";
-pub const Ids = struct { uid: u32, gid: u32 };
+pub const Ids = struct { uid: u32, gid: u32, supplementary: GroupIds = .{} };
+
+pub const groups_max = 16;
+pub const GroupIds = struct {
+    entries: [groups_max]u32 = @splat(0),
+    count: u8 = 0,
+};
+
+pub const GroupNames = struct {
+    bytes: [1024]u8 = @splat(0),
+    len: u16 = 0,
+    count: u8 = 0,
+
+    pub fn add(self: *GroupNames, name: Str) !void {
+        if (self.count == groups_max or name.len > max or name.len + 1 > self.bytes.len - self.len)
+            return error.TooManyGroups;
+        _ = try Key.parse(name);
+        var names = std.mem.tokenizeScalar(u8, self.bytes[0..self.len], 0);
+        while (names.next()) |previous| {
+            if (std.mem.eql(u8, previous, name)) return error.DuplicateGroup;
+        }
+        @memcpy(self.bytes[self.len..][0..name.len], name);
+        self.len += @intCast(name.len + 1);
+        self.count += 1;
+    }
+
+    pub fn parse(items: []const Str) !GroupNames {
+        var names: GroupNames = .{};
+        for (items) |name| try names.add(name);
+        return names;
+    }
+
+    pub fn jsonStringify(self: GroupNames, writer: *std.json.Stringify) !void {
+        try writer.beginArray();
+        var names = std.mem.tokenizeScalar(u8, self.bytes[0..self.len], 0);
+        while (names.next()) |name| try writer.write(name);
+        try writer.endArray();
+    }
+};
 
 pub const Stored = struct {
     bytes: [max]u8 = undefined,
@@ -178,6 +216,24 @@ pub const Accounts = struct {
         self.groups.capture(io, root, "group");
     }
 
+    // Resolve once from the bounded image snapshot. Neither a service
+    // nor a later exec can redirect group lookups by replacing /etc/group.
+    pub fn supplementary(self: *const Accounts, names: []const Str) !GroupIds {
+        _ = try GroupNames.parse(names);
+        var result: GroupIds = .{};
+        for (names) |name| {
+            const key = try Key.parse(name);
+            const gid = key.id orelse blk: {
+                const entry = try lookup(try self.groups.dataSlice(), key, false, true) orelse return error.UnknownImageGroup;
+                break :blk entry.uid;
+            };
+            if (std.mem.indexOfScalar(u32, result.entries[0..result.count], gid) != null) continue;
+            result.entries[result.count] = gid;
+            result.count += 1;
+        }
+        return result;
+    }
+
     pub fn service(self: *const Accounts, text: Str, shared_pid: bool) !Ids {
         if (text.len == 0) return .{ .uid = 65534, .gid = 65534 };
         const spec = try Spec.parse(text);
@@ -221,6 +277,13 @@ test "image users resolve nonzero credentials with optional group override" {
     try tmp.dir.createDir(t.io, "etc", .default_dir);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "etc/passwd", .data = "alias:x:0:1::/:\napp:x:123:456::/:\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "etc/group", .data = "team:x:789:\nadmin:x:0:\n" });
+    var accounts: Accounts = undefined;
+    accounts.capture(t.io, tmp.dir);
+    const extra = try accounts.supplementary(&.{ "team", "789", "456" });
+    try t.expectEqualSlices(u32, &.{ 789, 456 }, extra.entries[0..extra.count]);
+    try t.expectError(error.RootIdentity, accounts.supplementary(&.{"admin"}));
+    try t.expectError(error.UnknownImageGroup, accounts.supplementary(&.{"missing"}));
+    try t.expectError(error.DuplicateGroup, accounts.supplementary(&.{ "team", "team" }));
     try t.expectEqual(Ids{ .uid = 123, .gid = 456 }, try resolve(t.io, tmp.dir, "app"));
     try t.expectEqual(Ids{ .uid = 123, .gid = 456 }, try resolve(t.io, tmp.dir, "123"));
     try t.expectEqual(Ids{ .uid = 123, .gid = 789 }, try resolve(t.io, tmp.dir, "app:team"));

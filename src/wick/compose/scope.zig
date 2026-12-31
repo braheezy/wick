@@ -11,6 +11,7 @@ pub const Scope = enum {
     inspect,
     service_names,
     lifecycle,
+    start_existing,
     remove_volumes,
     remove_images,
     remove_images_volumes,
@@ -38,6 +39,7 @@ pub const Scope = enum {
     fn projectField(self: Scope, field: fields.Project) bool {
         return switch (field) {
             .name, .services, .version => true,
+            .jobs => self == .images,
             .volumes => self.removesVolumes() or self == .volumes,
             .networks => self == .networks,
             .secrets => self == .build,
@@ -47,17 +49,19 @@ pub const Scope = enum {
 
     fn serviceField(self: Scope, field: fields.Service, dependencies: bool) bool {
         if (field == .profiles) return true;
+        if (field == .provider) return self == .images or self == .networks or self == .build;
         return switch (self) {
             .launch, .config => unreachable,
             .inspect => false,
-            .service_names => field == .depends_on or field == .pid,
-            .lifecycle, .remove_volumes, .remove_images, .remove_images_volumes => field == .depends_on or field == .stop_grace_period or field == .pid or
+            .service_names => field == .depends_on or field == .links or field == .volumes_from or field == .pid,
+            .start_existing, .lifecycle, .remove_volumes, .remove_images, .remove_images_volumes => field == .depends_on or field == .links or field == .volumes_from or (self == .start_existing and field == .scale) or field == .post_start or field == .pre_stop or field == .stop_grace_period or field == .pid or
                 (self.removesVolumes() and field == .volumes) or
                 (self.removesImages() and field == .image),
             .build, .pull, .images => field == .image or field == .build or
+                (self == .images and field == .pre_start) or
                 (self != .images and field == .platform) or
                 (self == .pull and field == .pull_policy) or
-                (dependencies and field == .depends_on),
+                ((self != .images or dependencies) and (field == .depends_on or field == .links or field == .volumes_from or field == .pid)),
             .volumes => field == .volumes,
             .networks => field == .networks or field == .network_mode,
         };
@@ -84,6 +88,13 @@ pub const Scope = enum {
         diagnostic.* = .{};
     }
 
+    fn lifecycleEdges(self: Scope) bool {
+        return switch (self) {
+            .start_existing, .lifecycle, .remove_volumes, .remove_images, .remove_images_volumes => true,
+            else => false,
+        };
+    }
+
     fn service(self: Scope, map: *Map, dependencies: bool, diagnostic: *Diagnostic) !void {
         if (self.removesImages() and !map.contains("image")) {
             const build = map.get("build") orelse return error.MissingImage;
@@ -100,6 +111,12 @@ pub const Scope = enum {
             }
             diagnostic.field = key;
             const field = std.meta.stringToEnum(fields.Service, key) orelse return error.UnknownServiceField;
+            // Only service namespace joins imply ordering. An unrelated
+            // network driver should never prevent stopping a container.
+            if (field == .network_mode or field == .ipc) {
+                const value = map.values()[i];
+                if ((self.lifecycleEdges() or self == .build or self == .pull) and value == .string and std.mem.startsWith(u8, value.string, "service:")) continue;
+            }
             if (!self.serviceField(field, dependencies)) map.orderedRemoveAt(i);
         }
     }

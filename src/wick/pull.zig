@@ -40,12 +40,12 @@ pub const Output = struct {
 
 // The download and watchdog borrow this value until Select.cancelDiscard
 // joins both tasks. Only the timestamp crosses threads.
-const Progress = struct {
+pub const Progress = struct {
     last_ms: std.atomic.Value(i64),
     output: ?*Output = null,
     digest: Str = "",
 
-    fn mark(self: *Progress, io: std.Io) void {
+    pub fn mark(self: *Progress, io: std.Io) void {
         self.last_ms.store(std.Io.Clock.awake.now(io).toMilliseconds(), .monotonic);
     }
 
@@ -53,7 +53,7 @@ const Progress = struct {
         return now_ms -| self.last_ms.load(.monotonic) >= idle_seconds * std.time.ms_per_s;
     }
 
-    fn watch(self: *const Progress, io: std.Io, cancelled: ?*const std.atomic.Value(bool)) std.Io.Cancelable!void {
+    pub fn watch(self: *const Progress, io: std.Io, cancelled: ?*const std.atomic.Value(bool)) std.Io.Cancelable!void {
         while (true) {
             if (cancelled) |flag| if (flag.load(.monotonic)) return error.Canceled;
             try std.Io.sleep(io, .fromSeconds(1), .awake);
@@ -63,7 +63,7 @@ const Progress = struct {
 };
 
 const token_max = 8 * 1024;
-const accept = "application/vnd.oci.image.index.v1+json, " ++
+pub const accept = "application/vnd.oci.image.index.v1+json, " ++
     "application/vnd.docker.distribution.manifest.list.v2+json, " ++
     "application/vnd.oci.image.manifest.v1+json, " ++
     "application/vnd.docker.distribution.manifest.v2+json";
@@ -330,7 +330,7 @@ const Hub = struct {
     }
 };
 
-fn fetch(
+pub fn fetch(
     client: *std.http.Client,
     url: Str,
     headers: []const std.http.Header,
@@ -515,11 +515,15 @@ pub const Registry = struct {
     }
 
     fn authenticate(self: *Registry, store: image.Store, ref: image.Ref, start_ns: i96) !void {
+        return self.authorize(store, ref, start_ns, false);
+    }
+
+    pub fn authorize(self: *Registry, store: image.Store, ref: image.Ref, start_ns: i96, push: bool) !void {
         var path: [512]u8 = undefined;
         const url = try std.fmt.bufPrint(
             &path,
-            "{s}&scope=repository:{s}{s}:pull",
-            .{ if (ref.gitlab()) "https://gitlab.com/jwt/auth?service=container_registry" else "https://auth.docker.io/token?service=registry.docker.io", ref.prefix(), ref.remoteName() },
+            "{s}&scope=repository:{s}{s}:pull{s}",
+            .{ if (ref.gitlab()) "https://gitlab.com/jwt/auth?service=container_registry" else "https://auth.docker.io/token?service=registry.docker.io", ref.prefix(), ref.remoteName(), if (push) ",push" else "" },
         );
         var body: [16384]u8 = undefined;
         defer wipe(&body);

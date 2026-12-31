@@ -23,6 +23,15 @@ def exercise(wick, home):
     command: [sleep, '300']
     volumes: [data:/replace, retained:/keep]
     depends_on: [dep]
+  reader:
+    image: busybox:1.37
+    profiles: [probe]
+    volumes:
+      - type: volume
+        source: data
+        target: /view
+        read_only: true
+        volume: {subpath: logs/app, nocopy: true}
   dep:
     image: busybox:1.37
     command: [sleep, '300']
@@ -49,7 +58,15 @@ volumes: {data: {}, retained: {}, extra: {}}
         app = inspect("mountprobe-app-1")
         dep = inspect("mountprobe-dep-1")
         run(*stack, "exec", "-T", "app", "sh", "-ec", "echo original >/replace/proof; echo keep >/keep/proof")
-        run(*job, "-vdata:/replace", "--volume=run-data:/replace", "-v", "./source:/host:ro",
+        run(*stack, "exec", "-T", "app", "sh", "-ec",
+            "mkdir -p /replace/logs/app; echo inside >/replace/logs/app/proof")
+        run(*job, "reader", "sh", "-ec", "grep -qx inside /view/proof; ! touch /view/denied")
+        run(*stack, "exec", "-T", "app", "sh", "-ec",
+            "mv /replace/logs /replace/saved; ln -s saved /replace/logs")
+        run(*job, "reader", "true", fail=True)
+        run(*stack, "exec", "-T", "app", "rm", "/replace/logs")
+        run(*job, "reader", "true", fail=True)
+        run(*job, "-vdata:/replace", "--volume=run-data:/replace", "-v", "./source:/host:rw,ro",
             "--volume", "/scratch", "-v", "extra:/extra", "app", "sh", "-ec",
             "test ! -e /replace/proof; echo job >/replace/proof; grep -q keep /keep/proof; "
             "grep -q 'host data' /host/proof; ! touch /host/denied; "

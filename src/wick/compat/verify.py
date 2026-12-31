@@ -38,7 +38,7 @@ def rejection_checks(client, directory):
         for key in (policy["unsupported"] + " " + policy.get("excluded", "")).split():
             service = {"image": "alpine"}
             project = {"name": "probe", "services": {"app": service}}
-            (project if scope == "project" else service)[key] = True
+            (project if scope == "project" else service)[key] = {"runtime": "runc", "gpus": "all"}.get(key, True)
             (directory / "compose.yaml").write_text(json.dumps(project))
             result = subprocess.run([client, "compose", "-f", "compose.yaml", "config"],
                                     cwd=directory, timeout=10, capture_output=True, text=True)
@@ -62,8 +62,12 @@ def main():
         subprocess.run([sys.executable, "-B", COMPARE.with_name("vip_test.py"), "--wick", client], check=True)
     subprocess.run([sys.executable, "-B", HERE.parent / "harness/compose_no_parallel_test.py",
                     client, "--build-only"], check=True)
-    subprocess.run([sys.executable, "-B", HERE.parent / "harness/compose_build_ssh_test.py",
-                    client, "--offline"], check=True)
+    for workflow in ("build_ssh", "build_check"):
+        subprocess.run([sys.executable, "-B", HERE.parent / f"harness/compose_{workflow}_test.py",
+                        client, "--offline"], check=True)
+    for workflow in ("build_linked", "control", "external_volume", "inspection", "no_start", "push", "publish", "image_mount", "init", "bridge", "run_detach_wire"):
+        subprocess.run([sys.executable, "-B", HERE.parent / f"harness/compose_{workflow}_test.py",
+                        client], check=True)
     if args.record:
         BASELINE.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
     elif evidence != json.loads(BASELINE.read_text()):

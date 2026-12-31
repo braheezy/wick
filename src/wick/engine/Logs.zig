@@ -11,6 +11,8 @@ const fragment_max = 4096;
 const second = std.time.ns_per_s;
 const no_end = std.math.maxInt(u64);
 
+config: @import("../container/LogConfig.zig") = .{},
+segment_offset: u64 = 0,
 history: ?*History = null,
 unavailable: bool = false,
 followers: [4]Follower = @splat(.{}),
@@ -28,6 +30,7 @@ const Options = struct {
     timestamps: bool = false,
     // Wick has no configured logging attributes, so details preserves the log bytes.
     details: bool = false,
+    wick_live: bool = false,
     tail: usize = capacity,
     since: u64 = 0,
     until: u64 = no_end,
@@ -111,11 +114,16 @@ const History = struct {
     }
 
     fn append(self: *History, kind: u8, bytes: Str, ns: u64) void {
-        const data = bytes[bytes.len -| capacity..];
-        if (data.len == capacity) self.init();
-        while (self.count == fragment_max or self.used + data.len > capacity) {
+        self.retain(kind, bytes, ns, capacity);
+    }
+
+    fn retain(self: *History, kind: u8, bytes: Str, ns: u64, window: usize) void {
+        std.debug.assert(window != 0 and window <= capacity);
+        const data = bytes[bytes.len -| window..];
+        if (data.len == window) self.init();
+        while (self.count == fragment_max or self.used + data.len > window) {
             const old = &self.fragments[self.first];
-            const drop = if (self.count == fragment_max) old.size else @min(old.size, self.used + data.len - capacity);
+            const drop = if (self.count == fragment_max) old.size else @min(old.size, self.used + data.len - window);
             old.size -= @intCast(drop);
             self.head = (self.head + drop) % capacity;
             self.used -= drop;
@@ -254,13 +262,14 @@ pub fn clear(self: *Logs) void {
     self.finish();
     if (self.history) |history| std.heap.page_allocator.destroy(history);
     self.history = null;
+    self.segment_offset = 0;
     self.unavailable = false;
 }
 
 pub fn append(self: *Logs, kind: u8, data: Str) void {
     std.debug.assert(data.len > 0 and (kind == 'O' or kind == 'E'));
     const ns = now();
-    if (self.history == null and !self.unavailable) {
+    if (self.config.driver != .none and self.history == null and !self.unavailable) {
         if (std.heap.page_allocator.create(History)) |h| {
             h.init();
             self.history = h;
@@ -270,7 +279,10 @@ pub fn append(self: *Logs, kind: u8, data: Str) void {
             self.unavailable = true;
         }
     }
-    if (self.history) |h| h.append(kind, data, ns);
+    if (self.history) |h| {
+        const window = self.config.window(&self.segment_offset, data.len, capacity);
+        h.retain(kind, data, ns, window);
+    }
     for (&self.followers) |*f| {
         if (f.fd < 0) continue;
         f.push(kind, data, ns) catch f.close();
@@ -279,6 +291,10 @@ pub fn append(self: *Logs, kind: u8, data: Str) void {
 
 pub fn request(self: *Logs, server: *Server, fd: i32, path: Str) !void {
     var opt = try Options.parse(path);
+    // Compose up uses a live-only subscription for driver none. Direct
+    // attach is independent of this history API and still receives output.
+    if (self.config.driver == .none and !(opt.wick_live and opt.follow))
+        return Server.respond(fd, "501 Not Implemented", "{\"message\":\"configured logging driver does not support reading\"}");
     if (self.unavailable and opt.tail != 0)
         return Server.respond(fd, "503 Service Unavailable", "{\"message\":\"log history unavailable\"}");
     const tty = server.detached.tty;
@@ -424,4 +440,61 @@ test "log ring evicts by both bytes and fragment count" {
     try t.expectEqual(fragment_max, h.used);
     h.append('O', "z", fragment_max);
     try t.expectEqual(1, h.fragments[h.first].ns);
+}
+
+test "disabled logging allocates nothing and rotation evicts complete segments" {
+    const t = std.testing;
+    var logs = Logs{ .config = .{ .driver = .none } };
+    defer logs.clear();
+    logs.append('O', "private");
+    try t.expect(logs.history == null);
+    const options = try std.json.parseFromSlice(std.json.Value, t.allocator,
+        \\{"mode":"blocking","compress":"false","max-size":"3","max-file":"2"}
+    , .{});
+    defer options.deinit();
+    logs.config = try @import("../container/LogConfig.zig").parse(.{ .Type = "local", .Config = options.value });
+    logs.append('O', "abcdef");
+    try t.expectEqual(6, logs.history.?.used);
+    logs.append('E', "g");
+    try t.expectEqual(4, logs.history.?.used);
+    var view = View{ .options = .{ .stdout = true, .stderr = true } };
+    var output = Output{ .fd = -1, .tty = true };
+    try logs.history.?.walk(&view, &output);
+    try t.expectEqualStrings("defg", output.buf[0..output.used]);
+    logs.append('O', "1234567890");
+    try t.expectEqual(5, logs.history.?.used);
+    logs.clear();
+    try t.expectEqual(0, logs.segment_offset);
+}
+
+test "disabled logging rejects history reads and permits live output without replay" {
+    const t = std.testing;
+    var server = Server{ .listener = -1, .state = .running };
+    server.detached.tty = true;
+    const logs = &server.detached.logs;
+    defer logs.clear();
+    logs.config.driver = .none;
+    logs.append('O', "previous");
+    for ([_]bool{ false, true }) |live| {
+        var pair: [2]i32 = @splat(-1);
+        try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+        defer Server.close(pair[1]);
+        defer if (!logs.retains(pair[0])) Server.close(pair[0]);
+        const path = if (live) "/logs?stdout=1&follow=1&wick_live=1" else "/logs?stdout=1&follow=1";
+        try logs.request(&server, pair[0], path);
+        try t.expectEqual(live, logs.retains(pair[0]));
+        logs.append('O', "current");
+        var buf: [1024]u8 = @splat(0);
+        var used: usize = 0;
+        while (used < buf.len) {
+            const n = c.recv(pair[1], buf[used..].ptr, buf.len - used, c.MSG_DONTWAIT);
+            if (n <= 0) break;
+            used += @intCast(n);
+        }
+        const response = buf[0..used];
+        try t.expect(std.mem.startsWith(u8, response, if (live) "HTTP/1.1 200" else "HTTP/1.1 501"));
+        try t.expectEqual(live, std.mem.endsWith(u8, response, "current"));
+        try t.expect(std.mem.find(u8, response, "previous") == null);
+        try t.expect(logs.history == null);
+    }
 }

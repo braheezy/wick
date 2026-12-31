@@ -18,7 +18,14 @@ def flags(row):
 
 
 def score(count, total):
-    return f"{count / total:.0%} ({count}/{total})" if total else "—"
+    if not total:
+        return "—"
+    percent = f"{count / total:.0%}"
+    if count < total and percent == "100%":
+        percent = f"{count / total:.1%}"
+        if percent == "100.0%":
+            percent = ">99.9%"
+    return f"{percent} ({count}/{total})"
 
 
 def cli_scores(rows, build_flags=()):

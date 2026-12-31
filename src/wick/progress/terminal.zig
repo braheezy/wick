@@ -187,6 +187,7 @@ fn verb(e: Event) Str {
     }
     if (e.detail.len > 0 and e.phase == .progress) return e.detail;
     const done = e.phase == .completed;
+    if (done and eq(u8, e.detail, "Skipped")) return e.detail;
     const words = [_][3]Str{
         .{ "prepare", "Extracting", "Image ready" },
         .{ "engine", "Starting VM", "Ready" },
@@ -250,6 +251,8 @@ fn setDependency(item: *Row, e: Event, now: u64) void {
 fn replacement(e: Event) Str {
     if (eq(u8, e.reason, "configuration")) return "configuration changed";
     if (eq(u8, e.reason, "image")) return "image changed";
+    if (eq(u8, e.reason, "network_peer")) return "Network service replaced";
+    if (eq(u8, e.reason, "ipc_peer")) return "IPC service replaced";
     if (eq(u8, e.reason, "pid_peer")) return "PID service replaced";
     if (eq(u8, e.reason, "forced")) return "forced";
     return "previous filesystem unavailable";

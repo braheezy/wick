@@ -8,7 +8,7 @@ const Str = []const u8;
 
 const labels = @import("../container/labels.zig");
 const storage = std.heap.smp_allocator;
-const Action = enum { create, start, die, destroy, health_status };
+const Action = enum { create, start, die, destroy, restart, health_status };
 
 // Snapshot labels before slot reuse. History contains only serialized data
 // and fixed metadata. No request, guest or container pointers survive.
@@ -47,7 +47,7 @@ const Event = struct {
             const value = try std.fmt.bufPrint(&code, "{d}", .{server.exit_code});
             try attrs.object.put(a, "exitCode", .{ .string = value });
         }
-        var buffer: [8192]u8 = @splat(0);
+        var buffer: [labels.event_max]u8 = @splat(0);
         var out = std.Io.Writer.fixed(&buffer);
         try std.json.Stringify.value(.{
             .Type = "container",
@@ -87,10 +87,12 @@ const Subscriber = struct {
     count: usize = 0,
     required: std.EnumSet(FilterKind) = .empty,
     since: ?u64 = null,
+    until: ?u64 = null,
     query: labels.Query = .{},
 
     fn matches(self: *const Subscriber, event: Event) !bool {
         if (self.since) |ns| if (event.ns < ns) return false;
+        if (self.until) |ns| if (event.ns > ns) return false;
         var missing = self.required;
         for (self.rules[0..self.count]) |rule| {
             if (ruleMatches(rule, event)) missing.remove(rule.kind);
@@ -207,6 +209,11 @@ fn subscription(path: Str) !Subscriber {
         } else if (std.mem.cutPrefix(u8, field, "since=")) |raw| {
             if (sub.since != null) return error.InvalidEventFilter;
             sub.since = try @import("Logs.zig").parseInstant(raw);
+        } else if (std.mem.cutPrefix(u8, field, "until=")) |raw| {
+            // Historical replay only. Compose polls live deadlines locally.
+            if (sub.until != null) return error.InvalidEventFilter;
+            sub.until = try @import("Logs.zig").parseInstant(raw);
+            if (sub.until.? > c.clock_gettime_nsec_np(c.CLOCK_REALTIME)) return error.InvalidEventFilter;
         } else return error.InvalidEventFilter;
     }
     return sub;
@@ -228,6 +235,10 @@ pub fn subscribe(self: *Events, fd: i32, path: Str) !void {
                 const selected = sub.matches(event) catch return error.ClientDisconnected;
                 if (selected) try Server.send(fd, event.json);
             }
+        }
+        if (sub.until != null) {
+            sub.close();
+            return;
         }
         sub.fd = fd;
         client.* = sub;
@@ -286,7 +297,12 @@ test "Compose label and timestamp filters survive the request and slot" {
     var other = try subscription("/events?filters={\"label\":[\"project=other\"]}");
     defer other.close();
     try t.expect(!try other.matches(event));
+    var replay = try subscription("/events?since=1&until=2");
+    defer replay.close();
+    try t.expect(!try replay.matches(event));
     event.ns -= 1;
+    try t.expect(try replay.matches(event));
+    try t.expectError(error.InvalidEventFilter, subscription("/events?until=1&until=2"));
     try t.expect(!try sub.matches(event));
     var health_sub = try subscription("/events?filters={\"event\":[\"health_status\"]}");
     defer health_sub.close();
@@ -374,4 +390,40 @@ test "filtered subscription streams matching replay and live events" {
         try t.expectEqualStrings(action, parsed.value.object.get("Action").?.string);
     }
     try t.expect(lines.next() == null);
+}
+
+test "events retain large image labels together with native project metadata" {
+    const t = std.testing;
+    var server = Server{ .listener = -1 };
+    defer server.detached.clearMetadata();
+    const d = &server.detached;
+    const name = "trial-api-1";
+    @memcpy(d.name[0..name.len], name);
+    d.name_len = name.len;
+    d.identity = try @import("../compose/wire.zig").Identity.init(.{
+        .project = "trial",
+        .service = "api",
+        .hash = &@as([64]u8, @splat('a')),
+    }, name);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const version: [3970]u8 = @splat('v');
+    const files: [3970]u8 = @splat('a');
+    var map: std.json.ObjectMap = .empty;
+    try map.put(a, "version", .{ .string = &version });
+    try map.put(a, "com.docker.compose.service", .{ .string = "forged" });
+    const request = labels.Create{ .destination = &d.labels, .identity = &d.identity, .source = .{ .directory = "/project", .files = &files } };
+    try request.inherit(.{ .object = map });
+    const event = try Event.init(&server, .create, "create");
+    defer event.deinit();
+    d.labels.clear();
+    try t.expect(event.json.len > 8192 and event.json.len <= labels.event_max);
+    const body = try std.json.parseFromSliceLeaky(std.json.Value, a, event.json, .{});
+    const attrs = body.object.get("Actor").?.object.get("Attributes").?.object;
+    try t.expectEqualStrings(&version, attrs.get("version").?.string);
+    try t.expectEqualStrings("api", attrs.get("com.docker.compose.service").?.string);
+    var sub = try subscription("/events?filters={\"label\":[\"version\",\"com.docker.compose.service=api\"]}");
+    defer sub.close();
+    try t.expect(try sub.matches(event));
 }

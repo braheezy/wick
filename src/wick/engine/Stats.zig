@@ -4,6 +4,11 @@ const std = @import("std");
 const Server = @import("../server.zig");
 const Sample = @import("../transport/protocol.zig").Sample;
 const Stats = @This();
+const Meter = @import("../transport/protocol.zig").Meter;
+const Operation = struct { op: []const u8, value: u64 };
+const Block = struct { io_service_bytes_recursive: [2]Operation };
+const Network = struct { aggregate: struct { rx_bytes: u64, tx_bytes: u64 } };
+const Cache = struct { inactive_file: u64 };
 
 const Cpu = struct {
     cpu_usage: struct { total_usage: u64 = 0 } = .{},
@@ -15,6 +20,9 @@ fd: i32 = -1,
 pending: u8 = 0,
 remaining: u8 = 0,
 previous: Cpu = .{},
+block: ?Block = null,
+network: ?Network = null,
+cache: ?Cache = null,
 
 fn count(path: []const u8) !u8 {
     const query = std.mem.indexOfScalar(u8, path, '?') orelse return error.UnsupportedQuery;
@@ -74,10 +82,32 @@ pub fn cancel(self: *Stats) void {
     if (self.fd >= 0) self.complete("409 Conflict", "{\"message\":\"container exited\"}");
 }
 
+fn meter(self: *Stats, value: Meter) !void {
+    if (self.remaining != 1) return error.BadGuestFrame;
+    switch (value.kind) {
+        .cache => {
+            if (self.cache != null) return error.BadGuestFrame;
+            self.cache = .{ .inactive_file = value.input };
+        },
+        .network => {
+            if (self.network != null) return error.BadGuestFrame;
+            self.network = .{ .aggregate = .{ .rx_bytes = value.input, .tx_bytes = value.output } };
+        },
+        .block => {
+            if (self.block != null) return error.BadGuestFrame;
+            self.block = .{ .io_service_bytes_recursive = .{
+                .{ .op = "Read", .value = value.input },
+                .{ .op = "Write", .value = value.output },
+            } };
+        },
+    }
+}
+
 pub fn frame(self: *Stats, server: *Server, data: []const u8) !void {
     if (self.fd < 0 or self.pending != 0 or self.remaining == 0) return error.BadGuestFrame;
     if (std.mem.eql(u8, data, "!"))
         return self.complete("500 Internal Server Error", "{\"message\":\"cgroup read failed\"}");
+    if (data.len == 23) return self.meter(try Meter.decode(data));
     const sample = try Sample.decode(data);
     const primary = server.primary();
     const ns = std.Io.Clock.awake.now(server.image_store.?.io).nanoseconds;
@@ -94,19 +124,22 @@ pub fn frame(self: *Stats, server: *Server, data: []const u8) !void {
     }
     const d = &server.detached;
     const limit = d.limits.memory_bytes;
-    var buffer: [1024]u8 = undefined;
+    var buffer: [2048]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     try std.json.Stringify.value(.{
         .id = &server.identity,
         .name = d.name[0..d.name_len],
         .cpu_stats = cpu,
         .precpu_stats = self.previous,
+        .networks = self.network,
+        .blkio_stats = self.block,
         .memory_stats = .{
+            .stats = self.cache,
             .usage = @as(u64, sample.memory_kib) * 1024,
             .limit = if (limit == 0) primary.guest_bytes else @min(limit, primary.guest_bytes),
         },
         .pids_stats = .{ .current = sample.pids, .limit = d.limits.pids orelse 0 },
-    }, .{}, &writer);
+    }, .{ .emit_null_optional_fields = false }, &writer);
     self.complete("200 OK", writer.buffered());
 }
 
@@ -164,4 +197,21 @@ test "created and exited stats respond without retaining the client" {
         try t.expectEqual(0, fields.get("cpu_stats").?.object.get("system_cpu_usage").?.integer);
         try t.expectError(error.UnsupportedQuery, stats.request(&server, -1, "/stats"));
     }
+}
+
+test "optional meters only extend a final stats sample once" {
+    _ = @import("../guest/meters.zig");
+    var server = Server{ .listener = -1 };
+    var stats = Stats{ .fd = 1, .remaining = 2 };
+    const wire = (Meter{ .kind = .network, .input = 3, .output = 9 }).encode();
+    try std.testing.expectError(error.BadGuestFrame, stats.frame(&server, &wire));
+    stats.remaining = 1;
+    try stats.frame(&server, &wire);
+    try std.testing.expectError(error.BadGuestFrame, stats.frame(&server, &wire));
+    try std.testing.expectEqual(9, stats.network.?.aggregate.tx_bytes);
+    try stats.meter(.{ .kind = .block, .input = 12 });
+    try std.testing.expectEqual(12, stats.block.?.io_service_bytes_recursive[0].value);
+    try stats.meter(.{ .kind = .cache, .input = 4096 });
+    try std.testing.expectEqual(4096, stats.cache.?.inactive_file);
+    try std.testing.expectEqual(1, stats.remaining);
 }

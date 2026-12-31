@@ -107,28 +107,33 @@ pub fn admits(self: *const Pool, exclusive: bool) bool {
 // until join, even though publication on disk can precede the completion.
 // Bound mount fan-out independently of the number of shared-image services.
 pub fn selectBase(self: *Pool, digest: image.Digest) !u8 {
+    return self.selectUnpinned(digest, .empty);
+}
+
+pub fn selectUnpinned(self: *Pool, digest: image.Digest, reserved: std.StaticBitSet(slots.base_max)) !u8 {
     const count = @min(self.all().len, slots.base_max);
-    var pinned: [slots.base_max]bool = @splat(false);
+    var pinned = reserved;
     var replacing: [slots.base_max]bool = @splat(false);
     for (self.all()) |record| {
-        if (record.state != .empty) pinned[record.base_index] = true;
+        if (record.state != .empty or record.preparation != null) pinned.setUnion(record.mount_pins);
+        if (record.state != .empty) pinned.set(record.base_index);
         const job = record.preparation orelse continue;
         const pending = job.digest orelse continue;
         if (std.mem.eql(u8, &pending, &digest)) return record.base_index;
         replacing[record.base_index] = true;
-        pinned[record.base_index] = true;
+        pinned.set(record.base_index);
     }
     for (self.bases[0..count]) |*base| {
         if (!replacing[base.index] and base.matches(digest)) return base.index;
     }
     // Fill unused entries before evicting idle archives in round-robin order.
     for (self.bases[0..count]) |*base| {
-        if (base.digest == null and !pinned[base.index]) return base.index;
+        if (base.digest == null and !pinned.isSet(base.index)) return base.index;
     }
     for (0..count) |_| {
         const index = self.next_victim;
         self.next_victim = (index + 1) % count;
-        if (!pinned[index]) return @intCast(index);
+        if (!pinned.isSet(index)) return @intCast(index);
     }
     return error.NoFreeBase;
 }
@@ -218,6 +223,10 @@ test "shared bases survive slot reuse until the last referencing container is re
 
     // The cursor starts at zero. Only the third service's base can go.
     third.state = .empty;
+    peer.mount_pins.set(third.base_index);
+    try t.expectError(error.NoFreeBase, pool.selectBase(d));
+    try t.expectEqual(third.base_index, try pool.selectBase(b));
+    peer.mount_pins = .empty;
     try t.expectEqual(1, try pool.selectBase(d));
     try t.expectEqual(1, try pool.selectBase(b));
     third.state = .exited;

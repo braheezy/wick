@@ -24,7 +24,7 @@ pub fn decode(arena: std.mem.Allocator, bytes: Str) !View {
         if (row.id.len != 64 or row.volumes.len > mounts.limit or row.bindings.len > publish.per_service)
             return error.InvalidSnapshot;
         for (row.id) |byte| if (!std.ascii.isHex(byte)) return error.InvalidId;
-        for (row.bindings) |binding| if (binding.host == 0 or binding.guest == 0) return error.InvalidSnapshot;
+        for (row.bindings) |binding| if (binding.host == 0 or binding.guest == 0 or binding.range != null) return error.InvalidSnapshot;
         if (row.network.len != 0) try wire.validateNetwork(row.network);
         const owner = wire.Owner{ .project = "", .service = "", .hash = "", .layout = row.layout, .membership = row.membership, .network = row.network };
         try owner.validateLayout();

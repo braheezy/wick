@@ -7,7 +7,7 @@ const write = @import("../client.zig").writeAll;
 const Str = []const u8;
 pub const Event = terminal.Event;
 pub const Phase = terminal.Phase;
-pub const Mode = enum { auto, plain, quiet, json };
+pub const Mode = enum { auto, tty, plain, quiet, json };
 const Color = @import("../cli/help.zig").Color;
 extern "c" fn isatty(fd: c_int) c_int;
 var mode: Mode = .auto;
@@ -37,14 +37,16 @@ pub fn now() u64 {
 }
 pub fn begin(request: Mode, project: Str, env: std.process.Environ, colors: Color) void {
     std.debug.assert(thread == null);
-    mode = request;
+    // Forced terminal output uses the same redraw and restart path as
+    // auto, even when the caller captures stdout through a pipe.
+    mode = if (request == .tty) .auto else request;
     title = project;
     broken = false;
     stopping = false;
     color = false;
     links = false;
-    if (request != .auto) return;
-    if (isatty(1) != 1 or std.mem.eql(u8, env.getPosix("TERM") orelse "", "dumb")) {
+    if (mode != .auto) return;
+    if (request != .tty and (isatty(1) != 1 or std.mem.eql(u8, env.getPosix("TERM") orelse "", "dumb"))) {
         mode = .plain;
         return;
     }
@@ -120,7 +122,7 @@ pub const LogStyle = enum { plain, aligned, colored };
 // Select once per destination so a redirected stream stays script-friendly.
 pub fn logStyles(request: Mode, env: std.process.Environ, colors: Color) [2]LogStyle {
     var styles: [2]LogStyle = @splat(.plain);
-    if (request != .auto) return styles;
+    if (request != .auto and request != .tty) return styles;
     if (std.mem.eql(u8, env.getPosix("TERM") orelse "", "dumb")) return styles;
     for (&styles, 1..) |*style, fd| {
         if (isatty(@intCast(fd)) != 1) continue;

@@ -11,7 +11,7 @@ const Bridge = @This();
 fd: i32 = -1,
 rotation: dns.Rotation = .{},
 forward: @import("Forward.zig") = .{},
-custom_gateway: u32 = 0,
+custom_gateway: [8]u32 = @splat(0),
 indices: [9]i32 = @splat(0),
 
 // Default published services use a separate /22 with no Compose DNS.
@@ -24,14 +24,15 @@ pub fn address(index: usize, default_network: bool) [4]u8 {
     return ip;
 }
 
-pub fn join(fd: i32, name: []const u8, alias: []const u8, slot_index: u16, membership: u8) !void {
+pub fn join(fd: i32, name: []const u8, alias: []const u8, slot_index: u16, membership: u8, interfaces: []const []const u8, macs: *const @import("interfaces.zig").Macs) !void {
     const isolated = std.mem.eql(u8, name, standalone);
-    if (!isolated and !dns.valid(name)) return error.InvalidName;
+    if (!isolated and !dns.validName(name)) return error.InvalidName;
     var buffer: [dns.labels_max]u8 = undefined;
-    const labels = if (!isolated and dns.validLabels(alias))
+    const labels = if (!isolated and alias.len != 0)
         try std.fmt.bufPrint(&buffer, "{s}\x00{s}", .{ name, alias })
     else
         name;
+    if (!isolated and !dns.validLabels(labels)) return error.InvalidName;
     if (linux.sendto(fd, labels.ptr, labels.len, linux.MSG.NOSIGNAL, null, 0) != labels.len) return error.SetupFailed;
     var reply: [1]u8 = undefined;
     if (linux.read(fd, &reply, 1) != 1 or reply[0] != '+') return error.NoLink;
@@ -42,7 +43,11 @@ pub fn join(fd: i32, name: []const u8, alias: []const u8, slot_index: u16, membe
         const lane: u8 = @ctz(bits);
         var device = "svc0".*;
         device[3] += lane;
-        try net.configureSubnet(&device, dns.endpoint(slot_index, lane), dns.mask);
+        const custom = lane < interfaces.len and interfaces[lane].len != 0;
+        const target = if (custom) interfaces[lane] else &device;
+        if (!std.mem.eql(u8, &macs[lane], &@import("interfaces.zig").empty)) try net.setMac(&device, macs[lane]);
+        if (custom) try net.renamePeer(&device, target);
+        try net.configureSubnet(target, dns.endpoint(slot_index, lane), dns.mask);
     }
 }
 
@@ -82,7 +87,7 @@ fn init(self: *Bridge, id: u8) !void {
     self.indices[0] = req.ifru.ivalue;
 }
 
-pub fn respond(self: *Bridge, names: [][]const u8, memberships: []const u8, resolved: [][4]u8, virtual: []const u8) void {
+pub fn respond(self: *Bridge, names: [][]const u8, memberships: []const u8, custom: []const dns.Addresses, egress: []const bool, upstreams: []const ?@import("Upstreams.zig"), virtual: []const u8) void {
     var buf: [512]u8 = undefined;
     var from: linux.sockaddr.in = undefined;
     var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
@@ -94,14 +99,16 @@ pub fn respond(self: *Bridge, names: [][]const u8, memberships: []const u8, reso
     const bits = memberships[host - 2];
     if (bits == 0 or !std.mem.eql(u8, &ip, &dns.endpoint(host - 2, @ctz(bits)))) return;
 
+    var resolved: [dns.addresses.len][4]u8 = undefined;
     for (memberships, names, 0..) |other, *name, i| {
         const shared = other & bits;
         if (shared == 0) {
             name.* = "";
-        } else if (resolved[i][0] == 0) resolved[i] = dns.endpoint(i, @ctz(shared));
+        } else resolved[i] = dns.laneAddress(custom, i, @intCast(@ctz(shared)));
     }
-    const reply = dns.scoped(&self.rotation, &buf, size, names, virtual, resolved) orelse {
-        self.forward.submit(self.fd, from, buf[0..size]);
+    const reply = dns.scoped(&self.rotation, &buf, size, names, virtual, .{ .client = bits, .memberships = memberships, .resolved = resolved[0..names.len], .custom = custom }, names[host - 2]) orelse pending: {
+        if (!egress[host - 2] and upstreams[host - 2] == null) break :pending @import("question.zig").refuse(buf[0..size]) orelse return;
+        self.forward.submit(self.fd, from, buf[0..size], host - 2, upstreams[host - 2]);
         return;
     };
     _ = linux.sendto(self.fd, reply.ptr, reply.len, 0, @ptrCast(&from), len);
@@ -153,16 +160,18 @@ comptime {
 // The per-slot /22 stays the transport for the resolver, egress and port
 // relays. Only the service namespaces install connected IPAM subnet routes.
 // Linux v6.12.121 net/ipv4/devinet.c devinet_ioctl, SIOCSIFADDR aliases.
-pub fn gateway(self: *Bridge, ip: u32) !void {
-    if (self.custom_gateway == ip) return;
-    if (self.custom_gateway != 0) {
-        var req = net.interface("wick0:ipam");
+pub fn gateway(self: *Bridge, lane: u3, ip: u32) !void {
+    var device = "wick0:ipam".*;
+    device[4] += dns.subnet(lane) - 74;
+    if (self.custom_gateway[lane] == ip) return;
+    if (self.custom_gateway[lane] != 0) {
+        var req = net.interface(&device);
         if (linux.ioctl(self.fd, linux.SIOCSIFFLAGS, @intFromPtr(&req)) != 0) return error.GatewayRemoval;
-        self.custom_gateway = 0;
+        self.custom_gateway[lane] = 0;
     }
     if (ip != 0) {
-        try net.configureSubnet("wick0:ipam", @import("ipam.zig").bytes(ip), @splat(255));
-        self.custom_gateway = ip;
+        try net.configureSubnet(&device, @import("ipam.zig").bytes(ip), @splat(255));
+        self.custom_gateway[lane] = ip;
     }
 }
 

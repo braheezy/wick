@@ -12,13 +12,10 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 pub fn render(arena: Allocator, services: Map, requested: Str, out: *std.Io.Writer) !void {
     var selected: Map = .empty;
     var names = std.mem.splitScalar(u8, requested, ',');
+    var budget = @import("service_pattern.zig"){};
     while (names.next()) |name| {
-        if (std.mem.eql(u8, name, "*")) {
-            for (services.keys()) |key| try selected.put(arena, key, .null);
-        } else {
-            if (!services.contains(name)) return error.UnknownService;
-            try selected.put(arena, name, .null);
-        }
+        if (services.count() == 0 and std.mem.eql(u8, name, "*")) continue;
+        try budget.add(arena, &selected, services, name);
     }
     const sorted = try sortedKeys(arena, selected);
     for (sorted) |name| {
@@ -27,7 +24,7 @@ pub fn render(arena: Allocator, services: Map, requested: Str, out: *std.Io.Writ
     }
 }
 
-fn sortedKeys(arena: Allocator, map: Map) ![]Str {
+pub fn sortedKeys(arena: Allocator, map: Map) ![]Str {
     const keys = try arena.dupe(Str, map.keys());
     std.mem.sort(Str, keys, {}, struct {
         fn less(_: void, a: Str, b: Str) bool {
@@ -39,9 +36,12 @@ fn sortedKeys(arena: Allocator, map: Map) ![]Str {
 
 const Shape = enum {
     service,
+    provider,
     mapping,
     networks,
     network,
+    devices,
+    device,
     ports,
     port,
     volumes,
@@ -49,6 +49,8 @@ const Shape = enum {
     bind,
     volume_options,
     tmpfs_options,
+    ulimits,
+    ulimit,
     secrets,
     secret,
     health,
@@ -57,17 +59,20 @@ const Shape = enum {
     develop,
     watch,
     trigger,
+    init_hooks,
     hook,
 
     fn fields(self: Shape) Str {
         return switch (self) {
-            .service => "develop attach cap_add cap_drop cgroup_parent cpus command container_name entrypoint" ++
-                " environment env_file expose extra_hosts healthcheck hostname image labels" ++
-                " label_file mem_limit network_mode networks pid pids_limit platform ports" ++
-                " read_only restart secrets stdin_open stop_grace_period stop_signal tmpfs tty" ++
-                " user volumes working_dir",
+            .service => "develop annotations attach cap_add cap_drop cgroup_parent cgroup cpu_period cpu_quota cpu_rt_period cpu_rt_runtime cpus cpuset cpu_shares command configs container_name device_cgroup_rules devices dns dns_opt dns_search domainname entrypoint" ++
+                " environment env_file expose external_links extra_hosts group_add healthcheck hostname provider image init ipc isolation labels" ++
+                " label_file links logging mem_limit mem_reservation memswap_limit mem_swappiness mac_address network_mode networks oom_kill_disable oom_score_adj pid pids_limit platform ports privileged" ++
+                " read_only restart secrets security_opt shm_size stdin_open stop_grace_period stop_signal storage_opt sysctls tmpfs tty" ++
+                " ulimits use_api_socket user userns_mode uts volumes volumes_from working_dir pre_start post_start pre_stop pull_refresh_after umask per_replica",
+            .provider => "type options",
             .network => "aliases driver_opts gw_priority interface_name ipv4_address" ++
                 " ipv6_address link_local_ips mac_address priority use_service_name_alias",
+            .device => "source target permissions",
             .port => "name mode host_ip target published protocol app_protocol",
             .volume => "type source target read_only consistency bind volume tmpfs image",
             .bind => "selinux propagation create_host_path recursive",
@@ -78,6 +83,7 @@ const Shape = enum {
             .env_file => "path required format",
             .develop => "watch",
             .trigger => "path action target exec include ignore initial_sync",
+            .ulimit => "soft hard",
             .hook => "command user privileged working_dir environment",
             else => "",
         };
@@ -85,15 +91,29 @@ const Shape = enum {
 
     fn child(self: Shape, key: Str) Shape {
         if (self == .networks) return .network;
+        if (self == .ulimits) return .ulimit;
+        if (self == .service and std.mem.eql(u8, key, "ulimits")) return .ulimits;
         if (self == .volume) {
             if (std.mem.eql(u8, key, "volume")) return .volume_options;
             if (std.mem.eql(u8, key, "tmpfs")) return .tmpfs_options;
         }
         const shapes = std.StaticStringMap(Shape).initComptime(.{
-            .{ "networks", .networks },  .{ "ports", .ports },     .{ "volumes", .volumes },
-            .{ "bind", .bind },          .{ "secrets", .secrets }, .{ "healthcheck", .health },
-            .{ "env_file", .env_files }, .{ "develop", .develop }, .{ "watch", .watch },
+            .{ "provider", .provider },
+            .{ "devices", .devices },
+            .{ "networks", .networks },
+            .{ "ports", .ports },
+            .{ "volumes", .volumes },
+            .{ "bind", .bind },
+            .{ "secrets", .secrets },
+            .{ "healthcheck", .health },
+            .{ "env_file", .env_files },
+            .{ "develop", .develop },
+            .{ "watch", .watch },
+            .{ "pre_start", .init_hooks },
+            .{ "post_start", .hook },
+            .{ "pre_stop", .hook },
             .{ "exec", .hook },
+            .{ "configs", .secrets },
         });
         if (self == .mapping) return .mapping;
         return shapes.get(key) orelse .mapping;
@@ -101,11 +121,14 @@ const Shape = enum {
 
     fn element(self: Shape) Shape {
         return switch (self) {
+            .devices => .device,
             .ports => .port,
             .volumes => .volume,
             .secrets => .secret,
             .env_files => .env_file,
             .watch => .trigger,
+            .init_hooks => .service,
+            .hook => .hook,
             else => .mapping,
         };
     }
@@ -157,8 +180,8 @@ fn project(arena: Allocator, value: Value, shape: Shape, depth: u8) !Value {
 fn omit(shape: Shape, key: Str, value: Value) bool {
     const eq = std.mem.eql;
     if (eq(u8, key, "command") or eq(u8, key, "entrypoint")) return false;
-    if (shape == .service and eq(u8, key, "mem_limit")) return eq(u8, value.string, "0");
-    if (shape == .service and eq(u8, key, "attach")) return false;
+    if (shape == .service and (eq(u8, key, "mem_limit") or eq(u8, key, "mem_reservation"))) return eq(u8, value.string, "0");
+    if (shape == .service and (eq(u8, key, "attach") or eq(u8, key, "umask") or eq(u8, key, "init"))) return false;
     if (shape == .health and eq(u8, key, "retries")) return false;
     if (shape == .secret and eq(u8, key, "mode")) return false;
     if (shape == .network and eq(u8, key, "use_service_name_alias")) return false;

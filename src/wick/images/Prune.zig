@@ -2,6 +2,7 @@
 // The worker builds the complete deletion plan before unlinking any name.
 // Only the owner invalidates prepared slots, after joining the worker.
 const Prune = @This();
+const Scope = @import("../compose/image_scope.zig");
 const std = @import("std");
 const Server = @import("../server.zig");
 const image = @import("image.zig");
@@ -39,7 +40,9 @@ const Base = struct {
     removed: bool = false,
 };
 
+scope: ?Scope = null,
 remove_name: ?Str = null,
+expected_config: ?Digest = null,
 filter: @import("../engine/prune.zig").Filter = .{},
 bases: [slots.base_max]Base = undefined,
 count: usize = 0,
@@ -50,6 +53,7 @@ stage: ?std.Io.Dir = null,
 cancelled: std.atomic.Value(bool) = .init(false),
 
 pub fn matches(req: Server.Request) bool {
+    if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path, Scope.route)) return true;
     if (std.mem.eql(u8, req.method, "DELETE")) return std.mem.startsWith(u8, req.path, "/images/");
     return (std.mem.eql(u8, req.method, "POST") and
         std.mem.eql(u8, std.mem.sliceTo(req.path, '?'), "/images/prune")) or
@@ -89,10 +93,16 @@ pub fn finish(self: *Prune) void {
 }
 
 fn mode(self: *Prune, req: Server.Request, now: i96) !Mode {
+    if (std.mem.eql(u8, req.path, Scope.route)) {
+        if (self.scope == null or !std.mem.eql(u8, req.method, "POST")) return error.UnsupportedFilter;
+        return .dangling;
+    }
     if (req.body.len != 0) return error.UnsupportedFilter;
     if (std.mem.eql(u8, req.method, "DELETE")) {
         const name = std.mem.sliceTo(req.path["/images/".len..], '?');
         if (name.len == 0) return error.InvalidReference;
+        const suffix = req.path["/images/".len + name.len ..];
+        if (std.mem.cutPrefix(u8, suffix, Scope.guard)) |id| self.expected_config = try image.key(id);
         self.remove_name = name;
         return .dangling;
     }
@@ -293,6 +303,14 @@ fn plan(self: *Prune, store: Store, arena: Allocator, action: Mode, budget: Budg
     }
     if (removal) |selected| {
         const ref = refs[selected.index];
+        // Label-discovered tags may have been replaced while containers
+        // were stopping. Compare the config ID inside the serialized scan.
+        if (self.expected_config) |expected| {
+            var fixed = std.heap.FixedBufferAllocator.init(scratch);
+            const m = try catalog.manifest(store, fixed.allocator(), ref.digest);
+            const actual = try image.key(m.config.digest);
+            if (!std.mem.eql(u8, &actual, &expected)) return error.TagChanged;
+        }
         result.tags[0] = .{ .Untagged = ref.label };
         result.tags = result.tags[0..1];
         for (refs, 0..) |alias, i| {
@@ -305,9 +323,80 @@ fn plan(self: *Prune, store: Store, arena: Allocator, action: Mode, budget: Budg
         return result;
     }
     result.tags = result.tags[0..tags];
+    if (self.scope) |scope| {
+        try self.projectBlobs(store, arena, scratch, &marks, scope, &result);
+        return result;
+    }
     try self.planBlobs(store, &marks, action, &result);
     try self.planArchives(store, &marks, action, &result, null);
     return result;
+}
+
+// A project prune only follows verified, unreferenced image manifests.
+// Preserve shared content even for another project's untagged images.
+const Candidates = std.AutoHashMapUnmanaged(Digest, bool);
+
+fn consider(a: Allocator, entries: *Candidates, digest: Digest, selected: bool) !void {
+    const entry = try entries.getOrPut(a, digest);
+    if (!entry.found_existing or !selected) entry.value_ptr.* = selected;
+}
+
+fn belongs(store: Store, a: Allocator, scope: Scope, digest: Digest) !bool {
+    const bytes = catalog.metadata(store, a, digest) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    const Info = struct { config: ?struct { Labels: std.json.Value = .null } = null };
+    const info = std.json.parseFromSliceLeaky(Info, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    return scope.matches((info.config orelse return false).Labels);
+}
+
+fn projectBlobs(self: *Prune, store: Store, arena: Allocator, scratch: []u8, marks: *const Marks, scope: Scope, result: *Plan) !void {
+    var candidates: Candidates = .empty;
+    const dir = try store.dir.openDir(store.io, ".", .{ .iterate = true });
+    defer dir.close(store.io);
+    var it = dir.iterate();
+    for (0..max_files) |_| {
+        try self.check();
+        const item = try it.next(store.io) orelse break;
+        if (item.kind != .file) continue;
+        const digest = blobName(item.name) orelse continue;
+        if (marks.contains(digest)) continue;
+        var fixed = std.heap.FixedBufferAllocator.init(scratch);
+        const a = fixed.allocator();
+        const bytes = catalog.metadata(store, a, digest) catch |err| switch (err) {
+            error.InvalidSize, error.CorruptCache => continue,
+            else => return err,
+        };
+        // The same directory holds config and layer blobs.
+        const m = catalog.parseManifest(a, bytes) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        const config = try image.key(m.config.digest);
+        const selected = try belongs(store, a, scope, config);
+        try consider(arena, &candidates, digest, selected);
+        try consider(arena, &candidates, config, selected);
+        for (m.layers) |layer| try consider(arena, &candidates, try image.key(layer.digest), selected);
+    } else return error.TooManyFiles;
+    var count: usize = 0;
+    var entries = candidates.iterator();
+    while (entries.next()) |entry| {
+        try self.check();
+        const digest = entry.key_ptr.*;
+        if (!entry.value_ptr.* or marks.contains(digest)) continue;
+        if (count == result.blobs.len) return error.OutOfMemory;
+        if (!try self.collectBlob(store, digest, result)) continue;
+        result.blobs[count] = digest;
+        count += 1;
+        for (self.bases[0..self.count]) |base| {
+            if (std.mem.eql(u8, &base.digest, &digest)) try self.planArchives(store, marks, .dangling, result, digest);
+        }
+    }
+    result.blobs = result.blobs[0..count];
 }
 
 fn planBlobs(self: *Prune, store: Store, marks: *const Marks, action: Mode, result: *Plan) !void {
@@ -384,6 +473,7 @@ pub fn complete(self: *Prune, fd: i32) !void {
 
 pub fn run(self: *Prune, store: Store, req: Server.Request) void {
     self.execute(store, req) catch |err| switch (err) {
+        error.TagChanged => self.fail("412 Precondition Failed", "tag changed"),
         error.NoSuchImage => self.fail("404 Not Found", "No such image"),
         error.ImageInUse => self.fail("409 Conflict", "image in use"),
         error.MultipleTags, error.AmbiguousId => self.fail("409 Conflict", "multiple tags or ambiguous image ID"),
@@ -411,6 +501,15 @@ fn removalReply(work: Plan, out: *std.Io.Writer) !void {
 }
 
 fn execute(self: *Prune, store: Store, req: Server.Request) !void {
+    var parsed: ?std.json.Parsed(Scope) = null;
+    defer if (parsed) |p| p.deinit();
+    defer self.scope = null;
+    if (std.mem.eql(u8, req.path, Scope.route)) {
+        parsed = std.json.parseFromSlice(Scope, store.allocator, req.body, .{}) catch
+            return self.fail("400 Bad Request", "invalid image scope");
+        parsed.?.value.validate() catch return self.fail("400 Bad Request", "invalid image scope");
+        self.scope = parsed.?.value;
+    }
     // Retry only the read-only planning phase. A partial sweep never retries.
     var memory = try store.allocator.alloc(u8, Budget.small.bytes);
     defer store.allocator.free(memory);
@@ -706,4 +805,67 @@ test "ImageDelete protects occupied bases, unlinks aliases and reclaims only the
     try job.complete(-1);
     try t.expectError(error.FileNotFound, dir.dir.access(t.io, &image.hash("shared layer"), .{}));
     try dir.dir.access(t.io, &image.hash("unrelated"), .{});
+}
+
+test "Compose image scope protects other dangling projects, disabled services, pinned and tagged content" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = Store{ .dir = tmp.dir, .io = t.io, .allocator = t.allocator };
+    const input =
+        \\{"config":{"Labels":{"com.docker.compose.project":"demo","com.docker.compose.service":"api"}}}
+    ;
+    const selected = try fixture(store, input);
+    const pinned = try fixture(store, input ++ " ");
+    const tagged = try fixture(store, input ++ "  ");
+    try store.bind(try image.Ref.parseName("demo:current"), tagged);
+    const foreign = try fixture(store,
+        \\{"config":{"Labels":{"com.docker.compose.project":"other","com.docker.compose.service":"api"}}}
+    );
+    const disabled = try fixture(store,
+        \\{"config":{"Labels":{"com.docker.compose.project":"demo","com.docker.compose.service":"db"}}}
+    );
+    const orphan = try fixture(store,
+        \\{"config":{"Labels":{"com.docker.compose.project":"demo","com.docker.compose.service":"gone"}}}
+    );
+    var prepared = image.Prepared{ .digest = pinned };
+    var job = Prune{ .count = 1 };
+    job.bases[0] = .{ .owner = &prepared, .digest = pinned, .index = 0, .pinned = true };
+    defer job.complete(-1) catch unreachable;
+    const req = Server.Request{ .method = "POST", .path = Scope.route, .body =
+        \\{"project":"demo","selected":["api"],"declared":["api","db"]}
+    };
+    try t.expect(Prune.matches(req));
+    try job.execute(store, req);
+    try t.expectEqualStrings("200 OK", job.status);
+    for ([_]Digest{ selected, image.hash(input), orphan }) |digest|
+        try t.expectError(error.FileNotFound, tmp.dir.access(t.io, &digest, .{}));
+    for ([_]Digest{ tagged, pinned, foreign, disabled, image.hash("shared layer") }) |digest|
+        try tmp.dir.access(t.io, &digest, .{});
+}
+
+test "Compose label removal retains a reassigned tag even with another alias" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = Store{ .dir = tmp.dir, .io = t.io, .allocator = t.allocator };
+    const current = try fixture(store, "replacement");
+    const ref = try image.Ref.parseName("trial:latest");
+    try store.bind(ref, current);
+    try store.bind(try image.Ref.parseName("alias:latest"), current);
+    const prefix = "/images/trial:latest" ++ Scope.guard ++ "sha256:";
+    var job = Prune{};
+    defer job.complete(-1) catch unreachable;
+    const path = prefix.* ++ image.hash("old");
+    job.run(store, .{ .method = "DELETE", .path = &path, .body = "" });
+    try t.expectEqualStrings("412 Precondition Failed", job.status);
+    var buf: [224]u8 = undefined;
+    const file = try store.refPath(ref, &buf);
+    try t.expectEqual(current, try store.readRef(file));
+    var retry = Prune{};
+    defer retry.complete(-1) catch unreachable;
+    const updated = prefix.* ++ image.hash("replacement");
+    try retry.execute(store, .{ .method = "DELETE", .path = &updated, .body = "" });
+    try t.expectEqualStrings("200 OK", retry.status);
+    try t.expectError(error.FileNotFound, store.readRef(file));
 }

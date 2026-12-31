@@ -21,6 +21,10 @@ headers.
 
 ## Complexity
 
+For changes to Wick guest userspace, `zig build wick-guest-check -Dwick=true`
+cross-compiles the ARM64 Linux init executable and guest agent without a
+kernel build or VM boot. This checks compilation only.
+
 Run `zig build wick-quality` for Wick changes. It runs the normal checks
 and [the Wick function limits](../src/wick/harness/complexity.py). The gate uses
 Lizard 1.26.2 from Python 3 when installed (`python3 -m lizard --version`).

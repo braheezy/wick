@@ -109,7 +109,7 @@ fn ip(bytes: [4]u8) c.struct_in_addr {
 // Darwin sys/socket.h and netinet/in.h. Ask the kernel for a host
 // candidate. libslirp 4.9.8 only accepts a port, not an open socket.
 // Its successful bind is authoritative. Retry a lost race as a whole set.
-fn candidate(binding: publish.Binding) !u16 {
+fn candidate(binding: publish.Binding, preferred: u16, resolved: *const publish.Set) !u16 {
     const fd = c.socket(c.AF_INET, if (binding.protocol == .udp) c.SOCK_DGRAM else c.SOCK_STREAM, 0);
     if (fd < 0) return error.PortProbe;
     defer _ = c.close(fd);
@@ -117,6 +117,20 @@ fn candidate(binding: publish.Binding) !u16 {
     addr.sin_len = @sizeOf(@TypeOf(addr));
     addr.sin_family = c.AF_INET;
     addr.sin_addr = ip(binding.address.bytes());
+    if (binding.range) |span| {
+        // Bound work on the lifecycle thread even if every port is occupied.
+        const first = if (preferred == 0) span.first else preferred;
+        for (0..span.attempts()) |offset| {
+            // Exchange the preferred candidate with the first probe. A
+            // lost race still permits every other port in the same budget.
+            const low = span.first + @as(u16, @intCast(offset));
+            const number = if (offset == 0) first else if (low == first) span.first else low;
+            if (resolved.containsBinding(.{ .host = number, .guest = binding.guest, .protocol = binding.protocol })) continue;
+            addr.sin_port = std.mem.nativeToBig(u16, number);
+            if (c.bind(fd, @ptrCast(&addr), addr.sin_len) == 0) return number;
+        }
+        return error.PortUnavailable;
+    }
     if (c.bind(fd, @ptrCast(&addr), addr.sin_len) != 0) return error.PortProbe;
     var len: c.socklen_t = addr.sin_len;
     if (c.getsockname(fd, @ptrCast(&addr), &len) != 0 or len != addr.sin_len or addr.sin_port == 0) return error.PortProbe;
@@ -125,13 +139,18 @@ fn candidate(binding: publish.Binding) !u16 {
 
 pub fn acquire(self: *Nat, requested: publish.Set, slot: ?u16, vip: bool) !publish.Set {
     const dynamic = requested.contains(0);
+    var indices: [publish.per_service]usize = undefined;
+    const order = publish.allocationOrder(requested.slice(), &indices);
     attempts: for (0..4) |_| {
         var resolved = requested;
-        for (requested.slice(), 0..) |b, i| {
+        resolved.preferred = @splat(0);
+        for (order) |i| {
+            const b = requested.entries[i];
             if (b.host != 0) continue;
-            const port = try candidate(b);
+            const port = try candidate(b, requested.preferred[i], &resolved);
             if (resolved.containsBinding(.{ .host = port, .guest = b.guest, .protocol = b.protocol })) continue :attempts;
             resolved.entries[i].host = port;
+            resolved.entries[i].range = null;
         }
         var forwards = resolved;
         if (slot) |index| {

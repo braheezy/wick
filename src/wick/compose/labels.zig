@@ -22,17 +22,36 @@ pub fn normalize(
         };
         var paths = std.json.Array.init(arena);
         for (items) |item| {
-            if (item != .string or item.string.len == 0 or std.mem.eql(u8, item.string, "-"))
+            if (item != .string or item.string.len == 0)
                 return error.InvalidLabelFile;
-            const path = try @import("paths.zig").resolve(arena, directory, item.string);
+            const path = try vars.paths(directory).path(arena, item.string);
             try paths.append(.{ .string = path });
             if (resolve) {
                 errdefer std.debug.print("label_file {f}: ", .{std.zig.fmtString(path)});
-                try @import("dotenv.zig").labels(vars, &labels, path);
+                const file = if (std.mem.eql(u8, path, "-")) "./-" else path;
+                try @import("dotenv.zig").labels(vars, &labels, file);
             }
         }
-        files.* = .{ .array = paths };
+        if (paths.items.len == 0) {
+            _ = service.orderedRemove("label_file");
+        } else {
+            files.* = .{ .array = paths };
+        }
     }
+    try inlineLabels(arena, service, &labels);
+    try store(arena, service, labels);
+}
+
+// Compose 5.8.1 resource labels use the same map and KEY[=VALUE]
+// syntax as services. Keep metadata separate from service identity.
+pub fn resource(arena: std.mem.Allocator, input: Map, result: *Map) !void {
+    if (!input.contains("labels")) return;
+    var labels: Map = .empty;
+    try inlineLabels(arena, &input, &labels);
+    try store(arena, result, labels);
+}
+
+pub fn inlineLabels(arena: std.mem.Allocator, service: *const Map, labels: *Map) !void {
     if (service.get("labels")) |inline_labels| {
         switch (inline_labels) {
             .object => |map| {
@@ -52,7 +71,6 @@ pub fn normalize(
             else => return error.InvalidLabels,
         }
     }
-    try store(arena, service, labels);
 }
 
 // One-off CLI labels override the normalized service labels, including
@@ -74,12 +92,41 @@ fn store(arena: std.mem.Allocator, service: *Map, labels: Map) !void {
         return;
     }
     try @import("../container/labels.zig").validate(labels);
+    try storeSorted(arena, service, "labels", labels);
+}
+
+// Compose 05-services.md, annotations. These use the engine's separate metadata budget.
+pub fn annotations(arena: std.mem.Allocator, service: *Map) !void {
+    const Engine = @import("../container/Annotations.zig");
+    const value = service.get("annotations") orelse return;
+    var map: Map = .empty;
+    switch (value) {
+        .object => |values| {
+            for (values.keys(), values.values()) |key, entry| {
+                try map.put(arena, key, if (entry == .null) .{ .string = "" } else entry);
+            }
+        },
+        .array => |list| for (list.items) |item| {
+            if (item != .string) return error.InvalidAnnotations;
+            try Engine.append(arena, &map, item.string);
+        },
+        else => return error.InvalidAnnotations,
+    }
+    if (map.count() == 0) {
+        _ = service.orderedRemove("annotations");
+        return;
+    }
+    try Engine.validate(map);
+    try storeSorted(arena, service, "annotations", map);
+}
+
+fn storeSorted(arena: std.mem.Allocator, service: *Map, field: Str, labels: Map) !void {
     // Reconciliation hashes only this canonical map, never paths or file order.
     const keys = try arena.dupe(Str, labels.keys());
     std.mem.sort(Str, keys, {}, less);
     var sorted: Map = .empty;
     for (keys) |key| try sorted.putNoClobber(arena, key, labels.get(key).?);
-    try service.put(arena, "labels", .{ .object = sorted });
+    try service.put(arena, field, .{ .object = sorted });
 }
 
 fn less(_: void, left: Str, right: Str) bool {

@@ -1,4 +1,4 @@
-// Engine API v1.52 PutContainerArchive and Wick pool v1 regular-file unlink.
+// Engine API v1.52 PutContainerArchive and Wick pool v1 file and empty directory removal.
 // Reuse one tar buffer across all replicas. Guest extraction and deletion walk
 // the container root without following links and never invoke a shell.
 const std = @import("std");
@@ -39,8 +39,8 @@ pub fn apply(
     for (tree.deletes.items) |name| {
         const path = try destination(a, target, tree, name);
         for (ids) |id| {
-            const route = try u.fmt(a, "/containers/{s}/wick-watch-file?path={s}", .{
-                id, try u.encode(a, path),
+            const route = try u.fmt(a, "/containers/{s}/wick-watch-{s}?path={s}", .{
+                id, if (tree.previous.files.get(name).?.directory) "dir" else "file", try u.encode(a, path),
             });
             _ = engine.response.request(engine.path, "DELETE", route, 200) catch |err| {
                 if (engine.response.status == 404) continue;
@@ -56,7 +56,10 @@ pub fn apply(
     var count: usize = 0;
     for (tree.writes.items) |name| {
         const size = tree.next.files.get(name).?.size;
-        if (size > buffer.len - 4096) return error.WatchFileTooLarge;
+        if (size > buffer.len - 4096) {
+            try streamFile(a, io, engine, ids, tree, name, try destination(a, target, tree, name));
+            continue;
+        }
         if (count == wire.entries_max - 1 or writer.end + size + 4096 > buffer.len) {
             try upload(a, engine, ids, &archive, &writer);
             writer.end = 0;
@@ -67,7 +70,28 @@ pub fn apply(
         try tree.write(io, &archive, name, path);
         count += 1;
     }
-    try upload(a, engine, ids, &archive, &writer);
+    if (count != 0) try upload(a, engine, ids, &archive, &writer);
+}
+
+fn streamFile(a: A, io: std.Io, engine: *Engine, ids: []const Str, tree: *const Tree, name: Str, path: Str) !void {
+    const file = try tree.openRegular(io, name);
+    defer file.close(io);
+    const stat = try file.stat(io);
+    if (stat.kind != .file or stat.size != tree.next.files.get(name).?.size) return error.WatchTypeChanged;
+    if (stat.size > wire.watch_max) return error.WatchFileTooLarge;
+    var header: [wire.watch_header]u8 = undefined;
+    std.mem.writeInt(u64, header[0..8], stat.size, .little);
+    std.mem.writeInt(u64, header[8..16], @intCast(@max(0, stat.mtime.toSeconds())), .little);
+    std.mem.writeInt(u32, header[16..20], stat.permissions.toMode() & 0o777, .little);
+    const encoded = try u.encode(a, path);
+    var buffer: [32768]u8 = undefined;
+    for (ids) |id| {
+        const route = try u.fmt(a, "/containers/{s}/wick-stream/archive?path={s}", .{ id, encoded });
+        var reader = file.reader(io, &buffer);
+        const fd = try engine.response.openWith(engine.path, "PUT", route, &header, 200, .{ .archive = &reader.interface });
+        defer _ = std.c.close(fd);
+        try engine.response.finish(fd);
+    }
 }
 
 fn upload(
@@ -79,7 +103,7 @@ fn upload(
 ) !void {
     try archive.finishPedantically();
     for (ids) |id| {
-        const route = try u.fmt(a, "/containers/{s}/archive?path=/", .{id});
+        const route = try u.fmt(a, "/containers/{s}/wick-watch/archive?path=/", .{id});
         const fd = try engine.response.openWith(
             engine.path,
             "PUT",

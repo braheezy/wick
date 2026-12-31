@@ -1,5 +1,39 @@
 {
   "projects": {
+    "address-pool": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "networks"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "anchor-rebinding": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "networks"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
     "anonymous-mounts": {
       "fields": [
         "command",
@@ -7,6 +41,69 @@
         "image",
         "networks",
         "volumes"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "boolean-spellings": {
+      "fields": [
+        "build",
+        "command",
+        "depends_on",
+        "entrypoint",
+        "healthcheck",
+        "image",
+        "init",
+        "networks",
+        "post_start",
+        "pre_start",
+        "pre_stop",
+        "privileged",
+        "read_only",
+        "tty",
+        "volumes"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "bridge-alias-scopes": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "networks"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "bridge-driver-options": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "networks",
+        "ports"
       ],
       "modes": [
         "--format json",
@@ -42,6 +139,7 @@
         "depends_on",
         "entrypoint",
         "image",
+        "isolation",
         "networks",
         "platform",
         "pull_policy"
@@ -62,6 +160,77 @@
         "command",
         "entrypoint",
         "networks"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "build-option-shapes": {
+      "fields": [
+        "build",
+        "command",
+        "entrypoint",
+        "networks"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "build-pairs": {
+      "fields": [
+        "build",
+        "command",
+        "entrypoint",
+        "image",
+        "networks"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "build-permissions": {
+      "fields": [
+        "build",
+        "command",
+        "entrypoint",
+        "networks"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "build-platforms": {
+      "fields": [
+        "build",
+        "command",
+        "entrypoint",
+        "image",
+        "networks",
+        "platform"
       ],
       "modes": [
         "--format json",
@@ -107,9 +276,46 @@
         "--hash *"
       ]
     },
+    "compound-durations": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "healthcheck",
+        "image",
+        "networks",
+        "stop_grace_period"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
     "custom-bridge": {
       "fields": [
         "command",
+        "entrypoint",
+        "image",
+        "networks"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "dependency-options": {
+      "fields": [
+        "command",
+        "depends_on",
         "entrypoint",
         "image",
         "networks"
@@ -142,6 +348,63 @@
         "--hash *",
         "--format json --no-path-resolution",
         "--hash * --no-path-resolution"
+      ]
+    },
+    "dual-stack": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "networks"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "dynamic-ports": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "networks",
+        "ports",
+        "scale"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "env-file-formats": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "environment",
+        "image",
+        "networks",
+        "pre_start"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *",
+        "--format json --no-env-resolution",
+        "--hash * --no-env-resolution"
       ]
     },
     "explicit-files": {
@@ -179,10 +442,103 @@
         "--hash *"
       ]
     },
+    "external-network-name": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "networks"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "external-resource-forms": {
+      "fields": [
+        "command",
+        "configs",
+        "entrypoint",
+        "image",
+        "networks",
+        "secrets",
+        "volumes"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "file-configs": {
+      "fields": [
+        "command",
+        "configs",
+        "entrypoint",
+        "image",
+        "networks"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "grant-targets": {
+      "fields": [
+        "build",
+        "command",
+        "configs",
+        "entrypoint",
+        "image",
+        "networks",
+        "secrets"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
     "health": {
       "fields": [
         "command",
         "depends_on",
+        "entrypoint",
+        "healthcheck",
+        "image",
+        "networks"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "health-overrides": {
+      "fields": [
+        "command",
         "entrypoint",
         "healthcheck",
         "image",
@@ -204,7 +560,11 @@
         "entrypoint",
         "image",
         "networks",
-        "pull_policy"
+        "pull_policy",
+        "pull_refresh_after",
+        "read_only",
+        "umask",
+        "user"
       ],
       "modes": [
         "--format json",
@@ -215,6 +575,71 @@
         "-q",
         "--hash *",
         "--format json --dry-run"
+      ]
+    },
+    "image-volumes": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "networks",
+        "volumes"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "init-containers": {
+      "fields": [
+        "command",
+        "depends_on",
+        "entrypoint",
+        "environment",
+        "image",
+        "ipc",
+        "networks",
+        "pre_start",
+        "volumes"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "ipc-sidecars": {
+      "fields": [
+        "command",
+        "depends_on",
+        "entrypoint",
+        "image",
+        "ipc",
+        "network_mode",
+        "networks",
+        "pid",
+        "scale",
+        "shm_size",
+        "uts",
+        "volumes_from"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
       ]
     },
     "isolated": {
@@ -286,6 +711,9 @@
         "-q",
         "--hash *",
         "--format json --no-path-resolution",
+        "--format json --no-env-resolution",
+        "--format json --no-interpolate",
+        "--format json --no-path-resolution",
         "--hash * --no-path-resolution",
         "--format json --no-env-resolution",
         "--hash * --no-env-resolution"
@@ -311,10 +739,125 @@
         "--hash *"
       ]
     },
+    "local-bind-volume": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "networks",
+        "volumes"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "manual-jobs": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "networks"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "mount-limits": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "networks",
+        "shm_size",
+        "storage_opt",
+        "tmpfs",
+        "volumes"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "mount-options": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "networks",
+        "shm_size",
+        "volumes"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "mount-targets": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "networks",
+        "tmpfs",
+        "volumes"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "multiple-address-pools": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "networks"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
     "multiple-ports": {
       "fields": [
         "command",
         "container_name",
+        "dns",
+        "dns_opt",
+        "dns_search",
+        "domainname",
         "entrypoint",
         "hostname",
         "image",
@@ -322,6 +865,25 @@
         "ports",
         "read_only",
         "tmpfs"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "named-capability-drops": {
+      "fields": [
+        "cap_add",
+        "cap_drop",
+        "command",
+        "entrypoint",
+        "image",
+        "networks"
       ],
       "modes": [
         "--format json",
@@ -387,6 +949,80 @@
         "--hash *"
       ]
     },
+    "network-drivers": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "networks"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "network-member-types": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "networks",
+        "pre_start"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "network-priorities": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "mac_address",
+        "networks",
+        "pre_start"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "network-sidecars": {
+      "fields": [
+        "command",
+        "container_name",
+        "depends_on",
+        "entrypoint",
+        "image",
+        "network_mode",
+        "networks"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
     "no-normalize": {
       "fields": [
         "build",
@@ -421,6 +1057,30 @@
         "-q --no-normalize",
         "--hash * --no-normalize",
         "--profiles --no-normalize"
+      ]
+    },
+    "numeric-container-limits": {
+      "fields": [
+        "command",
+        "cpu_period",
+        "cpu_quota",
+        "cpu_rt_period",
+        "cpu_rt_runtime",
+        "cpu_shares",
+        "entrypoint",
+        "image",
+        "networks",
+        "pids_limit",
+        "pre_start"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
       ]
     },
     "override": {
@@ -478,6 +1138,118 @@
         "--hash *"
       ]
     },
+    "platform-security-config": {
+      "fields": [
+        "cap_add",
+        "cap_drop",
+        "command",
+        "device_cgroup_rules",
+        "devices",
+        "entrypoint",
+        "group_add",
+        "image",
+        "ipc",
+        "isolation",
+        "network_mode",
+        "pid",
+        "security_opt",
+        "sysctls",
+        "user",
+        "userns_mode",
+        "uts"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "port-defaults": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "networks",
+        "ports"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "port-range-order": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "networks",
+        "ports",
+        "volumes"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "portable-ports": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "expose",
+        "image",
+        "networks",
+        "ports"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "private-namespaces": {
+      "fields": [
+        "cap_drop",
+        "cgroup",
+        "command",
+        "device_cgroup_rules",
+        "devices",
+        "entrypoint",
+        "image",
+        "ipc",
+        "networks",
+        "read_only",
+        "security_opt",
+        "userns_mode",
+        "uts"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
     "private-ports": {
       "fields": [
         "command",
@@ -485,6 +1257,29 @@
         "expose",
         "image",
         "networks"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "process-limits": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "group_add",
+        "image",
+        "init",
+        "networks",
+        "sysctls",
+        "ulimits",
+        "umask",
+        "use_api_socket"
       ],
       "modes": [
         "--format json",
@@ -531,7 +1326,20 @@
         "--networks",
         "-q",
         "--hash *",
-        "--profiles"
+        "--profiles",
+        "--format json test",
+        "--format json test debug",
+        "--format json --images=false --services=false shell",
+        "--services unknown",
+        "--networks test",
+        "--volumes test",
+        "--images test",
+        "--profiles test",
+        "--images --profiles",
+        "--images --services",
+        "--services --services=false --images test",
+        "--volumes --networks --profiles --images",
+        "--profiles=false --networks=false --volumes=false --images"
       ]
     },
     "profiles-disabled": {
@@ -625,6 +1433,63 @@
         "--profiles"
       ]
     },
+    "providers": {
+      "fields": [
+        "command",
+        "depends_on",
+        "entrypoint",
+        "image",
+        "networks",
+        "provider"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "reference-metadata": {
+      "fields": [
+        "command",
+        "depends_on",
+        "entrypoint",
+        "external_links",
+        "image",
+        "links",
+        "networks",
+        "volumes_from"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "remote-build": {
+      "fields": [
+        "build",
+        "command",
+        "entrypoint",
+        "networks"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
     "replicas": {
       "fields": [
         "command",
@@ -632,6 +1497,25 @@
         "image",
         "networks",
         "scale"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "resource-metadata": {
+      "fields": [
+        "command",
+        "configs",
+        "entrypoint",
+        "image",
+        "networks",
+        "secrets"
       ],
       "modes": [
         "--format json",
@@ -705,7 +1589,9 @@
         "depends_on",
         "entrypoint",
         "image",
-        "networks"
+        "networks",
+        "post_start",
+        "pre_stop"
       ],
       "modes": [
         "--format json",
@@ -773,15 +1659,46 @@
         "--hash *"
       ]
     },
+    "service-hooks": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "networks",
+        "post_start",
+        "pre_stop"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
     "service-limits": {
       "fields": [
+        "cgroup",
         "cgroup_parent",
         "command",
+        "cpu_period",
+        "cpu_quota",
+        "cpu_rt_period",
+        "cpu_rt_runtime",
+        "cpu_shares",
         "cpus",
+        "cpuset",
         "entrypoint",
         "image",
         "mem_limit",
+        "mem_reservation",
+        "mem_swappiness",
+        "memswap_limit",
         "networks",
+        "oom_kill_disable",
+        "oom_score_adj",
         "pids_limit",
         "scale",
         "volumes"
@@ -794,6 +1711,100 @@
         "--networks",
         "-q",
         "--hash *"
+      ]
+    },
+    "service-links": {
+      "fields": [
+        "command",
+        "depends_on",
+        "entrypoint",
+        "external_links",
+        "extra_hosts",
+        "image",
+        "links",
+        "logging",
+        "networks",
+        "scale"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "service-logging": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "labels",
+        "logging",
+        "mem_limit",
+        "networks",
+        "storage_opt"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "service-metadata": {
+      "fields": [
+        "annotations",
+        "command",
+        "entrypoint",
+        "image",
+        "networks",
+        "ports"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "service-patterns": {
+      "fields": [
+        "command",
+        "depends_on",
+        "entrypoint",
+        "image",
+        "networks"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *",
+        "--format json web*",
+        "--format json web?",
+        "--format json web[1-2]",
+        "--format json web[^1]",
+        "--format json web[!1]",
+        "--format json w\\eb1",
+        "--format json *",
+        "--format json web1 web*",
+        "--format json web3 web*",
+        "--format json --no-normalize web*",
+        "--images web*",
+        "--hash web?,web1",
+        "--hash web[^2]"
       ]
     },
     "service-terminals": {
@@ -833,6 +1844,86 @@
         "--hash *"
       ]
     },
+    "shared-memory-defaults": {
+      "fields": [
+        "build",
+        "command",
+        "entrypoint",
+        "image",
+        "mem_limit",
+        "mem_reservation",
+        "memswap_limit",
+        "networks",
+        "shm_size",
+        "volumes"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "shared-mounts": {
+      "fields": [
+        "command",
+        "depends_on",
+        "entrypoint",
+        "image",
+        "networks",
+        "scale",
+        "volumes",
+        "volumes_from"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "typed-publications": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "networks",
+        "ports"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "typed-scalars": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "environment",
+        "image",
+        "networks"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
     "variables": {
       "fields": [
         "build",
@@ -854,6 +1945,63 @@
         "--hash * --no-path-resolution",
         "--format json --no-env-resolution",
         "--hash * --no-env-resolution"
+      ]
+    },
+    "volume-declarations": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "networks",
+        "volumes"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "volume-drivers": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "networks",
+        "volumes"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
+    "yaml-documents": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "environment",
+        "image",
+        "networks",
+        "user"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *",
+        "--format json --no-env-resolution",
+        "--format json app"
       ]
     },
     "yaml-scalars": {
@@ -883,21 +2031,97 @@
     "alias-undefined",
     "attach-invalid",
     "attach-numeric",
+    "bad-healthcheck-boolean",
+    "bad-healthcheck-retries",
     "bad-interpolation",
+    "bare-parenthesis",
+    "boolean-config-content",
+    "boolean-entrypoint",
+    "boolean-environment-list",
+    "boolean-group",
+    "boolean-hook-arg",
+    "boolean-hostname",
+    "boolean-interface-name",
+    "boolean-port-name",
+    "boolean-publication",
     "both-files",
     "both-networks",
+    "build-platform-mismatch",
     "build-ssh-bare-id",
     "build-ssh-scalar",
+    "cleaned-target-conflict",
     "config-hash-unknown-service",
     "config-no-interpolate-boolean",
+    "config-no-interpolate-build-cache",
+    "config-no-interpolate-build-host",
+    "config-no-interpolate-build-pull",
+    "config-no-interpolate-build-secret-gid",
+    "config-no-interpolate-build-unknown",
+    "config-no-interpolate-config-option",
+    "config-no-interpolate-configs-driver",
+    "config-no-interpolate-dependency-condition",
+    "config-no-interpolate-dependency-duplicate",
+    "config-no-interpolate-dependency-invalid",
+    "config-no-interpolate-dependency-restart",
+    "config-no-interpolate-fractional-memory",
+    "config-no-interpolate-health-field",
+    "config-no-interpolate-health-interval",
+    "config-no-interpolate-health-retries",
+    "config-no-interpolate-hook-command",
+    "config-no-interpolate-hook-list",
+    "config-no-interpolate-hook-missing-command",
     "config-no-interpolate-invalid-shape",
+    "config-no-interpolate-job-cpu",
+    "config-no-interpolate-mount-bind",
+    "config-no-interpolate-mount-image",
+    "config-no-interpolate-mount-tmpfs",
+    "config-no-interpolate-mount-unknown",
+    "config-no-interpolate-mount-volume",
+    "config-no-interpolate-networks-internal",
+    "config-no-interpolate-networks-labels",
+    "config-no-interpolate-port-fraction",
+    "config-no-interpolate-port-host-ip",
+    "config-no-interpolate-port-missing-target",
+    "config-no-interpolate-port-unknown",
+    "config-no-interpolate-port-zero",
+    "config-no-interpolate-secret-mode",
+    "config-no-interpolate-secrets-labels",
+    "config-no-interpolate-security-options",
     "config-no-interpolate-unknown-field",
+    "config-no-interpolate-volumes-driver_opts",
+    "config-no-interpolate-volumes-name",
     "config-no-normalize-undefined-default",
+    "conflicting-volume-name",
     "cycle",
+    "disabled-bad-test",
     "duplicate",
+    "duplicate-build-host",
+    "duplicate-build-stage",
+    "duplicate-secret-name",
+    "empty-bind-address",
+    "external-volume-driver",
+    "float-build-limit",
+    "fractional-memory-byte",
+    "fractional-publication",
+    "fractional-shm-byte",
+    "hook-quoted-gateway-priority",
+    "invalid-annotations",
+    "invalid-explicit-bool",
+    "invalid-explicit-int",
     "invalid-labels",
+    "invalid-log-option",
+    "invalid-long-bind",
+    "invalid-port-field",
     "invalid-provenance",
     "invalid-sbom",
+    "invalid-short-bind",
+    "invalid-short-protocol",
+    "invalid-storage-option",
+    "invalid-target-range",
+    "ipam-aux-number",
+    "ipam-options-number",
+    "ipam-subnet-number",
+    "link-local-scalar",
     "malformed",
     "malformed-env",
     "missing",
@@ -905,25 +2129,58 @@
     "missing-env",
     "missing-image-build",
     "missing-labels",
+    "network-driver-bool",
+    "numeric-build-host",
+    "numeric-build-tag",
+    "numeric-build-target",
+    "numeric-command-arg",
+    "numeric-cpuset",
+    "numeric-dns-search",
+    "numeric-env-path",
+    "numeric-external-name",
+    "numeric-grant-source",
+    "numeric-healthcheck-arg",
+    "numeric-hook-user",
+    "numeric-image-alias",
+    "numeric-init-image",
+    "numeric-label-list",
+    "numeric-network-alias",
+    "numeric-profile",
+    "numeric-string-init",
+    "numeric-tty",
     "numeric-user",
+    "numeric-volume-name",
+    "overflow-tmpfs-size",
     "profile-dependency",
     "profile-type",
+    "provider-nested-option",
+    "provider-required-type",
+    "quoted-healthcheck-fraction",
+    "quoted-network-priority",
+    "raw-key-space",
     "read-only",
+    "realtime-duration",
+    "realtime-overflow",
     "required-variable",
+    "restart-boolean",
     "secret-both",
     "secret-source",
+    "string-build-limit",
     "typo",
     "unclosed-quote",
+    "unclosed-substitution",
     "undeclared-default-peer",
     "undefined-secret",
     "undefined-volume",
     "unknown-build",
+    "unknown-env-format",
     "unknown-network",
+    "volume-driver-bool",
     "watch-action",
     "watch-extra",
     "watch-hook",
     "watch-path",
     "watch-target"
   ],
-  "suite_sha256": "1657da8078a25597323ab3892b9cbce98be73956a606f2121df1ef8220e3edc1"
+  "suite_sha256": "a93caff4d247c5199e0b0b0a7bc6f04b4b411cc8af3eee19b40ec6ba576f9c02"
 }

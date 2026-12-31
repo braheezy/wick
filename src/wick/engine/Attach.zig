@@ -8,6 +8,7 @@ const wire = @import("../transport/stream_wire.zig");
 const Attach = @This();
 
 mode: wire.Mode = .none,
+wake_input: bool = false,
 pending: []u8 = &.{},
 sent: usize = 0,
 size: ?u32 = null,
@@ -83,9 +84,14 @@ pub fn exchange(self: *Attach, server: *Server, transfer: *Transfer) !?usize {
     self.total +|= frame.size;
     if (frame.kind == 'P') self.retries +|= 1;
     const stopping = server.primary().stopping or server.detached.stop_fd >= 0;
+    const restarting = server.detached.control >= @import("../transport/protocol.zig").Lifecycle.restart;
     if (frame.kind == 'I') {
-        if (!self.mode.input()) return error.BadStreamFrame;
+        if (!self.mode.input() and !self.mode.held()) return error.BadStreamFrame;
+        // A late attachment borrows the held writer. Zero releases this
+        // subscription, without sending EOF to the service.
+        if (self.mode.held() and !server.detached.attach_stdin) return 0;
         if (stopping) return 0;
+        if (restarting) return null;
         const terminal = server.detached.tty;
         if (terminal and (!server.detached.attach_stdin or server.attached < 0)) return null;
         const n = readInput(server.attached, terminal, transfer) orelse {
@@ -100,7 +106,7 @@ pub fn exchange(self: *Attach, server: *Server, transfer: *Transfer) !?usize {
         self.total +|= n;
         return n;
     }
-    if (frame.kind == 'P') return self.retry(&server.attached, stopping);
+    if (frame.kind == 'P') return self.retry(&server.attached, stopping or restarting);
     if (self.pending.len != 0) return error.BadStreamFrame;
     const d = &server.detached;
     const data = transfer.packet[8..][0..frame.size];

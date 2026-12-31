@@ -263,16 +263,17 @@ fn capabilitySets(
     mode: IdentityMode,
     image_init: bool,
     requested: u32,
+    dropped: u32,
     storage: InitStorage,
 ) !CapabilitySets {
     const exec_override = mode != .inherit;
     if (!exec_override and !image_init and ids.uid == 0) return error.RootIdentity;
     const supported = @import("../container/capabilities.zig").supported;
-    if (requested & ~supported != 0) return error.InvalidCapabilities;
+    if (requested & (~supported | dropped) != 0) return error.InvalidCapabilities;
     if (mode == .privileged_override) std.debug.assert(requested == supported);
     const additions = if (mode == .override) 0 else requested;
     const mask = if (image_init and !exec_override and ids.uid == 0)
-        (try startupCaps(storage)) | additions
+        ((try startupCaps(storage)) & ~dropped) | additions
     else
         additions;
     return .{ .mask = mask, .ambient = if (ids.uid != 0) additions else 0 };
@@ -283,9 +284,10 @@ pub fn restrict(
     mode: IdentityMode,
     image_init: bool,
     requested: u32,
+    dropped: u32,
     storage: InitStorage,
 ) !void {
-    const sets = try capabilitySets(ids, mode, image_init, requested, storage);
+    const sets = try capabilitySets(ids, mode, image_init, requested, dropped, storage);
     const mask = sets.mask;
     const ambient = sets.ambient;
     // Linux 6.12.121 fs/file.c sysctl_nr_open defaults to 1 << 20.
@@ -311,7 +313,11 @@ pub fn restrict(
     // Wick's default unprivileged UID needs the explicit additions across
     // execve. Keep only those bits, never the image-init set, in ambient.
     if (ambient != 0 and linux.prctl(@backingInt(pr.SET_KEEPCAPS), 1, 0, 0, 0) != 0) return error.KeepCapabilities;
-    if (linux.setgroups(0, &.{}) != 0 or linux.setgid(ids.gid) != 0 or linux.setuid(ids.uid) != 0) {
+    // Linux 6.12.121 kernel/groups.c setgroups replaces inherited groups.
+    if (ids.supplementary.count > ids.supplementary.entries.len) return error.InvalidGroups;
+    const groups = ids.supplementary.entries[0..ids.supplementary.count];
+    for (groups) |gid| if (gid == 0 or gid == std.math.maxInt(u32)) return error.InvalidGroups;
+    if (linux.setgroups(groups.len, groups.ptr) != 0 or linux.setgid(ids.gid) != 0 or linux.setuid(ids.uid) != 0) {
         return error.DropPrivileges;
     }
     if (ambient != 0 and linux.prctl(@backingInt(pr.SET_KEEPCAPS), 0, 0, 0, 0) != 0) return error.KeepCapabilities;
@@ -451,17 +457,22 @@ test "privileged exec retains reviewed capabilities across identity overrides" {
     const root = @import("../container/identity.zig").Ids{ .uid = 0, .gid = 0 };
     const elevated_user = CapabilitySets{ .mask = supported, .ambient = supported };
     const elevated_root = CapabilitySets{ .mask = supported, .ambient = 0 };
+    const removed = @as(u32, 1) << linux.CAP.CHOWN;
+    const reduced = try capabilitySets(root, .inherit, true, 0, removed, .private);
+    try t.expectEqual(init_caps & ~removed, reduced.mask);
+    try t.expectError(error.InvalidCapabilities, capabilitySets(user, .inherit, false, supported, supported, .private));
     const no_caps = CapabilitySets{ .mask = 0, .ambient = 0 };
-    try t.expectEqual(elevated_user, try capabilitySets(user, .inherit, false, supported, .private));
-    try t.expectEqual(elevated_user, try capabilitySets(user, .privileged_override, false, supported, .private));
-    try t.expectEqual(elevated_root, try capabilitySets(root, .privileged_override, false, supported, .private));
-    try t.expectEqual(no_caps, try capabilitySets(user, .override, false, supported, .private));
-    try t.expectEqual(no_caps, try capabilitySets(root, .override, false, supported, .private));
+    try t.expectEqual(elevated_user, try capabilitySets(user, .inherit, false, supported, 0, .private));
+    try t.expectEqual(elevated_user, try capabilitySets(user, .privileged_override, false, supported, 0, .private));
+    try t.expectEqual(elevated_root, try capabilitySets(root, .privileged_override, false, supported, 0, .private));
+    try t.expectEqual(no_caps, try capabilitySets(user, .override, false, supported, 0, .private));
+    try t.expectEqual(no_caps, try capabilitySets(root, .override, false, supported, 0, .private));
     try t.expectError(error.InvalidCapabilities, capabilitySets(
         user,
         .privileged_override,
         false,
         supported | 1,
+        0,
         .private,
     ));
 }

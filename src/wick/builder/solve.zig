@@ -98,13 +98,12 @@ fn execute(s: *Solve, targets: V) !void {
         const contexts = try u.map(u.get(item, "contexts") orelse empty);
         for (contexts.values()) |v| if (std.mem.cutPrefix(u8, try u.str(v), "target:")) |dep| try u.put(s.a, &needed, dep, .null);
     }
-    if (s.check and needed.object.count() != 0) return error.UnsupportedLinkedBuildCheck;
     var failed = false;
     // The planner visits linked inputs first and rejects cycles before any solve.
     for (entries.keys(), entries.values(), 0..) |name, item, i| {
         const stage = try fmt(s.a, "{s}/{d}", .{ tmp, i });
         try u.cwd.createDir(io, stage, .default_dir);
-        const layout = if (needed.object.contains(name))
+        const layout = if (!s.check and needed.object.contains(name))
             try fmt(s.a, "{s}/layout", .{stage})
         else
             null;
@@ -144,6 +143,8 @@ fn targetLabel(name: Str) Str {
     return tail[i + 1 ..];
 }
 
+const remoteContext = @import("../buildkit/context.zig").remote;
+
 const Job = struct {
     s: *Solve,
     target: V,
@@ -159,13 +160,22 @@ const Job = struct {
         const context = u.field(j.target, "context") catch ".";
         var file = s.opts.file orelse (u.field(j.target, "dockerfile") catch "Dockerfile");
         const inline_text = u.get(j.target, "dockerfile-inline");
+        // BuildKit v0.26.2 frontend/dockerui/context.go and config.go.
+        // A remote Dockerfile is relative to the worker's source. Only
+        // explicitly supplied Dockerfile data needs a local session key.
+        const remote = remoteContext(context);
+        if (remote) {
+            try j.opt("context", context);
+            if (inline_text == null and !eq(u8, file, "-")) return j.opt("filename", file);
+            try j.opt("dockerfilekey", "dockerfile");
+        }
         if (inline_text != null or eq(u8, file, "-")) {
             file = try fmt(a, "{s}/Dockerfile", .{j.stage});
             try u.write(io, file, if (inline_text) |v| try u.str(v) else try u.read(a, io, "-", 1 << 20), false);
         } else if (!std.fs.path.isAbsolute(file) and s.opts.file == null) {
             file = try std.fs.path.join(a, &.{ context, file });
         }
-        try j.req.local("context", context);
+        if (!remote) try j.req.local("context", context);
         try j.req.local("dockerfile", std.fs.path.dirname(file) orelse ".");
         try j.opt("filename", std.fs.path.basename(file));
     }
@@ -173,13 +183,19 @@ const Job = struct {
         const a = j.s.a;
         var path = raw;
         if (std.mem.cutPrefix(u8, raw, "target:")) |dep| {
+            // BuildKit v0.26.2 frontend/subrequests/lint/lint.go ToResult
+            // returns diagnostics without a filesystem ref. The planner
+            // checks the linked Dockerfile separately. Bind its alias to
+            // llb.Scratch (frontend/dockerui/namedcontext.go) so FROM and
+            // COPY --from never fall through to an unrelated registry tag.
+            if (j.s.check) return j.opt(try fmt(a, "context:{s}", .{key}), "docker-image://scratch");
             const layout = try u.field(j.s.layouts, dep);
             const data = try u.read(a, j.s.worker.io, try fmt(a, "{s}/index.json", .{layout}), 1 << 20);
             const entries = try u.list(try u.parse(a, data), "manifests");
             if (entries.len == 0) return error.MissingManifest;
             try j.req.layout(key, layout);
             path = try fmt(a, "oci-layout://{s}@{s}", .{ key, try u.field(entries[0], "digest") });
-        } else if (!std.mem.startsWith(u8, raw, "docker-image://") and !std.mem.startsWith(u8, raw, "oci-layout://")) {
+        } else if (!remoteContext(raw) and !std.mem.startsWith(u8, raw, "docker-image://") and !std.mem.startsWith(u8, raw, "oci-layout://")) {
             try j.req.local(key, raw);
             path = try fmt(a, "local:{s}", .{key});
         }
@@ -190,7 +206,7 @@ const Job = struct {
         const opts = s.opts;
         const a = s.a;
         j.req.quiet = opts.quiet or eq(u8, opts.progress orelse "", "quiet");
-        if (opts.@"no-cache" or enabled(j.target, "no-cache")) try j.req.opt("no-cache", "");
+        try buildOptions(&j.req, a, j.target, opts.@"no-cache");
         if (opts.pull or enabled(j.target, "pull")) try j.opt("image-resolve-mode", "pull");
         try j.opt("platform", opts.platform orelse try joined(a, try u.list(j.target, "platforms")));
         try j.opt("target", opts.target orelse (u.field(j.target, "target") catch ""));
@@ -199,7 +215,13 @@ const Job = struct {
         try j.opt("cgroup-parent", opts.@"cgroup-parent" orelse "");
         for ([_]Str{ "build-arg", "label" }, [_]Str{ "args", "labels" }, [_][]const Str{ opts.@"build-arg".items, opts.label.items }) |flag, key, extra| {
             const fields = try u.map(u.get(j.target, key) orelse empty);
-            for (fields.keys(), fields.values()) |name, v| try j.opt(try fmt(a, "{s}:{s}", .{ flag, name }), if (v == .string) v.string else try u.json(a, v));
+            // BuildKit v0.26.2 frontend/dockerui/config.go reads these
+            // maps by key presence. An explicit empty build arg clears
+            // the Dockerfile default and an empty label still exists.
+            for (fields.keys(), fields.values()) |name, v| {
+                const text = if (v == .string) v.string else try u.json(a, v);
+                try j.req.opt(try fmt(a, "{s}:{s}", .{ flag, name }), text);
+            }
             for (extra) |pair| {
                 const value = if (u.key(pair).len == pair.len) try fmt(a, "{s}={s}", .{ pair, s.env.getPosix(pair) orelse return error.MissingEnvironment }) else pair;
                 const k = u.key(value);
@@ -245,6 +267,13 @@ const Job = struct {
         const opts = s.opts;
         try j.recipe();
         try j.frontend();
+        if (s.check) {
+            // Lint still loads the Dockerfile from its Git source.
+            const context = u.field(j.target, "context") catch ".";
+            if (@import("../buildkit/context.zig").ssh(context)) try j.sshProviders();
+            try j.req.enableLint();
+            return @import("../buildkit/control.zig").solve(&j.req, s.worker.endpoint, s.builder);
+        }
         inline for (std.enums.values(Provider)) |provider_kind| {
             const key = @tagName(provider_kind);
             const extra = @field(opts, key).items;
@@ -252,10 +281,6 @@ const Job = struct {
             for (extra) |v| try j.provider(provider_kind, v);
         }
         try j.sshProviders();
-        if (s.check) {
-            try j.req.enableLint();
-            return @import("../buildkit/control.zig").solve(&j.req, s.worker.endpoint, s.builder);
-        }
         const attested = try @import("attest.zig").apply(&j.req, try u.list(j.target, "attest"));
         const tar = try fmt(a, "{s}/image.tar", .{j.stage});
         const load = try j.outputs(tar, attested);
@@ -269,7 +294,10 @@ const Job = struct {
     fn sshProviders(j: *Job) !void {
         const values = try u.list(j.target, "ssh");
         const grants = try @import("../buildkit/ssh.zig").grants(j.s.a, values, j.s.opts.ssh.items);
-        for (grants) |grant| try j.req.ssh(grant);
+        for (grants) |grant| {
+            if (j.s.check and !eq(u8, grant.id, "default")) continue;
+            try j.req.ssh(grant);
+        }
     }
     const Provider = enum { secret, @"cache-from", @"cache-to" };
     fn provider(j: *Job, kind: Provider, value: Str) !void {
@@ -368,4 +396,69 @@ test "invalid build parent and unsupported Bake flag fail before worker startup"
         &.{ "--cgroup-parent=ci", "--print" },
         null,
     ));
+}
+
+// BuildKit v0.26.2 frontend/dockerui/config.go and attr.go. An empty
+// no-cache attribute disables all stages. An absent attribute allows reuse.
+fn buildOptions(req: *Request, a: A, target: V, no_cache: bool) !void {
+    const filters = try u.list(target, "no-cache-filter");
+    if (no_cache or enabled(target, "no-cache")) {
+        try req.opt("no-cache", "");
+    } else if (filters.len > 0) try req.opt("no-cache", try joined(a, filters));
+    if (u.get(target, "shm-size")) |size| try req.opt("shm-size", try u.str(size));
+    const limits = try u.list(target, "ulimits");
+    if (limits.len > 0) try req.opt("ulimit", try joined(a, limits));
+    if (u.get(target, "extra-hosts")) |hosts| {
+        const fields = try u.map(hosts);
+        var pairs: std.ArrayList(Str) = .empty;
+        for (fields.keys(), fields.values()) |key, v| {
+            // BuildKit v0.26.2 frontend/dockerui/attr.go parseExtraHosts
+            // expects one name=IP per CSV field, including repeated names.
+            var addresses = std.mem.splitScalar(u8, try u.str(v), ',');
+            while (addresses.next()) |address| {
+                if (pairs.items.len >= @import("../network/extra_hosts.zig").count_max) return error.TooManyExtraHosts;
+                const entry = try @import("../network/extra_hosts.zig").Entry.init(key, address);
+                if (eq(u8, entry.address, "host-gateway")) return error.UnsupportedBuildHost;
+                try pairs.append(a, try fmt(a, "{s}={s}", .{ key, entry.address }));
+            }
+        }
+        if (pairs.items.len > 0) try req.opt("add-hosts", try std.mem.join(a, ",", pairs.items));
+    }
+}
+
+test "Compose Bake settings reach the BuildKit frontend without dropping stage filters" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const target = try u.parse(a,
+        \\{"no-cache-filter":["test","runner"],"shm-size":"67108864",
+        \\ "extra-hosts":{"mirror":"127.0.0.1,::1"},"ulimits":["nofile=128:256","nproc=100"]}
+    );
+    var req = Request.init(a, t.io, .empty, null);
+    try buildOptions(&req, a, target, false);
+    try t.expectEqualStrings("test,runner", req.attrs.get("no-cache").?);
+    try t.expectEqualStrings("67108864", req.attrs.get("shm-size").?);
+    try t.expectEqualStrings("mirror=127.0.0.1,mirror=::1", req.attrs.get("add-hosts").?);
+    try t.expectEqualStrings("nofile=128:256,nproc=100", req.attrs.get("ulimit").?);
+    var uncached = Request.init(a, t.io, .empty, null);
+    try buildOptions(&uncached, a, target, true);
+    try t.expectEqualStrings("", uncached.attrs.get("no-cache").?);
+}
+
+test "BuildKit extra hosts reject malformed address lists before emitting frontend attributes" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    for ([_]Str{ "127.0.0.1,", "127.0.0.1,bad=::1", "127.0.0.1,host-gateway" }) |addresses| {
+        var hosts: std.json.ObjectMap = .empty;
+        try hosts.put(a, "mirror", .{ .string = addresses });
+        var target: std.json.ObjectMap = .empty;
+        try target.put(a, "extra-hosts", .{ .object = hosts });
+        var req = Request.init(a, t.io, .empty, null);
+        const expected = if (std.mem.endsWith(u8, addresses, "host-gateway")) error.UnsupportedBuildHost else error.InvalidHostAddress;
+        try t.expectError(expected, buildOptions(&req, a, .{ .object = target }, false));
+        try t.expect(!req.attrs.contains("add-hosts"));
+    }
 }

@@ -24,14 +24,18 @@ next: Snapshot = .{},
 writes: std.ArrayList(Str) = .empty,
 deletes: std.ArrayList(Str) = .empty,
 
-// Build-context patterns match from the context root. A later negation
-// in the rule itself may re-include a file excluded by .dockerignore.
+// Compose v5.8.1 getWatchRules combines independent ignore matchers.
+// A rule negation cannot undo a context exclusion.
 pub const Filter = struct {
     context: Patterns = .{},
     rule: Patterns = .{},
     prefix: Str = "",
+    dockerfile: Str = "",
+    binds: std.ArrayList(Str) = .empty,
 
     fn allowed(f: Filter, path: Str, dir: bool, single: bool) !bool {
+        if (ephemeral(std.fs.path.basename(path))) return false;
+        for (f.binds.items) |source| if (within(source, path)) return false;
         var buf: [2048]u8 = undefined;
         const relative = if (single)
             f.prefix
@@ -39,12 +43,60 @@ pub const Filter = struct {
             path
         else
             try std.fmt.bufPrint(&buf, "{s}/{s}", .{ f.prefix, path });
-        const excluded = !try f.context.allowed(relative, dir);
-        return f.rule.allowedFrom(path, dir, excluded);
+        if (!try f.context.allowed(relative, dir)) return false;
+        return f.rule.allowed(path, dir);
     }
 };
 
+// Docker Compose v5.8.1 pkg/watch/ephemeral.go. Filter components
+// before descending so a broad include cannot restore an IDE subtree.
+fn ephemeral(name: Str) bool {
+    for ([_]Str{ ".git", ".idea", "4913" }) |exact| if (u.eq(u8, name, exact)) return true;
+    for ([_]Str{ "___jb_old___", "___jb_tmp___", "~", "-go-tmp-umask" }) |suffix| {
+        if (std.mem.endsWith(u8, name, suffix)) return true;
+    }
+    if (std.mem.startsWith(u8, name, ".#")) return true;
+    if (name.len >= 2 and name[0] == '#' and name[name.len - 1] == '#') return true;
+    for ([_]Str{ ".swp", ".swx", ".swo", ".swn", ".kate-swp" }) |suffix| {
+        if (name.len > suffix.len and name[0] == '.' and std.mem.endsWith(u8, name, suffix)) return true;
+    }
+    return false;
+}
+
+pub fn within(root: Str, path: Str) bool {
+    const base = std.mem.trimEnd(u8, root, "/");
+    const rest = std.mem.cutPrefix(u8, path, base) orelse return false;
+    return rest.len == 0 or rest[0] == '/';
+}
+
+// Docker Compose v5.8.1 internal/devwatch/watch.go initialSync.
+// Keep these paths in the baseline so later edits remain observable.
+fn projectFile(path: Str, custom: Str) bool {
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |name| {
+        if (u.eq(u8, name, custom) or u.eq(u8, name, "Dockerfile")) return true;
+        inline for (.{ "compose", "docker-compose" }) |prefix| {
+            inline for (.{ ".yaml", ".yml", ".override.yaml", ".override.yml" }) |suffix| {
+                if (u.eq(u8, name, prefix ++ suffix)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+pub fn filterInitial(self: *Tree) void {
+    var count: usize = 0;
+    for (self.writes.items) |path| {
+        if (projectFile(path, self.filter.dockerfile)) continue;
+        self.writes.items[count] = path;
+        count += 1;
+    }
+    self.writes.shrinkRetainingCapacity(count);
+}
+
 const Stamp = struct {
+    directory: bool,
+    mode: u32,
     inode: Io.File.INode,
     size: u64,
     modified: i96,
@@ -63,9 +115,12 @@ const Snapshot = struct {
         const a = self.arena.allocator();
         try self.files.put(a, try a.dupe(u8, path), .{
             .inode = stat.inode,
-            .size = stat.size,
-            .modified = stat.mtime.nanoseconds,
-            .changed = stat.ctime.nanoseconds,
+            // Child edits change directory times even for ignored children.
+            .directory = stat.kind == .directory,
+            .mode = stat.permissions.toMode() & 0o777,
+            .size = if (stat.kind == .directory) 0 else stat.size,
+            .modified = if (stat.kind == .directory) 0 else stat.mtime.nanoseconds,
+            .changed = if (stat.kind == .directory) 0 else stat.ctime.nanoseconds,
         });
     }
 
@@ -82,7 +137,6 @@ const Snapshot = struct {
         while (try it.next(io)) |entry| {
             if (self.remaining == 0) return error.WatchTooLarge;
             self.remaining -= 1;
-            if (u.eq(u8, entry.name, ".git")) continue;
             var buf: [1024]u8 = undefined;
             const path = if (prefix.len == 0) entry.name else try std.fmt.bufPrint(
                 &buf,
@@ -97,6 +151,7 @@ const Snapshot = struct {
                         .follow_symlinks = false,
                     });
                     defer child.close(io);
+                    if (try filter.allowed(path, false, false)) try self.record(path, try child.stat(io));
                     try self.walk(io, child, filter, path, depth + 1);
                 },
                 .file => {
@@ -205,14 +260,43 @@ pub fn diff(self: *Tree, io: Io) !void {
     }
     var old = self.previous.files.keyIterator();
     while (old.next()) |key| {
-        if (!self.next.files.contains(key.*)) try self.deletes.append(a, key.*);
+        if (self.next.files.get(key.*)) |current| {
+            if (current.directory == self.previous.files.get(key.*).?.directory) continue;
+        }
+        try self.deletes.append(a, key.*);
     }
+    // Atomic file replacement changes the guest parent's mtime even when
+    // the host edited in place. Restore it only for included children.
+    const changed = self.writes.items.len;
+    for (0..changed) |i| try self.restoreParent(self.writes.items[i]);
+    for (self.deletes.items) |name| try self.restoreParent(name);
+    std.mem.sort(Str, self.deletes.items, {}, childrenFirst);
+    std.mem.sort(Str, self.writes.items, {}, childrenFirst);
+    var unique: usize = 0;
+    for (self.writes.items) |name| {
+        if (unique > 0 and u.eq(u8, name, self.writes.items[unique - 1])) continue;
+        self.writes.items[unique] = name;
+        unique += 1;
+    }
+    self.writes.shrinkRetainingCapacity(unique);
+}
+
+fn restoreParent(self: *Tree, name: Str) !void {
+    const parent = std.fs.path.dirname(name) orelse return;
+    const entry = self.next.files.getEntry(parent) orelse return;
+    if (entry.value_ptr.directory) try self.writes.append(self.next.arena.allocator(), entry.key_ptr.*);
+}
+
+// Every parent is a strict prefix. Apply restrictive modes after children.
+fn childrenFirst(_: void, lhs: Str, rhs: Str) bool {
+    return std.mem.order(u8, lhs, rhs) == .gt;
 }
 
 pub fn allFiles(self: *Tree) !void {
     self.writes.clearRetainingCapacity();
     var keys = self.next.files.keyIterator();
     while (keys.next()) |key| try self.writes.append(self.next.arena.allocator(), key.*);
+    std.mem.sort(Str, self.writes.items, {}, childrenFirst);
 }
 
 pub fn commit(self: *Tree) void {
@@ -223,6 +307,14 @@ pub fn commit(self: *Tree) void {
     self.deletes = .empty;
 }
 
+pub fn openRegular(self: *const Tree, io: Io, name: Str) !Io.File {
+    var buf: [1280]u8 = undefined;
+    const path = if (self.directory) try std.fmt.bufPrint(&buf, "{s}/{s}", .{ self.leaf, name }) else self.leaf;
+    const parent = try rootfs.walkParent(io, self.parent, path, false);
+    defer parent.close(io);
+    return parent.openFile(io, std.fs.path.basename(path), .{ .follow_symlinks = false, .allow_directory = false });
+}
+
 pub fn write(self: *const Tree, io: Io, writer: *std.tar.Writer, name: Str, target: Str) !void {
     var buf: [1280]u8 = undefined;
     const local = if (self.directory)
@@ -231,6 +323,18 @@ pub fn write(self: *const Tree, io: Io, writer: *std.tar.Writer, name: Str, targ
         self.leaf;
     const parent = try rootfs.walkParent(io, self.parent, local, false);
     defer parent.close(io);
+    const expected = self.next.files.get(name).?;
+    if (expected.directory) {
+        const dir = try parent.openDir(io, std.fs.path.basename(local), .{ .follow_symlinks = false });
+        defer dir.close(io);
+        // tar.Writer treats zero as the default mode. Include POSIX type
+        // bits so mode 000 survives the guest's 0777 mask.
+        const stat = try dir.stat(io);
+        return writer.writeDir(target, .{
+            .mode = 0o040000 | expected.mode,
+            .mtime = @intCast(@max(0, stat.mtime.toSeconds())),
+        });
+    }
     const file = try parent.openFile(io, std.fs.path.basename(local), .{
         .follow_symlinks = false,
         .allow_directory = false,
@@ -241,12 +345,12 @@ pub fn write(self: *const Tree, io: Io, writer: *std.tar.Writer, name: Str, targ
     var buffer: [8192]u8 = undefined;
     var reader = file.reader(io, &buffer);
     try writer.writeFileStream(target, stat.size, &reader.interface, .{
-        .mode = stat.permissions.toMode() & 0o777,
+        .mode = 0o100000 | @as(u32, stat.permissions.toMode() & 0o777),
         .mtime = @intCast(@max(0, stat.mtime.toSeconds())),
     });
 }
 
-test "ignore files are context relative and rule negations apply last" {
+test "ignore files are context relative and rule negations stay local" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const a = storage.allocator();
@@ -254,8 +358,25 @@ test "ignore files are context relative and rule negations apply last" {
     try f.context.add(a, "src/**/private*", true);
     try f.rule.add(a, "**/*.txt", false);
     try f.rule.add(a, "!nested/private-ok.txt", true);
+    try std.testing.expect(!try f.allowed("nested/private-ok.txt", false, false));
+    try f.context.add(a, "!src/nested/private-ok.txt", true);
     try std.testing.expect(try f.allowed("nested/private-ok.txt", false, false));
     try std.testing.expect(!try f.allowed("nested/private-other.txt", false, false));
     try std.testing.expect(!try f.allowed("public.bin", false, false));
     try std.testing.expect(try f.allowed("public.txt", false, false));
+}
+
+test "watch protects editor artifacts and bind subtrees but retains similar names" {
+    var f = Filter{};
+    defer f.binds.deinit(std.testing.allocator);
+    try f.binds.append(std.testing.allocator, "src/mounted");
+    for ([_]Str{ "4913", "src/.app.swo", "file~", ".#lock", "#edit#", "a___jb_tmp___", ".idea", ".git", "src/mounted/..local" }) |path| {
+        try std.testing.expect(!try f.allowed(path, false, false));
+    }
+    for ([_]Str{ ".swp", "file.swp", ".app.swf", "src/mounted2/file", "src/..local" }) |path| {
+        try std.testing.expect(try f.allowed(path, false, false));
+    }
+    try std.testing.expect(projectFile("lib/docker-compose.override.yaml", ""));
+    try std.testing.expect(projectFile("docs/Customfile", "Customfile"));
+    try std.testing.expect(!projectFile("src/compose.yaml.in", ""));
 }

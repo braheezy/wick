@@ -148,6 +148,10 @@ def exercise_build(binary, home):
                               timeout=10, capture_output=True, text=True)
 
     for root, tail in (((), ("--print",)), (("--dry-run",), ())):
+        # A temporary project directory can end in an underscore. Compose
+        # previews still show the derived name before real image validation.
+        preview = invoke("-p", "tmp_", *root, "build", *tail)
+        assert preview.returncode == 0 and "app" in preview.stdout, preview
         baseline = invoke(*root, "--parallel=1", "build", *tail)
         assert baseline.returncode == 0, baseline.stderr
         assert "app" in baseline.stdout and "extra" in baseline.stdout, baseline.stdout

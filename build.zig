@@ -498,6 +498,12 @@ pub fn build(b: *std.Build) void {
     agent.addOptions("diagnostics", diagnostics);
     agent.addImport("guest_abi", b.createModule(.{ .root_source_file = guest_headers.getOutput() }));
     init.root_module.addImport("agent", agent);
+    const guest_check = b.step("wick-guest-check", "Cross-compile Wick guest userspace with -Dwick=true");
+    if (wick) {
+        guest_check.dependOn(&init.step);
+    } else {
+        guest_check.dependOn(&b.addFail("Pass -Dwick=true to include the Wick guest agent").step);
+    }
     const archive = b.addExecutable(.{
         .name = "wisp-initramfs",
         .root_module = b.createModule(.{

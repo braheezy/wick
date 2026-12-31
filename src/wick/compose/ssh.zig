@@ -56,11 +56,9 @@ pub fn resolvedMapping(arena: A, directory: ?Str, value: Value, home: ?Str) !Val
     if (directory == null) return fields;
     for (fields.object.values()) |*source| {
         if (source.* == .null) continue;
-        if (!std.mem.startsWith(u8, source.string, "~/")) continue;
-        source.string = try std.fs.path.resolveAlloc(arena, &.{
-            home orelse return error.InvalidSsh,
-            source.string[2..],
-        });
+        if (!@import("paths.zig").homePath(source.string)) continue;
+        const base = @import("paths.zig").Base{ .directory = directory, .home = home };
+        source.string = try base.path(arena, source.string);
     }
     return fields;
 }
@@ -72,7 +70,7 @@ pub fn rebase(arena: A, directory: ?Str, value: Value) !Value {
         if (source.* == .null) continue;
         if (source.* != .string) return error.InvalidSsh;
         const path = source.string;
-        if (path.len == 0 or std.mem.startsWith(u8, path, "~/")) continue;
+        if (path.len == 0 or @import("paths.zig").homePath(path)) continue;
         source.string = try @import("paths.zig").resolve(arena, directory, path);
     }
     return fields;

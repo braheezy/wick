@@ -13,7 +13,7 @@ import tempfile
 import termios
 import time
 
-from compose_abort_on_exit_test import stop_reply
+from compose_abort_on_exit_test import die, stop_reply
 from progress_test import log_frame, respond, resize
 
 
@@ -160,14 +160,18 @@ def watching(binary, home, listener, flag):
                 conn, _ = request(listener, "POST", f"/v1.52/containers/{IDENTITY}/start")
                 reply(conn, "204 No Content")
                 reply_snapshot(listener)
-                read_until(master, b"w Disable Watch")
-                os.write(master, b"w")
-                read_until(master, b"Watch disabled")
-                os.write(master, b"w")
-                reply_snapshot(listener)
-                read_until(master, b"w Disable Watch")
-                os.write(master, b"d")
-                assert proc.wait(timeout=8) == 0
+                with respond(listener, f"/containers/{IDENTITY}/logs?".encode()) as logs:
+                    logs.sendall(log_frame(1, b"watch-started\n"))
+                    assert b"w Disable Watch" in read_until(master, b"watch-started")
+                    os.write(master, b"w")
+                    read_until(master, b"Watch disabled")
+                    logs.sendall(log_frame(1, b"watch-paused\n"))
+                    read_until(master, b"watch-paused")
+                    os.write(master, b"w")
+                    reply_snapshot(listener)
+                    read_until(master, b"w Disable Watch")
+                    os.write(master, b"d")
+                    assert proc.wait(timeout=8) == 0
                 assert termios.tcgetattr(slave) == original
                 assert not select.select([listener], [], [], 0.15)[0]
             except Exception:
@@ -181,6 +185,67 @@ def watching(binary, home, listener, flag):
     finally:
         os.close(master)
         os.close(slave)
+
+
+def redirected_watch(binary, home, listener, hidden):
+    env = dict(HOME=str(home), PATH=os.environ["PATH"], DOCKER_HOST=f"unix://{home}/sock")
+    flags = ["--no-attach", "web", "--exit-code-from", "web"] if hidden else ["--attach", "web", "--no-recreate"]
+    command = [binary, "compose", "-p", "demo", "up", "--watch", "--menu=false", *flags]
+    with subprocess.Popen(command, cwd=home, env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+        try:
+            if not hidden:
+                reply_snapshot(listener)
+            else:
+                with respond(listener, b"/wick/compose/v1?images=") as conn:
+                    conn.sendall(json.dumps(dict(snapshot(), containers=[])).encode())
+                conn, _ = request(listener, "POST", "/v1.52/containers/create?name=demo-web-1")
+                reply(conn, "201 Created", json.dumps({"Id": IDENTITY}).encode())
+                conn, _ = request(listener, "POST", f"/v1.52/containers/{IDENTITY}/start")
+                reply(conn, "204 No Content")
+            reply_snapshot(listener)
+            with respond(listener, f"/containers/{IDENTITY}/logs?".encode()) as logs:
+                logs.sendall(log_frame(1, b"watch-output\n"))
+                if hidden:
+                    with respond(listener, b"/events?") as events:
+                        events.sendall(die(IDENTITY, 7))
+                        stop_reply(listener, IDENTITY, "304 Not Modified")
+                else:
+                    read_until(proc.stdout.fileno(), b"watch-output")
+                    (home / "watched.txt").write_text("redirected change\n")
+                    reply_snapshot(listener)
+                    restart_reply(listener)
+                    read_until(proc.stdout.fileno(), b"restart web")
+                    proc.send_signal(signal.SIGINT)
+                    stop_reply(listener, IDENTITY, "204 No Content")
+            output, _ = proc.communicate(timeout=8)
+            assert proc.returncode == (7 if hidden else 0), output
+            assert b"watch-output" not in output and MENU not in output, output
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
+def standalone_watch(binary, home, listener):
+    env = dict(HOME=str(home), PATH=os.environ["PATH"], DOCKER_HOST=f"unix://{home}/sock")
+    command = [binary, "compose", "-p", "demo", "watch", "--no-up"]
+    with subprocess.Popen(command, cwd=home, env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+        try:
+            reply_snapshot(listener)
+            read_until(proc.stdout.fileno(), b"Watch enabled")
+            (home / "watched.txt").write_text("standalone change\n")
+            reply_snapshot(listener)
+            restart_reply(listener)
+            read_until(proc.stdout.fileno(), b"restart web")
+            proc.send_signal(signal.SIGTERM)
+            assert proc.wait(timeout=8) == 0
+            assert not select.select([listener], [], [], 0.15)[0]
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
 
 
 def noninteractive_modes(binary, home, listener):
@@ -251,6 +316,9 @@ def exercise(binary, home):
         noninteractive_modes(binary, home, listener)
         for flag in ("--watch", "-w"):
             watching(binary, home, listener, flag)
+        for hidden in (False, True):
+            redirected_watch(binary, home, listener, hidden)
+        standalone_watch(binary, home, listener)
         (home / ".env").write_text("COMPOSE_MENU=false\n")
         attached(binary, home, listener, [], {}, False, "eof")
         # A redirected invocation must never consume stdin or print menu text.

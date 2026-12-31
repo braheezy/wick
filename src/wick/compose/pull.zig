@@ -10,6 +10,7 @@ const eq = std.mem.eql;
 const Policy = enum { always, missing };
 
 pub const Options = struct {
+    push: ?@import("push.zig").Options = null,
     preview: bool = false,
     quiet: bool = false,
     progress_mode: ?[]const u8 = null,
@@ -23,6 +24,7 @@ pub const Options = struct {
     pub fn parse(self: *Options, arena: Allocator, args: []const [:0]const u8, selection: *Selection, diagnostic: ?*@import("../compat/Diagnostic.zig")) !void {
         selection.mode = .pull;
         selection.dependencies = false;
+        if (self.push) |*push| return push.parse(arena, args, selection, diagnostic, &self.dry, &self.quiet);
         var scanner = @import("../compat/parser.zig").Compose.init(.pull, args).reportTo(diagnostic);
         while (try scanner.next()) |token| {
             const flag = token.id orelse {
@@ -30,17 +32,14 @@ pub const Options = struct {
                 continue;
             };
             switch (flag) {
-                .preview => self.preview = true,
-                .progress => {
-                    if (self.progress_mode != null) return error.Usage;
-                    self.progress_mode = token.value;
-                },
-                .@"include-deps" => selection.dependencies = true,
-                .@"ignore-buildable" => self.skip_build = true,
+                .preview => self.preview = eq(u8, token.value, "true"),
+                .progress => self.progress_mode = token.value,
+                .@"include-deps" => selection.dependencies = eq(u8, token.value, "true"),
+                .@"ignore-buildable" => self.skip_build = eq(u8, token.value, "true"),
                 .@"no-parallel" => self.legacy_no_parallel = true,
                 .parallel => self.legacy_parallel = true,
-                .@"ignore-pull-failures" => self.ignore_errors = true,
-                .@"dry-run" => self.dry = true,
+                .@"ignore-pull-failures" => self.ignore_errors = eq(u8, token.value, "true"),
+                .@"dry-run" => self.dry = eq(u8, token.value, "true"),
                 .quiet => self.quiet = eq(u8, token.value, "true"),
                 .policy => self.policy = std.meta.stringToEnum(Policy, token.value) orelse return error.Usage,
                 else => return error.NotYetSupported,
@@ -68,7 +67,9 @@ pub const Options = struct {
             if (self.policy == null and policy != null and
                 (eq(u8, policy.?.string, "never") or eq(u8, policy.?.string, "build"))) continue;
             const ref = try Ref.parseName(image.string);
-            const effective = self.policy orelse if (policy != null and !eq(u8, policy.?.string, "always"))
+            // Compose v5.8.1 pkg/compose/pull.go shouldPullImage treats
+            // explicit pulls as due even inside a timed refresh window.
+            const effective = self.policy orelse if (policy != null and eq(u8, policy.?.string, "missing"))
                 Policy.missing
             else
                 Policy.always;
@@ -80,6 +81,7 @@ pub const Options = struct {
     }
 
     pub fn run(self: Options, arena: Allocator, services: std.json.ObjectMap, env: std.process.Environ, width: u8, out: *std.Io.Writer) !void {
+        if (self.push) |push| return push.run(arena, services, env, out, self.dry, self.quiet);
         const targets = try self.images(arena, services);
         if (targets.count() == 0) return;
         if (self.dry) {
@@ -111,3 +113,21 @@ pub const Options = struct {
         try pulls.run(engine, jobs[0..count], width, self.ignore_errors);
     }
 };
+
+test "explicit pulls bypass service refresh windows unless policy missing overrides them" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const project = try @import("model.zig").normalize(arena,
+        \\services:
+        \\  app: {image: alpine:3, pull_policy: every_2d}
+        \\  db: {image: busybox:1, pull_policy: if_not_present}
+    , .{ .fallback = "demo" });
+    const services = project.object.get("services").?.object;
+    const normal = try (Options{}).images(arena, services);
+    try t.expect(!normal.get("alpine:3").?.bool);
+    try t.expect(normal.get("busybox:1").?.bool);
+    const forced = try (Options{ .policy = .missing }).images(arena, services);
+    try t.expect(forced.get("alpine:3").?.bool);
+}

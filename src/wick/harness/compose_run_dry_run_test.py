@@ -75,15 +75,81 @@ def exercise(wick, root, listener):
                    containers=running) == ["keep db", "create app", "start app"]
 
     exercise_orphans(wick, root, listener)
+    exercise_patterns(wick, root, listener)
+    exercise_profiles(wick, root, listener)
 
     env = dict(HOME=str(root), DOCKER_HOST=f"unix://{root}/sock")
     for args in (["run", "--dry-run=invalid", "app"], ["run", "--dry-run"],
-                 ["--dry-run", "run", "--dry-run=false", "app"],
-                 ["run", "app", "--dry-run"], ["run", "--dry-run", "unknown"]):
+                 ["run", "--rm=invalid", "app"], ["run", "--dry-run", "unknown"]):
         result = subprocess.run([wick, "compose", *args], cwd=root, env=env,
                                 capture_output=True, timeout=5)
         assert result.returncode == 1 and not result.stdout, (args, result)
         assert not select.select([listener], [], [], 0)[0], args
+
+
+def exercise_profiles(wick, root, listener):
+    env = dict(HOME=str(root), DOCKER_HOST=f"unix://{root}/sock")
+    file = root / "profiles.yaml"
+    prefix = ["-f", file.name]
+    file.write_text("""services:
+  web: {image: alpine, profiles: [dev, data], depends_on: [db]}
+  db: {image: busybox, profiles: [data]}
+  tool: {image: busybox}
+""")
+    # An exact inactive target enables both profiles. Removing startup
+    # dependencies must not add the db image to the Engine request.
+    for command in (["up", "--dry-run", "-d"], ["run", "--dry-run"]):
+        assert preview(wick, root, listener, [*prefix, *command, "web"], ["alpine", "busybox"],
+                       cached=True) == ["create db", "start db", "create web", "start web"]
+        assert preview(wick, root, listener, [*prefix, *command, "--no-deps", "web"], ["alpine"],
+                       cached=True) == ["create web", "start web"]
+
+    def reject(*args):
+        result = subprocess.run([wick, "compose", "-p", "demo", *prefix, *args],
+                                cwd=root, env=env, capture_output=True, timeout=4)
+        assert result.returncode == 1 and not result.stdout, result
+        assert not select.select([listener], [], [], 0)[0], result
+
+    # The dev profile already enables web. Naming web cannot implicitly
+    # enable data and selecting tool cannot hide web's broken dependency.
+    commands = (["up", "--dry-run", "--no-deps", "web"], ["create", "--dry-run", "web"],
+                ["run", "--dry-run", "--no-deps", "web"], ["build", "--print", "web"],
+                ["pull", "--dry-run", "web"], ["plan", "--offline", "web"])
+    for args in (*commands, ["start", "web"], ["restart", "web"], ["up", "--dry-run", "tool"]):
+        reject("--profile", "dev", *args)
+    file.write_text(file.read_text().replace("[dev, data]", "[dev]"))
+    for args in commands:
+        reject(*args)
+    file.write_text(file.read_text().replace("depends_on: [db]",
+                    "depends_on: {db: {condition: service_started, required: false}}"))
+    assert preview(wick, root, listener, [*prefix, "run", "--dry-run", "web"], ["alpine"],
+                   cached=True) == ["create web", "start web"]
+
+
+def exercise_patterns(wick, root, listener):
+    env = dict(HOME=str(root), DOCKER_HOST=f"unix://{root}/sock")
+
+    def offline(*args):
+        return subprocess.check_output([wick, "compose", "-p", "demo", *args], cwd=root, env=env, timeout=5)
+
+    built = json.loads(offline("build", "--print", "b*"))
+    assert list(built["target"]) == ["builder"], built
+    assert offline("pull", "--dry-run", "d?") == b"Would pull busybox\n"
+    (root / "publish.yaml").write_text("""services:
+  app: {image: example/app:test, build: .}
+  app-dev: {image: example/dev:test, build: ., profiles: [dev]}
+  utility: {image: example/utility:test, build: .}
+""")
+    assert offline("-f", "publish.yaml", "push", "--dry-run", "app*") == b"Would push example/app:test\n"
+    assert offline("plan", "--offline", "d?").splitlines() == [b"pull db", b"create db", b"start db"]
+    graph = offline("alpha", "viz", "a[p]p")
+    assert b'"app"' in graph and b'"db"' in graph and b'"builder"' not in graph
+    assert preview(wick, root, listener, ["create", "--dry-run", "d*"], ["busybox"], cached=True) == ["create db"]
+    assert preview(wick, root, listener, ["up", "--dry-run", "-d", "--scale=app=1", "a*", "app"],
+                   ["alpine", "busybox"], cached=True) == ["create db", "start db", "create app", "start app"]
+    for args in (["run", "--dry-run", "a*"], ["create", "--dry-run", "db", "bad*"]):
+        result = subprocess.run([wick, "compose", *args], cwd=root, env=env, capture_output=True, timeout=5)
+        assert result.returncode and not select.select([listener], [], [], 0)[0], result
 
 
 def exercise_orphans(wick, root, listener):
@@ -138,12 +204,11 @@ def exercise_orphans(wick, root, listener):
         assert [f"{step['action']} {step['service']}" for step in steps] == expected + launch
 
     down = ["down", "--dry-run"]
-    check([*down, "--remove-orphans", "app"],
-          cleanup[:-1] + ["stop run-live", "remove run-live", cleanup[-1],
-                          "stop run-0123456789abcdef", "remove run-0123456789abcdef"], images=())
+    teardown = ["stop run-live", "remove run-live", "remove run-done", *cleanup[:-1],
+                "stop run-0123456789abcdef", "remove run-0123456789abcdef"]
+    check([*down, "--remove-orphans", "app"], teardown, images=())
     check([*down, "--remove-orphans=false", "app"], [], images=())
-    check([*down, "app"], cleanup[:-1] + ["stop run-live", "remove run-live", cleanup[-1],
-                          "stop run-0123456789abcdef", "remove run-0123456789abcdef"], images=(),
+    check([*down, "app"], teardown, images=(),
           extra_env={"COMPOSE_REMOVE_ORPHANS": "1", "COMPOSE_IGNORE_ORPHANS": "true"})
 
     for args in ([*run, "--remove-orphans", "app"],

@@ -467,8 +467,9 @@ Interactive TTY attachments consume the sequence locally, restore the
 terminal and report `read escape sequence` with status 1, matching Docker
 CLI 29.10.2, without waiting for the container to exit.
 A managed TTY with open stdin remains available for another attachment.
-Running pipe containers support live output subscriptions. Reopening live
-pipe stdin remains unsupported; use --no-stdin for an open pipe. Docker CLI clients send
+Running pipe containers support live output subscriptions. A detached
+container started with open stdin also accepts live input. Closing a late
+attachment leaves its pipe available for another client. Docker CLI clients send
 `detachKeys` on ContainerAttach and filter their terminal input locally.
 Direct Engine API clients must likewise perform escape detection locally.
 

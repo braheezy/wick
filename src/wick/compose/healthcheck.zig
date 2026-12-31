@@ -7,66 +7,27 @@ const Value = std.json.Value;
 const Str = []const u8;
 const Allocator = std.mem.Allocator;
 
-fn number(raw: Str) !u64 {
+fn number(text: Str) !i64 {
+    const raw = std.mem.cutPrefix(u8, text, "+") orelse text;
     for (raw) |c| if (!std.ascii.isDigit(c)) return error.InvalidHealthNumber;
-    return std.fmt.parseInt(u32, raw, 10) catch error.InvalidHealthNumber;
+    return std.fmt.parseInt(i64, raw, 10) catch error.InvalidHealthNumber;
 }
 
-fn duration(raw: Str) !u64 {
-    var rest = raw;
-    var total: u64 = 0;
-    for (0..4) |_| {
-        const end = std.mem.findNone(u8, rest, "0123456789") orelse
-            return error.InvalidHealthDuration;
-        const whole = try number(rest[0..end]);
-        rest = rest[end..];
-        if (rest[0] == '.') {
-            const digits = std.mem.findScalar(u8, rest, 's') orelse
-                return error.InvalidHealthDuration;
-            if (digits < 2 or digits > 4) return error.InvalidHealthDuration;
-            total += (try number(rest[1..digits])) * @as(u64, switch (digits) {
-                2 => 100,
-                3 => 10,
-                else => 1,
-            });
-            rest = rest[digits..];
-        }
-        const unit: u64 = if (std.mem.startsWith(u8, rest, "ms")) blk: {
-            rest = rest[1..];
-            break :blk 1;
-        } else switch (rest[0]) {
-            's' => 1000,
-            'm' => 60000,
-            'h' => 3600000,
-            else => return error.InvalidHealthDuration,
-        };
-        total += whole * unit;
-        if (total > health.max_ms) return error.InvalidHealthDuration;
-        rest = rest[1..];
-        if (rest.len == 0) return total;
+const duration = @import("duration.zig");
+
+fn launchTime(ns: i64) !u64 {
+    if (ns < 0 or ns > health.max_ms * std.time.ns_per_ms) return error.InvalidHealthDuration;
+    if (ns != 0 and ns < std.time.ns_per_ms) return error.InvalidHealthDuration;
+    return @intCast(ns);
+}
+
+pub fn normalize(arena: Allocator, value: *Value, check_consistency: bool, config_only: bool) !void {
+    if (value.* != .object) return error.InvalidHealthcheck;
+    var index = value.object.count();
+    while (index != 0) {
+        index -= 1;
+        if (std.mem.startsWith(u8, value.object.keys()[index], "x-")) value.object.orderedRemoveAt(index);
     }
-    return error.InvalidHealthDuration;
-}
-
-fn format(arena: Allocator, value: u64) !Str {
-    if (value == 0) return "0s";
-    if (value < 1000) return std.fmt.allocPrint(arena, "{d}ms", .{value});
-    var buf: [32]u8 = undefined;
-    var out = std.Io.Writer.fixed(&buf);
-    if (value >= 3600000) try out.print("{d}h", .{value / 3600000});
-    if (value >= 60000) try out.print("{d}m", .{value / 60000 % 60});
-    try out.print("{d}", .{value / 1000 % 60});
-    if (value % 1000 != 0) {
-        var digits: [3]u8 = undefined;
-        const frac = try std.fmt.bufPrint(&digits, "{d:0>3}", .{value % 1000});
-        try out.print(".{s}", .{std.mem.trimEnd(u8, frac, "0")});
-    }
-    try out.writeByte('s');
-    return arena.dupe(u8, out.buffered());
-}
-
-pub fn normalize(arena: Allocator, value: Value, check_consistency: bool) !void {
-    if (value != .object) return error.InvalidHealthcheck;
     for (value.object.keys(), value.object.values()) |key, *field| {
         const option = std.meta.stringToEnum(Field, key) orelse
             return error.UnknownHealthField;
@@ -78,8 +39,6 @@ pub fn normalize(arena: Allocator, value: Value, check_consistency: bool) !void 
                 field.* = .{ .array = list };
             }
             if (field.* != .array) return error.InvalidHealthTest;
-            const n = field.array.items.len;
-            if (n == 0 or n > 33) return error.InvalidHealthTest;
             for (field.array.items) |arg| if (arg != .string) return error.InvalidHealthTest;
             continue;
         }
@@ -88,52 +47,56 @@ pub fn normalize(arena: Allocator, value: Value, check_consistency: bool) !void 
         switch (option) {
             .@"test" => unreachable,
             .disable => {
-                const yes = std.ascii.eqlIgnoreCase(raw, "true");
-                if (!yes and !std.ascii.eqlIgnoreCase(raw, "false"))
-                    return error.InvalidHealthcheck;
-                field.* = .{ .bool = yes };
+                const disabled = @import("yaml_scalar.zig").boolean(field.*) orelse return error.InvalidHealthcheck;
+                field.* = .{ .bool = disabled };
             },
             .retries => {
                 const n = try number(raw);
-                if (n == 0 or n > std.math.maxInt(u16)) return error.InvalidHealthNumber;
-                field.* = .{ .integer = @intCast(n) };
+                if (!config_only and n > std.math.maxInt(u16)) return error.InvalidHealthNumber;
+                field.* = .{ .integer = n };
             },
             .interval, .timeout, .start_period, .start_interval => {
-                const n = try duration(raw);
-                if (n == 0 and option != .start_period) return error.InvalidHealthDuration;
-                field.* = .{ .string = try format(arena, n) };
+                const ns = duration.parse(raw) catch return error.InvalidHealthDuration;
+                if (!config_only) _ = try launchTime(ns);
+                field.* = .{ .string = try duration.format(arena, ns) };
             },
         }
     }
-    const cfg = try config(arena, value.object);
-    if (!check_consistency) {
-        if (cfg.Test) |args| {
-            const first = args[0];
+    if (value.object.get("disable")) |disabled| {
+        if (!disabled.bool) _ = value.object.orderedRemove("disable");
+    }
+    // compose-go v2.17.0 loader/validate.go checkServiceHealthCheck
+    // validates the keyword. The engine validates the runnable command.
+    if (value.object.get("test")) |cmd| {
+        const args = cmd.array.items;
+        if (args.len == 0) {
+            _ = value.object.orderedRemove("test");
+        } else if (check_consistency) {
+            const first = args[0].string;
             if (!std.mem.eql(u8, first, "CMD") and !std.mem.eql(u8, first, "CMD-SHELL") and
-                !std.mem.eql(u8, first, "NONE")) return;
+                !std.mem.eql(u8, first, "NONE")) return error.InvalidHealthTest;
         }
     }
-    _ = try health.Config.resolve(null, cfg);
+    if (!config_only) _ = try health.Config.resolve(null, try config(arena, value.object));
 }
 
+// Compose v5.8.1 pkg/compose/convert.go ToMobyHealthCheck.
 pub fn config(arena: Allocator, map: std.json.ObjectMap) !health.Config {
     var cfg = health.Config{};
+    if (map.contains("start_interval") and !map.contains("start_period")) return error.HealthStartIntervalRequiresStartPeriod;
     if (map.get("disable")) |flag| {
-        if (flag.bool) {
-            if (map.contains("test")) return error.InvalidHealthTest;
-            return .{ .Test = &.{"NONE"} };
-        }
+        if (flag.bool) cfg.Test = &.{"NONE"};
     }
-    if (map.get("test")) |cmd| {
+    if (cfg.Test == null) if (map.get("test")) |cmd| {
         const args = try arena.alloc(Str, cmd.array.items.len);
         for (args, cmd.array.items) |*arg, item| arg.* = item.string;
         cfg.Test = args;
-    }
-    if (map.get("retries")) |v| cfg.Retries = @intCast(v.integer);
+    };
+    if (map.get("retries")) |v| cfg.Retries = std.math.cast(u16, v.integer) orelse return error.InvalidHealthNumber;
     const fields = .{ "interval", "timeout", "start_period", "start_interval" };
     const names = .{ "Interval", "Timeout", "StartPeriod", "StartInterval" };
     inline for (fields, names) |key, name| {
-        if (map.get(key)) |v| @field(cfg, name) = try duration(v.string) * std.time.ns_per_ms;
+        if (map.get(key)) |v| @field(cfg, name) = try launchTime(try duration.parse(v.string));
     }
     return cfg;
 }

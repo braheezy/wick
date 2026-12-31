@@ -35,9 +35,14 @@ pub const Overrides = struct {
     values: Map = .empty,
 
     pub fn add(self: *Overrides, arena: std.mem.Allocator, arg: Str) !void {
+        if (self.values.contains(std.mem.sliceTo(arg, '='))) return error.Usage;
+        try self.set(arena, arg);
+    }
+
+    pub fn set(self: *Overrides, arena: std.mem.Allocator, arg: Str) !void {
         const split = std.mem.findScalar(u8, arg, '=') orelse return error.Usage;
         const name = arg[0..split];
-        if (name.len == 0 or self.values.contains(name)) return error.Usage;
+        if (name.len == 0) return error.Usage;
         try self.values.put(arena, name, .{ .integer = try parse(arg[split + 1 ..]) });
     }
 

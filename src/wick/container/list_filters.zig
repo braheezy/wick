@@ -168,7 +168,8 @@ fn ancestor(slot: *const Server, value: Str) bool {
 }
 
 // Common Docker name selectors without a backtracking regex engine.
-fn pattern(raw: Str, text: Str, name: bool) bool {
+pub fn pattern(raw: Str, text: Str, name: bool) bool {
+    if (raw.len == 0) return true;
     const start = raw[0] == '^';
     var rest = if (start) raw[1..] else raw;
     if (name) rest = std.mem.cutPrefix(u8, rest, "/") orelse rest;

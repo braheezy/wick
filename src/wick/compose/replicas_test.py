@@ -99,7 +99,6 @@ def exercise(args, root):
         assert len({a[0] for a in answers}) == 3, answers
 
         for scale, error in (("api=5", "InsufficientServiceSlots"),
-                             ("api=0", "DependencyScaledToZero"),
                              ("missing=1", "UnknownService")):
             assert error in compose("up", "-d", "--scale", scale, fail=True)
         assert ids(3) == initial
@@ -126,6 +125,9 @@ def exercise(args, root):
         assert len(lookup()) == 3
         compose("up", "-d", "-t", "0", "--scale=api=2")
         assert ids(2) == repaired[:2] and len(lookup()) == 2
+        assert inspect(reader)["Id"] == peer
+        # A zero-scale provider has no health barrier. Keep its consumer.
+        compose("up", "-d", "-t", "0", "--scale", "api=0")
         assert inspect(reader)["Id"] == peer
         compose("up", "-d", "-t", "0", "--scale", "api=0", "--scale", "reader=0")
         assert len(compose("ps").splitlines()) == 1

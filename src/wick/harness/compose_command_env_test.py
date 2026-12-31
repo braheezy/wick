@@ -37,6 +37,7 @@ WICK_HIDDEN=$WICK_UNREQUESTED_FILE
 WICK_HIDDEN_HOST=$WICK_UNREQUESTED
 WICK_LITERAL='literal $WICK_SHELL'
 WICK_QUOTED="two words"
+WICK_INDEX[0]="\\0123-$WICK_CHOICE"
 """)
     Path(home, "second.env").write_text("WICK_FILE_ONLY=two\nWICK_SECOND=$WICK_FILE_ONLY\n")
     Path(home, "override.env").write_text("WICK_PROJECT_ONLY=override\n")
@@ -76,6 +77,8 @@ WICK_QUOTED="two words"
             test "$WICK_LITERAL" = 'literal $WICK_SHELL'
             test "$WICK_QUOTED" = 'two words'
             ''')
+        assert run(*one_off, "--env-from-file", "first.env", "-e", "WICK_CHOICE=explicit",
+                   "app", "printenv", "WICK_INDEX[0]") == "S-explicit"
         assert not run("ps", "-aq")
         run(*stack, "up", "-d")
         original = run(*stack, "ps", "-q", "app")

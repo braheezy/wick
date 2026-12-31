@@ -14,6 +14,11 @@ const Str = []const u8;
 const eql = std.mem.eql;
 const prefix = "com.docker.compose.";
 
+internal: bool = false,
+attachable: bool = false,
+lane: u3 = 0,
+reservations: ipv4.Reservations = .{},
+auxiliary: @import("Auxiliary.zig").View = .{},
 subnet: ?ipv4.Pool = null,
 created_ns: i96 = 0,
 id: [64]u8 = undefined,
@@ -21,6 +26,7 @@ network: [wire.network_max]u8 = undefined,
 length: usize = 0,
 project: [63]u8 = undefined,
 project_len: usize = 0,
+binding_default: ?@import("publish.zig").Address = null,
 metadata: [labels.bytes_max]u8 = undefined,
 metadata_len: usize = 0,
 
@@ -71,7 +77,7 @@ fn emptyOptions(value: ?std.json.Value) bool {
 fn configure(request: Create, nonce: [32]u8) !Bridge {
     if ((request.Driver.len != 0 and !eql(u8, request.Driver, "bridge")) or
         (request.Scope.len != 0 and !eql(u8, request.Scope, "local")) or
-        request.Internal or request.Attachable or request.Ingress or
+        request.Internal or request.Ingress or
         request.ConfigOnly or request.ConfigFrom != null or !emptyOptions(request.Options) or
         (request.EnableIPv6 orelse false) or !(request.EnableIPv4 orelse true))
         return error.UnsupportedNetwork;
@@ -103,7 +109,7 @@ fn configure(request: Create, nonce: [32]u8) !Bridge {
         try labels.validate(map);
     } else if (project.len > 63 or (try label(map, prefix ++ "network")).len == 0)
         return error.UnsupportedNetwork;
-    var result = Bridge{ .subnet = subnet, .id = std.fmt.bytesToHex(nonce, .lower) };
+    var result = Bridge{ .attachable = request.Attachable, .subnet = subnet, .id = std.fmt.bytesToHex(nonce, .lower) };
     var out = std.Io.Writer.fixed(&result.metadata);
     try std.json.Stringify.value(std.json.Value{ .object = map }, .{}, &out);
     result.metadata_len = out.buffered().len;
@@ -168,7 +174,7 @@ fn checkFields(endpoint: std.json.Value, aliases: bool) !void {
 // Docker CLI 29.10.2 sends an empty EndpointsConfig for --network NAME.
 pub fn endpointAlias(self: *const Bridge, direct: bool, input: ?std.json.Value, config: ?std.json.Value, container: Str) !Str {
     if (!direct) return self.service(input, config, container);
-    if (!self.shared()) return error.UnsupportedEndpoint;
+    if (!self.shared() and !self.attachable) return error.UnsupportedEndpoint;
     if (!standalone(config)) {
         const ep = try self.managedEndpoint(config);
         try checkFields(ep, true);
@@ -262,29 +268,103 @@ fn busy(pool: *const Pool) bool {
     return false;
 }
 
-// A native Compose bridge is scoped to its containers. Expose a read-only
-// network view without creating a persistent Docker bridge reservation.
-fn nativeView(pool: *const Pool) ?Bridge {
-    for (pool.all()) |slot| {
-        if (slot.state == .empty or !slot.detached.private) continue;
-        const ep = slot.detached.endpoint orelse continue;
-        const owner = slot.detached.identity.get() orelse continue;
+// Native bridges exist while slots reserve their lanes. Derive views
+// from active members on the lifecycle worker, never from Docker labels.
+const Native = struct {
+    slot: *const Server,
+    lane: u3,
+
+    fn bridge(self: Native) Bridge {
+        const detached = &self.slot.detached;
+        const owner = detached.identity.networkOwner().?;
+        const bit = @as(u8, 1) << self.lane;
         var buf: [wire.network_max]u8 = undefined;
-        const key = owner.networkName(&buf);
-        var view = Bridge{ .subnet = ep.pool, .id = ipv4.networkId(key, ep.pool), .length = key.len, .metadata_len = 2 };
+        var key = owner.networkName(&buf);
+        if (owner.layout.len != 0) {
+            var names = std.mem.splitScalar(u8, owner.layout, ',');
+            for (0..@as(usize, self.lane) + 1) |_| key = names.next().?;
+        }
+        const subnet = if (detached.endpoints[self.lane]) |ep| ep.pool else null;
+        var view = Bridge{
+            .reservations = detached.reservations[self.lane],
+            .auxiliary = detached.auxiliary.lanes[self.lane],
+            .lane = self.lane,
+            .internal = owner.internal & bit != 0,
+            .attachable = owner.attachable & bit != 0,
+            .subnet = subnet,
+            .id = ipv4.networkId(key, subnet orelse ipv4.lanePool(self.lane)),
+            .length = key.len,
+        };
         @memcpy(view.network[0..key.len], key);
-        @memcpy(view.metadata[0..2], "{}");
+        view.binding_default = detached.binding_defaults[self.lane];
+        const data = detached.network_labels.lanes[self.lane];
+        const encoded = if (data.len == 0) "{}" else data;
+        view.metadata_len = encoded.len;
+        @memcpy(view.metadata[0..encoded.len], encoded);
         return view;
     }
+};
+
+fn nativeViews(pool: *const Pool) [8]?Native {
+    var views: [8]?Native = @splat(null);
+    for (pool.all()) |slot| {
+        if (slot.state == .empty or slot.state == .exited or !slot.detached.private) continue;
+        const owner = slot.detached.identity.networkOwner() orelse continue;
+        var bits = owner.membership;
+        while (bits != 0) : (bits &= bits - 1) {
+            const lane: u3 = @intCast(@ctz(bits));
+            if (views[lane] == null or views[lane].?.slot.detached.identity.joined)
+                views[lane] = .{ .slot = slot, .lane = lane };
+        }
+    }
+    return views;
+}
+
+pub fn joinNative(pool: *const Pool, key: Str, identity: *wire.Identity) !?Bridge {
+    for (nativeViews(pool)) |item| {
+        const view = item orelse continue;
+        const bridge = view.bridge();
+        if (!bridge.matches(key)) continue;
+        if (!bridge.attachable) return error.UnsupportedEndpoint;
+        const owner = view.slot.detached.identity.networkOwner().?;
+        identity.* = try wire.Identity.join(owner, bridge.name(), @as(u8, 1) << view.lane);
+        return bridge;
+    }
     return null;
+}
+
+fn listNative(pool: *const Pool, request: Server.Request, fd: i32) !void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const query = try labels.Query.parseFor(arena.allocator(), request.path, .networks);
+    if (query.all) return error.UnsupportedListFilter;
+    const bytes = try arena.allocator().alloc(u8, 16 * 1024 + 8 * (labels.bytes_max + @import("Auxiliary.zig").bytes_max) + pool.all().len * 8 * 256);
+    var out = std.Io.Writer.fixed(bytes);
+    try out.writeByte('[');
+    var first = true;
+    for (nativeViews(pool)) |item| {
+        const view = item orelse continue;
+        const bridge = view.bridge();
+        const stored = labels.Stored{ .json = bridge.metadata[0..bridge.metadata_len] };
+        if (!query.extra.matchesNetwork(bridge.name(), &bridge.id) or !try query.matches(stored, .{})) continue;
+        if (!first) try out.writeByte(',');
+        first = false;
+        try bridge.writeView(pool, &out);
+    }
+    try out.writeByte(']');
+    return Server.respond(fd, "200 OK", out.buffered());
 }
 
 pub fn handle(self: *Bridge, server: *Server, request: Server.Request, fd: i32, path: Str) !void {
     const pool = server.pool.?;
     if (eql(u8, request.method, "GET") and self.length == 0) {
-        if (nativeView(pool)) |view| {
-            var active = view;
-            return active.dispatch(server, request, fd, path);
+        if (eql(u8, path, "/networks")) return listNative(pool, request, fd);
+        if (std.mem.cutPrefix(u8, path, "/networks/")) |key| {
+            for (nativeViews(pool)) |item| {
+                const view = item orelse continue;
+                const bridge = view.bridge();
+                if (bridge.matches(key)) return bridge.describe(pool, fd, false);
+            }
         }
     }
     return self.dispatch(server, request, fd, path);
@@ -348,13 +428,15 @@ pub fn prune(self: *Bridge, pool: *const Pool, store: Store, fd: i32, filter: @i
 
 const Members = struct {
     pool: *const Pool,
+    lane: u3,
     pub fn jsonStringify(self: Members, writer: *std.json.Stringify) !void {
         try writer.beginObject();
         for (self.pool.all()) |slot| {
             if (slot.state != .running or !slot.detached.private) continue;
-            const ip = if (slot.detached.endpoint) |ep| ipv4.bytes(ep.ip) else discovery.addresses[slot.index];
+            if (slot.detached.identity.membership & (@as(u8, 1) << self.lane) == 0) continue;
+            const ip = if (slot.detached.endpoints[self.lane]) |ep| ipv4.bytes(ep.ip) else discovery.endpoint(slot.index, self.lane);
             var buffer: [18]u8 = undefined;
-            const address = std.fmt.bufPrint(&buffer, "{d}.{d}.{d}.{d}/{d}", .{ ip[0], ip[1], ip[2], ip[3], if (slot.detached.endpoint) |ep| ep.pool.prefix else @as(u8, 22) }) catch unreachable;
+            const address = std.fmt.bufPrint(&buffer, "{d}.{d}.{d}.{d}/{d}", .{ ip[0], ip[1], ip[2], ip[3], if (slot.detached.endpoints[self.lane]) |ep| ep.pool.prefix else @as(u8, 22) }) catch unreachable;
             try writer.objectField(&slot.identity);
             try writer.write(.{
                 .Name = slot.detached.name[0..slot.detached.name_len],
@@ -366,26 +448,42 @@ const Members = struct {
 };
 
 fn describe(self: *const Bridge, pool: *const Pool, fd: i32, list: bool) !void {
-    const bytes = try std.heap.smp_allocator.alloc(u8, 8192 + pool.all().len * 256);
+    const bytes = try std.heap.smp_allocator.alloc(u8, 8192 + self.auxiliary.json.len + pool.all().len * 256);
     defer std.heap.smp_allocator.free(bytes);
     var out = std.Io.Writer.fixed(bytes);
+    if (list) try out.writeByte('[');
+    try self.writeView(pool, &out);
+    if (list) try out.writeByte(']');
+    return Server.respond(fd, "200 OK", out.buffered());
+}
+
+fn writeView(self: *const Bridge, pool: *const Pool, out: *std.Io.Writer) !void {
+    const range = self.subnet orelse ipv4.lanePool(self.lane);
     const stored = labels.Stored{ .json = self.metadata[0..self.metadata_len] };
     var cidr: [18]u8 = undefined;
     var gateway: [15]u8 = undefined;
-    if (list) try out.writeByte('[');
+    var dynamic: [18]u8 = undefined;
+    // Moby API v1.57.0 types/network/ipam.go IPAMConfig.
+    const config = .{
+        .Subnet = range.cidrText(&cidr),
+        .Gateway = ipv4.text(&gateway, range.gateway),
+        .IPRange = if (self.reservations.dynamic) |r| try r.cidrText(&dynamic) else null,
+        .AuxiliaryAddresses = if (self.auxiliary.json.len == 0) null else self.auxiliary,
+    };
     try std.json.Stringify.value(.{
         .Id = &self.id,
         .Name = self.name(),
         .Driver = "bridge",
         .Scope = "local",
+        .Internal = self.internal,
+        .Attachable = self.attachable,
         .EnableIPv4 = true,
         .EnableIPv6 = false,
+        .Options = if (self.binding_default) |address| .{ .@"com.docker.network.bridge.host_binding_ipv4" = address.text() } else null,
         .Labels = stored.view(.{}),
-        .IPAM = .{ .Driver = "default", .Config = .{.{ .Subnet = if (self.subnet) |s| s.cidrText(&cidr) else @as(Str, "10.74.0.0/22"), .Gateway = if (self.subnet) |s| ipv4.text(&gateway, s.gateway) else @as(Str, "10.74.0.1") }} },
-        .Containers = Members{ .pool = pool },
-    }, .{}, &out);
-    if (list) try out.writeByte(']');
-    return Server.respond(fd, "200 OK", out.buffered());
+        .IPAM = .{ .Driver = "default", .Config = .{config} },
+        .Containers = Members{ .pool = pool, .lane = self.lane },
+    }, .{ .emit_null_optional_fields = false }, out);
 }
 
 test "Compose bridge binds one project and rejects unsupported network settings" {
@@ -521,4 +619,83 @@ test "named Docker bridge accepts explicit aliases alongside IPAM and rejects de
     const id_config = try std.json.parseFromSliceLeaky(std.json.Value, a, by_id, .{});
     const id_aliases = try bridge.endpointAliases(id_config, false);
     try t.expectEqualStrings("alpha", id_aliases.slice());
+}
+
+test "native network inspection includes only attached running endpoints on each lane" {
+    const t = std.testing;
+    var server = Server{ .listener = -1, .number = '1' };
+    // Safety: Pool.init initializes both slot records before enumeration.
+    var pool: Pool = undefined;
+    try pool.init(t.allocator, &server, 2);
+    defer pool.deinit(t.allocator);
+    const owner = wire.Owner{
+        .project = "demo",
+        .service = "web",
+        .hash = &@as([64]u8, @splat('a')),
+        .network = "demo_web",
+        .layout = "demo_web,demo_db",
+        .membership = 3,
+        .attachable = 2,
+        .internal = 2,
+    };
+    server.detached.identity = try wire.Identity.init(owner, "demo-web-1");
+    server.state = .running;
+    server.detached.private = true;
+    const peer = pool.records[1];
+    peer.detached.identity = try wire.Identity.join(owner, "demo_db", 2);
+    peer.state = .running;
+    peer.identity = @splat('b');
+    peer.detached.private = true;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const subnet = try ipv4.Pool.init("172.29.0.0/24", null);
+    server.detached.endpoints[1] = .{ .pool = subnet, .ip = subnet.network + 7 };
+    peer.detached.endpoints[1] = .{ .pool = subnet, .ip = subnet.network + 8 };
+    var maps: @import("NetworkLabels.zig").Wire = @splat(null);
+    maps[1] = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"com.docker.compose.project":"demo","com.docker.compose.network":"db","tier":"private"}
+    , .{});
+    server.detached.binding_defaults[1] = .loopback;
+    try server.detached.network_labels.save(owner, maps);
+    defer server.detached.network_labels.clear();
+    server.detached.reservations[1].dynamic = try ipv4.Range.init(subnet, "172.29.0.64/26");
+    try server.detached.auxiliary.inherit(1, .{ .json = "{\"router\":\"172.29.0.65\"}" });
+    defer server.detached.auxiliary.clear();
+    const filter = try labels.Query.parseFor(a,
+        \\?filters={"label":["tier=private","com.docker.compose.network=db"]}
+    , .networks);
+    const views = nativeViews(&pool);
+    for (0..2) |i| {
+        const view = views[i].?.bridge();
+        var data = std.Io.Writer.Allocating.init(a);
+        try view.writeView(&pool, &data.writer);
+        const result = try std.json.parseFromSliceLeaky(std.json.Value, a, data.written(), .{});
+        try t.expectEqual(i == 1, try filter.matches(.{ .json = view.metadata[0..view.metadata_len] }, .{}));
+        if (i == 1) {
+            const options = result.object.get("Options").?.object;
+            try t.expectEqualStrings("127.0.0.1", options.get(@import("publish.zig").binding_key).?.string);
+        } else try t.expect(!result.object.contains("Options"));
+        const metadata = result.object.get("Labels").?.object;
+        try t.expectEqual(i == 1, metadata.contains("tier"));
+        if (i == 1) try t.expectEqualStrings("private", metadata.get("tier").?.string);
+        try t.expectEqual(i == 1, result.object.get("Attachable").?.bool);
+        try t.expectEqual(i == 1, result.object.get("Internal").?.bool);
+        const members = result.object.get("Containers").?.object;
+        try t.expectEqual(i + 1, members.count());
+        try t.expectEqual(i == 1, view.subnet != null);
+        const row = result.object.get("IPAM").?.object.get("Config").?.array.items[0].object;
+        try t.expectEqual(i == 1, row.contains("AuxiliaryAddresses"));
+        try t.expectEqual(i == 1, row.contains("IPRange"));
+        if (i == 1) {
+            try t.expectEqualStrings("172.29.0.64/26", row.get("IPRange").?.string);
+            try t.expectEqualStrings("172.29.0.65", row.get("AuxiliaryAddresses").?.object.get("router").?.string);
+        }
+        if (i == 1) try t.expectEqualStrings("172.29.0.8/24", members.get(&peer.identity).?.object.get("IPv4Address").?.string);
+    }
+    server.state = .empty;
+    try t.expect(nativeViews(&pool)[0] == null);
+    try t.expectEqualStrings("demo_db", nativeViews(&pool)[1].?.bridge().name());
+    peer.state = .exited;
+    try t.expect(nativeViews(&pool)[1] == null);
 }

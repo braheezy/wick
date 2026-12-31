@@ -46,7 +46,7 @@ def frame(channel, payload):
 
 def exercise(wick, root, listener, options, interactive, detached=False, cancel=False,
              progress=None, dependency=False, quiet=False, missing=False, quiet_pull=False,
-             tty=False, terminal_flags=("-T",)):
+             tty=False, terminal_flags=("-T",), retained=False, failed_start=False, override_dry=False):
     env = dict(HOME=str(root), PATH=os.environ["PATH"], DOCKER_HOST=f"unix://{root}/sock")
     # A file avoids blocking the test driver while the CLI waits for create/start.
     with tempfile.TemporaryFile() as input_file:
@@ -55,7 +55,10 @@ def exercise(wick, root, listener, options, interactive, detached=False, cancel=
         args = [wick, "compose", "-p", "wire"]
         if progress:
             args += ["--progress", progress]
-        args += ["run", "--rm", *terminal_flags, *options, "app", "echo", "--interactive=false", "--quiet"]
+        if override_dry:
+            args.append("--dry-run")
+        guest = ["echo", "--interactive=false", "--quiet", "--dry-run"]
+        args += ["run", *([] if retained else ["--rm"]), *terminal_flags, *options, "app", *guest]
         with subprocess.Popen(args, cwd=root, env=env, stdin=input_file,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             try:
@@ -64,7 +67,7 @@ def exercise(wick, root, listener, options, interactive, detached=False, cancel=
                     images *= 2
                 query = "/v1.52/wick/compose/v1?images=" + ",".join(i["name"] for i in images)
                 conn, _ = request(listener, "GET", query)
-                reply(conn, "200 OK", json.dumps(dict(capacity=32, containers=[], images=images, volumes=False,
+                reply(conn, "200 OK", json.dumps(dict(capacity=32, containers=[], images=images, volumes="-v" in options,
                     publish=False, export_path=None, writable=False)).encode())
                 if missing:
                     conn, _ = request(listener, "POST", "/v1.52/images/create?fromImage=busybox&tag=latest")
@@ -84,8 +87,11 @@ def exercise(wick, root, listener, options, interactive, detached=False, cancel=
                 assert create.get("AttachStdin", False) == interactive, create
                 assert create.get("StdinOnce", False) == interactive, create
                 assert create["AttachStdout"] and create["AttachStderr"], create
-                assert create["Cmd"] == ["echo", "--interactive=false", "--quiet"]
-                assert create["HostConfig"]["AutoRemove"]
+                if "-v" in options:
+                    mount, = create["HostConfig"]["Mounts"]
+                    assert mount["Target"] == "/data" and mount["Source"].startswith("anon"), mount
+                assert create["Cmd"] == guest
+                assert create["HostConfig"].get("AutoRemove", False) == (not retained)
                 reply(conn, "201 Created", json.dumps({"Id": IDENTITY}).encode())
                 if detached:
                     conn, _ = request(listener, "POST", PREFIX + "/start")
@@ -97,17 +103,28 @@ def exercise(wick, root, listener, options, interactive, detached=False, cancel=
                     attach, _ = request(listener, "POST", PREFIX + route + "&stdout=1&stderr=1")
                     with attach:
                         attach.sendall(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
-                        waiter, _ = request(listener, "POST", PREFIX + "/wait?condition=removed")
+                        condition = "next-exit" if retained else "removed"
+                        waiter, _ = request(listener, "POST", PREFIX + "/wait?condition=" + condition)
                         with waiter:
                             waiter.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
                             conn, _ = request(listener, "POST", PREFIX + "/start")
+                            if failed_start:
+                                reply(conn, "409 Conflict", b'{"message":"failed start"}')
+                                conn, _ = request(listener, "DELETE", PREFIX + "?force=1")
+                                reply(conn, "204 No Content")
+                                proc.communicate(timeout=5)
+                                assert proc.returncode != 0
+                                return
                             reply(conn, "204 No Content")
                             if tty:
                                 conn, _ = request(listener, "POST", PREFIX + "/resize?h=24&w=80")
                                 reply(conn, "200 OK")
                             if cancel:
                                 proc.send_signal(signal.SIGTERM)
-                                conn, _ = request(listener, "DELETE", PREFIX + "?force=1")
+                                if retained:
+                                    conn, _ = request(listener, "POST", PREFIX + "/kill?signal=15")
+                                else:
+                                    conn, _ = request(listener, "DELETE", PREFIX + "?force=1")
                                 reply(conn, "204 No Content")
                             else:
                                 if tty:
@@ -124,6 +141,9 @@ def exercise(wick, root, listener, options, interactive, detached=False, cancel=
                                     assert not select.select([attach], [], [], 0.1)[0]
                                 attach.shutdown(socket.SHUT_WR)
                                 waiter.sendall(b'{"StatusCode":17}')
+                    if "-v" in options and not retained:
+                        conn, _ = request(listener, "DELETE", "/v1.52/volumes/" + mount["Source"])
+                        reply(conn, "204 No Content")
                     stdout, stderr = proc.communicate(timeout=5)
                     assert proc.returncode == (143 if cancel else 17), (stdout, stderr)
                     if not cancel:
@@ -215,6 +235,14 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as directory, socket.socket
                               (["--interactive=false"], False),
                               (["--interactive=false", "--interactive=true"], True)):
         exercise(wick, root, listener, options, expected)
+    exercise(wick, root, listener, [], True, retained=True)
+    for keep in (True, False):
+        exercise(wick, root, listener, ["-v", "/data"], True, retained=keep)
+    exercise(wick, root, listener, ["--dry-run=false"], True, retained=True, override_dry=True)
+    exercise(wick, root, listener, ["--rm", "--rm=false", "--no-deps=false", "--build=false",
+             "--service-ports=false", "--no-recreate=false"], True, retained=True)
+    exercise(wick, root, listener, ["-i=false"], False, retained=True, cancel=True)
+    exercise(wick, root, listener, [], True, retained=True, failed_start=True)
     # Explicit false overrides service stdin_open; detached jobs never attach.
     (root / "compose.yaml").write_text("services: {app: {image: busybox, network_mode: none, stdin_open: true}}\n")
     exercise(wick, root, listener, ["--interactive=false"], False)

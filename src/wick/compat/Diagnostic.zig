@@ -7,6 +7,7 @@ const Diagnostic = @This();
 const Kind = enum { arguments, command, unknown_command, flag, unknown_flag, missing, boolean, negative };
 
 pub const Location = struct {
+    job: bool = false,
     service: ?Str = null,
     field: ?Str = null,
     index: ?usize = null,
@@ -14,7 +15,7 @@ pub const Location = struct {
     fn render(self: Location, out: *std.Io.Writer) !void {
         if (self.service == null and self.field == null) return;
         try out.writeAll("\n       At ");
-        if (self.service) |name| try out.print("services.{s}", .{spelling(name)});
+        if (self.service) |name| try out.print("{s}.{s}", .{ if (self.job) "jobs" else "services", spelling(name) });
         if (self.field) |field| {
             if (self.service != null) try out.writeByte('.');
             try out.writeAll(spelling(field));
@@ -89,10 +90,28 @@ pub fn isCompatibilityError(err: anyerror) bool {
     return err == error.Usage or err == error.NotYetSupported or unsupportedFeature(err) != null;
 }
 
+fn networkFailure(err: anyerror) ?Str {
+    return switch (err) {
+        error.InvalidSubnet => " needs an aligned IPv4 subnet with a prefix from /8 to /30.",
+        error.DuplicateIPAddress => " cannot assign the same IPv4 address to multiple containers.",
+        error.ConflictingNetworkDefinition => " found conflicting settings for the same network across the selected containers.",
+        error.NetworkOverlap => " cannot use a subnet overlapping loopback or Wick’s internal networks.",
+        error.InvalidGateway => " needs a usable gateway address within the subnet.",
+        error.AddressOutsidePool => " needs a service IPv4 address inside the subnet, excluding the network, gateway and broadcast addresses.",
+        error.StaticAddressNeedsSubnet => " needs a network with an IPv4 subnet to assign a static address.",
+        error.UnsupportedIPAM => " supports one IPv4 subnet per bridge with the default IPAM driver and no driver options.",
+        error.NetworkInUse => " cannot join the requested network while an incompatible network is in use.",
+        else => null,
+    };
+}
+
 fn failure(out: *std.Io.Writer, err: anyerror) !void {
     const reason: ?Str = switch (err) {
         error.ConflictingTerminalFlags => " --tty and --no-tty cannot be used together.",
         error.ExpectedTerminal => " the input device is not a TTY.",
+        error.TtyRequiresAnsi => " cannot use tty progress with ANSI disabled. Use --progress=plain or enable ANSI.",
+        error.PlainWithAnsi => " cannot use plain progress with forced ANSI. Use --progress=tty or disable forced ANSI.",
+        error.WaitInDryRun => " wait is not supported in dry-run mode.",
         error.InteractiveExecInDryRun => " cannot perform interactive exec in dry-run mode.",
         error.InteractiveAttachInDryRun => " cannot perform interactive attach in dry-run mode.",
         error.UnsupportedTmpfs => " supports only a private /tmp without mount options.",
@@ -100,16 +119,9 @@ fn failure(out: *std.Io.Writer, err: anyerror) !void {
         error.InvalidReadOnly => " requires read_only to be true or false.",
         error.InvalidStdinOpen => " requires stdin_open to be true or false.",
         error.InvalidAttach => " requires attach to be true or false.",
+        error.InvalidDisableEnvFile => " requires COMPOSE_DISABLE_ENV_FILE to be a boolean such as true or false.",
         error.InvalidBuildRetries => " requires WICK_BUILD_RETRIES to be an integer from 0 to 5.",
         error.RegistryManifestUnavailable => " could not fetch the base image manifest. The registry returned a server error.",
-        error.InvalidSubnet => " needs an aligned IPv4 subnet with a prefix from /8 to /30.",
-        error.DuplicateIPAddress => " cannot assign the same IPv4 address to multiple containers.",
-        error.NetworkOverlap => " cannot use a subnet overlapping loopback or Wick’s internal networks.",
-        error.InvalidGateway => " needs a usable gateway address within the subnet.",
-        error.AddressOutsidePool => " needs a service IPv4 address inside the subnet, excluding the network, gateway and broadcast addresses.",
-        error.StaticAddressNeedsSubnet => " needs a network with an IPv4 subnet to assign a static address.",
-        error.UnsupportedIPAM => " supports one IPv4 subnet on a single bridge with the default IPAM driver and no service VIP.",
-        error.NetworkInUse => " cannot use a second private network. Wick currently supports one active Compose bridge.",
         error.InvalidVolumeTarget => " cannot mount at this container path. Use an absolute path outside /proc with no empty, '.' or '..' components below the root.",
         error.PortPermissionDenied => " cannot publish this port because macOS denied permission. Choose a host port above 1023 and keep the container port unchanged.",
         error.PortAlreadyInUse => " cannot publish this port because the host address is already in use. Choose another host port or stop the listener.",
@@ -127,7 +139,7 @@ fn failure(out: *std.Io.Writer, err: anyerror) !void {
         error.InvalidBindSource => " cannot open this Mac path. Check that it exists and is a directory or regular file without symlinks.",
         error.PrivateRuntimeDirectory => " cannot mount Wick’s private files or a directory containing them. Choose a narrower Mac path.",
         error.ReadOnlyProject => " needs write access to a read-only Mac directory. Mark the mount read-only or share the directory with --project-rw.",
-        else => null,
+        else => networkFailure(err),
     };
     if (reason) |message| return out.writeAll(message);
     if (unsupportedFeature(err)) |label| {

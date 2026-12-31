@@ -157,6 +157,45 @@ ext4 disk defaults to 16 GiB. Choose `--gib 1` through `--gib 128` at
 creation. Existing disks are never overwritten. An upgrade requires a new
 disk. Keep this file private and outside any build context.
 
+### Git build contexts
+
+BuildKit v0.26.2 checks for `git version` at worker startup in
+`source/git/source.go`. To enable Git sources on the bundled worker,
+provision a fresh disk before starting it. Use the updated launcher
+so its guest searches `/usr/bin`.
+
+```sh
+zig-out/bin/wick engine provision "$state/git-cache.ext4" --with-git
+```
+
+Use that disk in place of `cache.ext4` in the launcher command below.
+Automatic provisioning keeps the smaller tool set. Existing disks stay
+unchanged. HTTP tarball contexts do not require Git.
+
+The [lock file](../src/wick/builder/git-tools.lock) pins Alpine 3.23 main
+aarch64 Git, BusyBox, OpenSSH client tools and libraries. Each header
+records the APK filename, SHA-256 and byte offset of the data gzip member.
+Subsequent rows name regular files in archive order and their installation
+paths. Wick verifies the complete package before decoding any member.
+It never executes package scripts. For offline use, mirror those exact APKs
+and pass `--git-packages DIR` alongside `--archive FILE`. When updating
+the lock, verify the APK data hash against the package control record
+and check the runtime library set with the disposable disk test.
+
+```sh
+python3 -B src/wick/harness/builder_git_test.py zig-out/bin/wick "$archive" "$packages"
+```
+
+The test uses Homebrew e2fsprogs, checks a corrupt download, runs
+`e2fsck`, and compares installed files and ELF dependencies with the APKs.
+Add `--kernel /absolute/path/to/builder.Image` to start a temporary worker
+and run `compose build --check` against guest loopback repositories over
+Git, smart HTTP and authenticated SSH. It also builds from an SCP-style
+Git URL and checks the exported image tag and copied marker file at a
+simulated Engine endpoint. The live test needs the Wick launcher, Go
+1.26 or newer and OpenSSH client tools. It starts a disposable agent and
+passes only its public key to the fixture server.
+
 ## Start and select
 
 Run the launcher in its own terminal. The default is two vCPUs and 2048 MiB
@@ -236,6 +275,25 @@ output and the contents of exported layers.
 ```sh
 python3 -B src/wick/harness/build_secrets_test.py "${DOCKER_HOST#unix://}" wick-native
 ```
+
+Run `python3 -B src/wick/harness/compose_platforms_test.py /path/to/wick /path/to/buildkit-v0.26.2.linux-arm64.tar.gz`
+to check Compose multi-platform builds offline. It cross-compiles two Go
+programs, copies them through an unpinned linked service and runs both
+architectures. It inspects the native base image and the application image
+loaded by `up --build --no-start`.
+
+## Compose build hosts and limits
+
+Run `python3 -B src/wick/harness/compose_build_hosts_test.py /path/to/wick /path/to/buildkit-v0.26.2.linux-arm64.tar.gz`
+with a managed installation and Go available. The fixture provisions a
+disposable 1 GiB cache and uses a scratch image to verify the NAT gateway
+and repeated IPv4 and IPv6 mappings in the build step’s `/etc/hosts`.
+It also checks the size of `/dev/shm` and the soft and hard file descriptor
+limits inside the build step. It never connects to the mapped addresses.
+
+Run `python3 -B src/wick/harness/compose_cache_tags_test.py /path/to/wick /path/to/buildkit-v0.26.2.linux-arm64.tar.gz`
+to verify tagged cache reuse. The fixture exports two tags and checks the
+second tag’s cache hit on a fresh worker with an independent disk.
 
 ## Boundaries
 

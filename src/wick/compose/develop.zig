@@ -32,12 +32,9 @@ fn validate(comptime Field: type, value: *V) !void {
 
 fn flag(value: *V, key: Str) !void {
     const entry = value.object.getPtr(key) orelse return;
-    const raw = try u.str(entry.*);
-    if (std.ascii.eqlIgnoreCase(raw, "true")) {
+    if (@import("yaml_scalar.zig").boolean(entry.*) orelse return error.ExpectedBoolean) {
         entry.* = .{ .bool = true };
-    } else if (std.ascii.eqlIgnoreCase(raw, "false")) {
-        _ = value.object.orderedRemove(key);
-    } else return error.ExpectedBoolean;
+    } else _ = value.object.orderedRemove(key);
 }
 
 fn patterns(a: A, rule: *V, key: Str) !void {
@@ -64,34 +61,69 @@ fn hook(a: A, rule: *V, vars: *Variables) !void {
         try u.put(a, &empty, "command", .null);
         return u.put(a, rule, "exec", empty);
     };
-    try validate(fields.Hook, &item);
+    try normalizeHook(a, &item, vars);
+    try u.put(a, rule, "exec", item);
+}
+
+pub fn lifecycle(a: A, value: V, vars: *Variables, config_only: bool) !void {
+    if (value != .array or value.array.items.len > rules_max) return error.InvalidServiceHooks;
+    for (value.array.items) |*spec| {
+        try normalizeHook(a, spec, vars);
+        if (!config_only) _ = try @import("hooks.zig").command(a, spec.*);
+    }
+}
+
+fn normalizeHook(a: A, item: *V, vars: *Variables) !void {
+    try validate(fields.Hook, item);
     const cmd = item.object.getPtr("command") orelse return error.MissingWatchCommand;
     cmd.* = try @import("command.zig").normalize(a, cmd.*);
     for ([_]Str{ "user", "working_dir" }) |key| {
-        if (u.get(item, key)) |v| _ = try u.str(v);
+        if (u.get(item.*, key)) |v| _ = try u.str(v);
     }
     if (item.object.getPtr("environment")) |env| {
         const pairs = try @import("dotenv.zig").mapping(vars, env.*, false);
         env.* = .{ .object = pairs };
     }
-    try flag(&item, "privileged");
-    try u.put(a, rule, "exec", item);
+    try flag(item, "privileged");
 }
 
-pub fn rebase(a: A, directory: ?Str, value: V) !void {
-    for (try u.list(value, "watch")) |*rule| {
+// compose-go v2.17.0 paths.absSymbolicLink and utils.ResolveSymbolicLink.
+// Only config renders a resolved prefix. Runtime Watch keeps the original
+// path for its no-follow checks. The leaf need not exist yet.
+fn displayPath(a: A, source: Str) !Str {
+    if (!std.fs.path.isAbsolute(source)) return source;
+    if (source.len >= std.Io.Dir.max_path_bytes or std.mem.findScalar(u8, source, 0) != null) return error.InvalidWatchPath;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    var components = std.mem.tokenizeScalar(u8, source, '/');
+    while (components.next() != null) {
+        const end = components.index;
+        const prefix = source[0..end];
+        const stat = cwd.statFile(io, prefix, .{ .follow_symlinks = false }) catch return source;
+        if (stat.kind != .sym_link) continue;
+        const resolved = try cwd.realPathFileAlloc(io, prefix, a);
+        return std.mem.concat(a, u8, &.{ resolved, source[end..] });
+    }
+    return source;
+}
+
+pub fn rebase(a: A, base: @import("paths.zig").Base, value: V, display: bool) !void {
+    const rules = try u.list(value, "watch");
+    if (rules.len > rules_max) return error.InvalidWatchRules;
+    for (rules) |*rule| {
         if (rule.* != .object) return error.InvalidWatchRule;
         const path = rule.object.getPtr("path") orelse return error.MissingWatchPath;
-        path.* = try @import("build_config.zig").local(a, directory, path.*);
+        path.* = try @import("build_config.zig").local(a, base, path.*);
+        if (display and base.directory != null) path.string = try displayPath(a, path.string);
     }
 }
 
-pub fn normalize(a: A, directory: ?Str, value: *V, vars: *Variables, check_consistency: bool) !void {
+pub fn normalize(a: A, directory: ?Str, value: *V, vars: *Variables, check_consistency: bool, display: bool) !void {
     if (value.* == .null) value.* = .{ .object = .empty };
     try validate(fields.Develop, value);
     const watch = value.object.getPtr("watch") orelse return;
     if (watch.* != .array or watch.array.items.len > rules_max) return error.InvalidWatchRules;
-    try rebase(a, directory, value.*);
+    try rebase(a, vars.paths(directory), value.*, display);
     for (watch.array.items) |*rule| {
         try validate(fields.Watch, rule);
         const raw = try u.field(rule.*, "action");
@@ -135,4 +167,30 @@ test "watch rules merge across files and normalize commands" {
     try std.testing.expectEqualStrings("/project/src", try u.field(rules[1], "path"));
     const argv = try u.list(u.get(rules[1], "exec").?, "command");
     try std.testing.expectEqualStrings("two words", try u.str(argv[1]));
+}
+
+test "legacy watch extensions merge before canonical fields and file overrides" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const project = try @import("model.zig").normalizeFiles(storage.allocator(), &.{
+        \\services:
+        \\  app:
+        \\    image: alpine
+        \\    develop: {watch: [{action: restart, path: config}]}
+        \\    x-develop:
+        \\      watch: [{action: sync, path: src, target: /src, x-initialSync: true}]
+        ,
+        \\services:
+        \\  app:
+        \\    x-develop:
+        \\      watch: [{action: sync, path: lib, target: /lib, x-initialSync: true, initial_sync: false}]
+    }, .{ .fallback = "test", .directory = "/project" });
+    const app = u.get(u.get(project, "services").?, "app").?;
+    try std.testing.expect(u.get(app, "x-develop") == null);
+    const rules = try u.list(u.get(app, "develop").?, "watch");
+    try std.testing.expectEqual(3, rules.len);
+    try std.testing.expectEqualStrings("/project/src", try u.field(rules[0], "path"));
+    try std.testing.expect(u.get(rules[0], "initial_sync").?.bool);
+    try std.testing.expectEqualStrings("restart", try u.field(rules[1], "action"));
+    try std.testing.expect(u.get(rules[2], "initial_sync") == null);
 }

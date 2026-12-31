@@ -281,11 +281,18 @@ pub const Store = struct {
     }
 
     pub fn resolve(self: Store, name: Str) !Digest {
+        return self.resolveWithAge(name, null);
+    }
+
+    // The reference is replaced atomically. Read its digest and tag age
+    // from one descriptor so a simultaneous refresh cannot mix generations.
+    pub fn resolveWithAge(self: Store, name: Str, age: ?*?u64) !Digest {
+        if (age) |out| out.* = null;
         if (std.mem.startsWith(u8, name, "sha256:")) return @import("catalog.zig").byId(self, name);
         const ref = try Ref.parseName(name);
         var buf: [224]u8 = undefined;
         const path = try self.refPath(ref, &buf);
-        return self.readRef(path) catch |err| {
+        return self.readRefWithAge(path, age) catch |err| {
             if (err == error.FileNotFound and ref.pinned())
                 return @import("catalog.zig").byManifest(self, ref);
             if (err == error.FileNotFound and name.len >= 12 and name.len <= 64)
@@ -295,10 +302,19 @@ pub const Store = struct {
     }
 
     pub fn readRef(self: Store, path: Str) !Digest {
+        return self.readRefWithAge(path, null);
+    }
+
+    fn readRefWithAge(self: Store, path: Str, age: ?*?u64) !Digest {
         const file = try self.dir.openFile(self.io, path, .{ .follow_symlinks = false });
         defer file.close(self.io);
         var raw: [72]u8 = undefined;
         const digest = try key(raw[0..try file.readPositionalAll(self.io, &raw, 0)]);
+        if (age) |out| {
+            const tagged = (try file.stat(self.io)).mtime.nanoseconds;
+            const now = Io.Clock.real.now(self.io).nanoseconds;
+            out.* = if (now < tagged) null else std.math.cast(u64, now -| tagged);
+        }
         return digest;
     }
 
@@ -467,11 +483,17 @@ pub const Store = struct {
         const manifest = try parse(Manifest, arena, data);
         try self.verify(source, manifest, arena, null);
         // The reference is the only commit point. Failed refreshes leave it untouched.
-        try self.bind(ref, selected);
+        // Successful registry validation resets the refresh window even
+        // when the manifest is unchanged. Failed pulls never reach this point.
+        try self.bindRef(ref, selected, true);
         return selected;
     }
 
     pub fn bind(self: Store, ref: Ref, digest: Digest) !void {
+        try self.bindRef(ref, digest, false);
+    }
+
+    fn bindRef(self: Store, ref: Ref, digest: Digest, refresh: bool) !void {
         var path: [224]u8 = undefined;
         const name = try self.refPath(ref, &path);
         const previous = self.readRef(name) catch |err| switch (err) {
@@ -479,7 +501,7 @@ pub const Store = struct {
             else => return err,
         };
         if (previous) |old| {
-            if (eq(&old, &digest)) return;
+            if (!refresh and eq(&old, &digest)) return;
         } else try @import("catalog.zig").checkCapacity(self, 1);
         try self.publish(name, &("sha256:".* ++ digest));
     }
@@ -973,4 +995,27 @@ test "stored layers can exceed four GiB" {
     try t.expectError(error.StoredLayerTooLarge, checkLayers(&layers));
     layers[0].size = 0;
     try t.expectError(error.InvalidSize, checkLayers(&layers));
+}
+
+test "tag age resets on successful unchanged pull and survives failed revalidation" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = Store{ .io = t.io, .allocator = t.allocator, .dir = tmp.dir };
+    const ref = try Ref.parseName("alpine");
+    var sample = Sample{};
+    const expected = try store.pull(ref, &sample);
+    var path: [224]u8 = @splat(0);
+    const file = try tmp.dir.openFile(t.io, try store.refPath(ref, &path), .{ .mode = .read_write });
+    defer file.close(t.io);
+    const past = Io.Clock.real.now(t.io).nanoseconds - 2 * std.time.ns_per_day;
+    try file.setTimestamps(t.io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = past } } });
+    var age: ?u64 = null;
+    try t.expectError(error.MissingBlob, store.pull(ref, &Store.Offline{}));
+    try t.expectEqual(expected, try store.resolveWithAge("alpine", &age));
+    try t.expect(age.? > std.time.ns_per_day);
+    sample = .{};
+    _ = try store.pull(ref, &sample);
+    try t.expectEqual(expected, try store.resolveWithAge("alpine", &age));
+    try t.expect(age.? < std.time.ns_per_day);
 }

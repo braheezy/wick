@@ -360,7 +360,8 @@ fn execute(
     }
     try outputOwners(ids);
     const storage = @import("../container/mount.zig").initStorage(settings.mounts);
-    try @import("isolation.zig").restrict(ids, mode, settings.image_init, settings.cap_add, storage);
+    try @import("isolation.zig").restrict(ids, mode, settings.image_init, settings.cap_add, settings.cap_drop, storage);
+    try @import("../container/ProcessLimits.zig").apply(settings.ulimits, settings.umask);
     if (linux.chdir(try terminated(a, settings.cwd)) != 0) return error.BadWorkingDirectory;
     if (saved) |slot| {
         slot.timing = if (settings.probe) |cfg| try @import("../container/health.zig").Timing.init(cfg) else null;
@@ -370,6 +371,7 @@ fn execute(
     errdefer if (saved) |slot| {
         slot.prepared = false;
     };
+    if (settings.container_init and saved != null) try @import("container_init.zig").start();
     const command = settings.argv[0];
     if (std.mem.indexOfScalar(u8, command, '/') != null) {
         _ = linux.execve(argv[0].?, &argv, &env);
@@ -396,7 +398,7 @@ fn processes(io: Io, root: Io.Dir) !void {
 // Linux v6.12 Documentation/admin-guide/devices.txt, character major 1.
 // Leave NODEV on the image. Only this private tmpfs contains device nodes.
 // No image process runs between checking the mountpoint and mounting it.
-fn devices(io: Io, root: Io.Dir) !void {
+fn devices(io: Io, root: Io.Dir, shm_bytes: u32, shared: ?i32) !void {
     root.createDir(io, "dev", .default_dir) catch |err| {
         if (err != error.PathAlreadyExists) return err;
     };
@@ -405,23 +407,13 @@ fn devices(io: Io, root: Io.Dir) !void {
     const flags = linux.MS.NOSUID | linux.MS.NOEXEC;
     if (linux.mount("tmpfs", "/dev", "tmpfs", flags, @intFromPtr("size=64k,nr_inodes=16,mode=0755")) != 0)
         return error.DeviceMount;
-    // A separate Docker-sized POSIX shared memory filesystem per mount namespace.
     try root.createDir(io, "dev/shm", .default_dir);
-    if (linux.mount("tmpfs", "/dev/shm", "tmpfs", flags | linux.MS.NODEV, @intFromPtr("size=64m,mode=1777")) != 0)
-        return error.SharedMemoryMount;
-    const nodes = [_]struct { path: [:0]const u8, minor: u8 }{
-        .{ .path = "/dev/null", .minor = 3 },
-        .{ .path = "/dev/zero", .minor = 5 },
-        .{ .path = "/dev/random", .minor = 8 },
-        .{ .path = "/dev/urandom", .minor = 9 },
-    };
+    const memory = @import("shared_memory.zig");
+    if (shared) |fd| try memory.attach(fd) else try memory.mount("/dev/shm", shm_bytes);
     const mask = linux.syscall1(.umask, 0);
     defer _ = linux.syscall1(.umask, mask);
-    // Linux Documentation/admin-guide/devices.txt, major 5 minor 0.
-    if (linux.mknodat(linux.AT.FDCWD, "/dev/tty", linux.S.IFCHR | 0o666, 5 << 8) != 0)
-        return error.DeviceNode;
-    for (nodes) |node| {
-        const dev = @as(linux.dev_t, 1 << 8) | node.minor;
+    for (@import("../container/devices.zig").nodes) |node| {
+        const dev = (@as(linux.dev_t, node.major) << 8) | node.minor;
         if (linux.mknodat(linux.AT.FDCWD, node.path.ptr, linux.S.IFCHR | 0o666, dev) != 0)
             return error.DeviceNode;
     }
@@ -631,7 +623,7 @@ fn ensureBase(io: Io, base_index: u8, settings: launch.Settings, setup: ?i32) !v
 
 // Linux v6.12.121 asm-generic/statfs.h. Charge the extracted base
 // against the original per-slot tmpfs budget. Zero would mean unlimited.
-fn mountWritable(lower: ?[:0]const u8) !void {
+fn mountWritable(lower: ?[:0]const u8, cap: ?u32) !void {
     var options: [96]u8 = undefined;
     var data: [:0]const u8 = rootOptions("0755");
     if (lower) |path| {
@@ -640,11 +632,18 @@ fn mountWritable(lower: ?[:0]const u8) !void {
             std.debug.assert(@sizeOf(Stats) == 120);
             std.debug.assert(@offsetOf(Stats, "f_bfree") == 24);
         }
+        // SAFETY: statfs initializes the structure before any field is read.
         var stats: Stats = undefined;
         if (linux.syscall2(.statfs, @intFromPtr(path.ptr), @intFromPtr(&stats)) != 0)
             return error.BaseUsage;
         if (stats.f_bfree <= 0 or stats.f_ffree <= 0) return error.RootFull;
-        data = try std.fmt.bufPrintSentinel(&options, "nr_blocks={d},nr_inodes={d},mode=0755", .{ stats.f_bfree, stats.f_ffree }, 0);
+        // Linux 6.12.121 mm/shmem.c counts nr_blocks in pages.
+        // Keep the existing per-slot budget even when a larger size was requested.
+        const blocks: u64 = @intCast(stats.f_bfree);
+        const limit = if (cap) |bytes| @min(blocks, bytes / 4096) else blocks;
+        data = try std.fmt.bufPrintSentinel(&options, "nr_blocks={d},nr_inodes={d},mode=0755", .{ limit, stats.f_ffree }, 0);
+    } else if (cap) |bytes| {
+        data = try std.fmt.bufPrintSentinel(&options, "size={d},nr_inodes=32768,mode=0755", .{bytes}, 0);
     }
     if (linux.mount("tmpfs", "/mnt", "tmpfs", flags_root, @intFromPtr(data.ptr)) != 0) return error.MountFailed;
 }
@@ -663,8 +662,9 @@ pub fn discardUpper(index: u16) void {
 
 // A retained overlay bypasses this path. Only recycle the slot after the
 // supervisor has dropped its last root descriptor and reaped its processes.
-fn mountUpper(io: Io, index: u16, lower: [:0]const u8) !void {
-    if (!disk_roots) return mountWritable(lower);
+fn mountUpper(io: Io, index: u16, lower: [:0]const u8, cap: ?u32) !void {
+    if (!disk_roots) return mountWritable(lower, cap);
+    if (cap != null) return mountWritable(null, cap);
     const path = upper_paths[index];
     try Io.Dir.cwd().deleteTree(io, path);
     if (linux.mkdirat(linux.AT.FDCWD, path.ptr, 0o700) != 0) return error.UpperDirectory;
@@ -677,7 +677,7 @@ fn mountRoot(io: Io, index: u16, settings: launch.Settings, file: ?Io.File, offs
         if (base.manifest.len != 64 or base.diff_ids.len != settings.layers) return error.InvalidBase;
         if (base.overlay) {
             try ensureBase(io, base.index, settings, setup);
-            try mountUpper(io, index, bases[base.index]);
+            try mountUpper(io, index, bases[base.index], settings.mount_limits.upper);
             const tmp = try Io.Dir.openDirAbsolute(io, "/mnt", .{});
             defer tmp.close(io);
             for ([_]Str{ "upper", "work", "merged" }) |name| try tmp.createDir(io, name, .default_dir);
@@ -686,14 +686,14 @@ fn mountRoot(io: Io, index: u16, settings: launch.Settings, file: ?Io.File, offs
                 return error.OverlayMount;
             return enter("/mnt/merged");
         }
-        try mountWritable(null);
+        try mountWritable(null, null);
         const layers = try archive(io, base.index);
         defer layers.close(io);
         try enter("/mnt");
         var start: u64 = 0;
         return extract(io, layers, &start, settings, setup);
     }
-    try mountWritable(null);
+    try mountWritable(null, null);
     try enter("/mnt");
     try extract(io, file orelse return error.InvalidBase, offset, settings, null);
 }
@@ -748,14 +748,22 @@ pub const LaunchRecord = struct {
     host_pid: bool,
     host_network: bool,
     // The supervisor owns this duplicate across retained-root restarts.
-    pid_owner: ?i32,
+    namespace_fd: ?i32,
+    pid_join: bool,
+    network_peer: ?u16,
+    ipc_peer: ?u16,
+    ipc_owner: ?u16,
+    ipc_failure: ?anyerror,
     monitored: bool,
     policy: @import("../container/restart.zig"),
+    sample_interval_ms: u16,
     ids: identity.Ids,
     accounts: identity.Accounts,
     bindings: @import("../network/publish.zig").Set,
     membership: u8,
-    endpoint: ?@import("../network/ipam.zig").Endpoint = null,
+    gateway_lane: u3,
+    egress: bool,
+    endpoints: @import("../network/ipam.zig").Endpoints = @splat(null),
     vip_port: u16,
     timing: ?@import("../container/health.zig").Timing,
     root_fd: i32,
@@ -779,19 +787,42 @@ pub const LaunchRecord = struct {
         if (linux.errno(raw) != .SUCCESS or raw == 0) return error.LaunchMapping;
         const mapping: *LaunchRecord = @ptrFromInt(raw);
         mapping.retain_root = false;
+        mapping.sample_interval_ms = (@import("../container/Limits.zig"){}).sampleIntervalMs();
         mapping.inline_settings = false;
-        mapping.pid_owner = null;
+        mapping.namespace_fd = null;
+        mapping.pid_join = false;
+        mapping.network_peer = null;
+        mapping.ipc_peer = null;
+        mapping.ipc_owner = null;
+        mapping.ipc_failure = null;
         mapping.host_pid = false;
         mapping.host_network = false;
+        mapping.egress = false;
         return mapping;
     }
 
+    pub fn pidOwner(self: *const LaunchRecord) ?i32 {
+        return if (self.pid_join) self.namespace_fd else null;
+    }
+
+    // Linux 6.12.121 kernel/nsproxy.c setns(pidfd, CLONE_NEWNET and/or CLONE_NEWIPC).
+    // Only the child switches. Never fall back to its initial namespace.
+    pub fn joinNamespace(self: *const LaunchRecord) void {
+        var kind: u32 = 0;
+        if (self.network_peer != null) kind |= linux.CLONE.NEWNET;
+        if (self.ipc_peer != null) kind |= linux.CLONE.NEWIPC;
+        if (kind == 0) return;
+        const target = self.namespace_fd orelse std.process.exit(126);
+        if (target < 0 or linux.setns(target, kind) != 0) std.process.exit(126);
+    }
+
     pub fn sharesPid(self: *const LaunchRecord) bool {
-        return self.host_pid or self.pid_owner != null;
+        return self.host_pid or self.pidOwner() != null;
     }
 
     pub fn destroy(self: *LaunchRecord) void {
-        if (self.pid_owner) |fd| {
+        if (self.ipc_owner) |index| @import("shared_memory.zig").destroy(index);
+        if (self.namespace_fd) |fd| {
             if (fd >= 0 and linux.close(fd) != 0) std.process.exit(53);
         }
         if (linux.munmap(@ptrCast(self), @sizeOf(LaunchRecord)) != 0) std.process.exit(53);
@@ -803,16 +834,35 @@ pub const LaunchRecord = struct {
 // Only IMG creates a fresh netns. Temporarily mount proc on the trusted
 // staging mountpoint before entering the image. The image still gets
 // filtered read-only procfs and an empty capability set.
-fn privatePorts() !void {
+fn privateNetwork(map: ?std.json.Value) !void {
+    const Sysctls = @import("../container/Sysctls.zig");
+    var settings: Sysctls = if (map) |value| try Sysctls.parse(value) else .{};
+    // Default to unprivileged low ports as in Moby.
+    if (settings.values[0] == null) settings.values[0] = 0;
     const flags = linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;
     if (linux.mount("proc", "/mnt", "proc", flags, 0) != 0) return error.NetworkProcMount;
-    const path = "/mnt/sys/net/ipv4/ip_unprivileged_port_start";
-    const raw = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .WRONLY, .CLOEXEC = true, .NOFOLLOW = true }, 0);
-    if (raw > std.math.maxInt(i32)) return error.PortRangeOpen;
-    const fd: i32 = @intCast(raw);
-    const n = linux.write(fd, "0", 1);
-    if (linux.close(fd) != 0 or n != 1) return error.PortRangeWrite;
+    // Linux net/ipv4/sysctl_net_ipv4.c checks both ends against the
+    // current threshold. Lower it first, even for a range below 1024.
+    if (settings.range) |pair| {
+        try writeNetworkSetting(Sysctls.rules[0].path, "0");
+        var buf: [11]u8 = undefined;
+        try writeNetworkSetting(Sysctls.port_range.path, try std.fmt.bufPrint(&buf, "{d} {d}", .{ pair[0], pair[1] }));
+        if (settings.values[0].? == 0) settings.values[0] = null;
+    }
+    for (Sysctls.rules, settings.values) |setting, value| {
+        const number = value orelse continue;
+        var buf: [10]u8 = undefined;
+        try writeNetworkSetting(setting.path, try std.fmt.bufPrint(&buf, "{d}", .{number}));
+    }
     if (linux.umount2("/mnt", 0) != 0) return error.NetworkProcUnmount;
+}
+
+fn writeNetworkSetting(path: [*:0]const u8, bytes: Str) !void {
+    const raw = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .WRONLY, .CLOEXEC = true, .NOFOLLOW = true }, 0);
+    if (raw > std.math.maxInt(i32)) return error.SysctlOpen;
+    const fd: i32 = @intCast(raw);
+    const n = linux.write(fd, bytes.ptr, bytes.len);
+    if (linux.close(fd) != 0 or n != bytes.len) return error.SysctlWrite;
 }
 
 fn replaceFile(io: Io, dir: Io.Dir, path: Str, bytes: Str) !void {
@@ -821,29 +871,41 @@ fn replaceFile(io: Io, dir: Io.Dir, path: Str, bytes: Str) !void {
     try dir.writeFile(io, .{ .sub_path = path, .data = bytes });
 }
 
-fn networkFiles(io: Io, root: Io.Dir, settings: launch.Settings, nat: bool, index: u16) !void {
+fn gatewayLane(settings: *const launch.Settings) !u3 {
+    if (settings.membership == 0) return error.InvalidNetwork;
+    const lane = settings.gateway_lane orelse return @intCast(@ctz(settings.membership));
+    if (settings.service_name.len == 0 or settings.membership & (@as(u8, 1) << lane) == 0)
+        return error.InvalidNetwork;
+    return lane;
+}
+
+fn networkFiles(io: Io, root: Io.Dir, settings: launch.Settings, nat: bool, index: u16, joined: bool) !void {
     const private = settings.service_name.len != 0;
-    const name = settings.hostname;
-    if (!nat and !settings.egress and !private and settings.extra_hosts.len == 0 and name.len == 0) return;
+    const hosts = @import("../network/extra_hosts.zig");
+    var storage: [64]u8 = @splat(0);
+    const name = if (settings.domainname.len == 0) settings.hostname else try hosts.qualified(settings.hostname, settings.domainname, &storage);
+    if (!nat and !settings.egress and !private and !joined and settings.extra_hosts.len == 0 and name.len == 0 and !settings.resolver.enabled()) return;
     root.createDir(io, "etc", .default_dir) catch |err| {
         if (err != error.PathAlreadyExists) return err;
     };
     const etc = try root.openDir(io, "etc", .{ .follow_symlinks = false });
     defer etc.close(io);
-    if (nat or settings.egress or private) {
-        const resolver = if (private) "nameserver 10.74.0.1\noptions attempts:2 timeout:3\n" else "nameserver 10.73.0.3\n";
+    if (nat or settings.egress or private or joined or settings.resolver.enabled()) {
+        var file: @import("../network/resolv.zig").File = @splat(0);
+        const resolver = try settings.resolver.render(private or joined, nat or settings.egress, &file);
         try replaceFile(io, etc, "resolv.conf", resolver);
     }
     if (name.len == 0 and settings.extra_hosts.len == 0) return;
-    const hosts = @import("../network/extra_hosts.zig");
     const link = @import("../network/link.zig");
-    const ip = if (nat) link.guest else if (settings.endpoint) |ep| @import("../network/ipam.zig").bytes(ep.ip) else if (private) @import("../network/discovery.zig").endpoint(index, @ctz(settings.membership)) else if (settings.egress)
+    const lane = try gatewayLane(&settings);
+    const primary = settings.endpoints[lane];
+    const ip = if (nat) link.guest else if (primary) |ep| @import("../network/ipam.zig").bytes(ep.ip) else if (private) @import("../network/discovery.zig").endpoint(index, lane) else if (settings.egress)
         @import("../network/bridge.zig").address(index, !private)
     else
         link.local;
     var buffer: hosts.File = @splat(0);
-    const gateway = if (settings.endpoint) |ep| @import("../network/ipam.zig").bytes(ep.pool.gateway) else null;
-    try replaceFile(io, etc, "hosts", try hosts.renderFile(settings.extra_hosts, private, name, ip, gateway, &buffer));
+    const gateway = if (primary) |ep| @import("../network/ipam.zig").bytes(ep.pool.gateway) else [4]u8{ 10, @import("../network/discovery.zig").subnet(lane), 0, 1 };
+    try replaceFile(io, etc, "hosts", try hosts.renderFile(settings.extra_hosts, private, settings.hostname, settings.domainname, ip, gateway, &buffer));
     if (name.len != 0) {
         // Linux 6.12.121 kernel/sys.c sethostname, in the new UTS namespace.
         if (linux.syscall2(.sethostname, @intFromPtr(name.ptr), name.len) != 0) return error.SetHostname;
@@ -853,20 +915,51 @@ fn networkFiles(io: Io, root: Io.Dir, settings: launch.Settings, nat: bool, inde
 
 // IMG owns a fresh CLONE_NEWNET namespace. Only connected or named
 // services need a veth. Others still need loopback for local IPC.
+// Linux v6.12.121 net/ipv4/devinet.c, devinet_ioctl. Alias 0 is
+// reserved for IPAM. Link-local aliases share the same connected /16.
+fn configureLinkLocal(settings: launch.Settings) !void {
+    const local = settings.link_local orelse return;
+    try local.validateNetworks(settings.membership, settings.interfaces, settings.endpoints);
+    var device = "svc0".*;
+    device[3] += local.lane;
+    const name = if (local.lane < settings.interfaces.len and settings.interfaces[local.lane].len != 0) settings.interfaces[local.lane] else &device;
+    for (local.ips, 0..) |ip, i| {
+        if (ip == 0) break;
+        var buf: [15]u8 = undefined;
+        const label = try std.fmt.bufPrint(&buf, "{s}:{d}", .{ name, i + 1 });
+        try @import("../network/network.zig").configureSubnet(label, @import("../network/ipam.zig").bytes(ip), .{ 255, 255, 0, 0 });
+    }
+}
+
 fn configureNetwork(settings: launch.Settings, setup: ?i32, slot_index: u16) !void {
     if (settings.membership == 0) return error.InvalidNetwork;
+    if (!settings.egress and settings.service_name.len != 0 and settings.cap_add & (1 << linux.CAP.NET_ADMIN) != 0)
+        return error.InvalidCapabilities;
     const bridge = @import("../network/bridge.zig");
     if (settings.service_name.len == 0 and !settings.egress)
         return @import("../network/network.zig").configure(.LOC);
     const name = if (settings.service_name.len == 0) bridge.standalone else settings.service_name;
-    try bridge.join(setup orelse return error.NoBridge, name, settings.container_alias, slot_index, settings.membership);
-    if (settings.endpoint) |ep| {
+    try @import("../network/interfaces.zig").validate(settings.interfaces, settings.membership, @import("../network/ipam.zig").any(settings.endpoints));
+    const macs = try @import("../network/interfaces.zig").addresses(settings.mac_addresses, settings.membership);
+    try bridge.join(setup orelse return error.NoBridge, name, settings.container_alias, slot_index, settings.membership, settings.interfaces, &macs);
+    for (settings.endpoints, 0..) |entry, lane| {
+        const ep = entry orelse continue;
+        if (settings.membership & (@as(u8, 1) << @intCast(lane)) == 0) return error.InvalidNetwork;
         try ep.pool.validate();
         try ep.pool.check(ep.ip);
         const addr = @import("../network/ipam.zig").bytes;
-        try @import("../network/network.zig").configureSubnet("svc0:ipam", addr(ep.ip), addr(ep.pool.mask()));
+        var buf: [15]u8 = undefined;
+        const label = if (settings.interfaces.len > lane and settings.interfaces[lane].len != 0)
+            try std.fmt.bufPrint(&buf, "{s}:0", .{settings.interfaces[lane]})
+        else
+            try std.fmt.bufPrint(&buf, "svc{d}:ipam", .{lane});
+        try @import("../network/network.zig").configureSubnet(label, addr(ep.ip), addr(ep.pool.mask()));
     }
-    try @import("../network/network.zig").outbound(settings.service_name.len == 0, settings.membership, settings.egress, settings.endpoint, slot_index);
+    try configureLinkLocal(settings);
+    const gateway = try gatewayLane(&settings);
+    try @import("../network/network.zig").outbound(settings.service_name.len == 0, settings.membership, settings.egress, gateway, settings.endpoints[gateway], slot_index);
+    if (settings.service_name.len != 0)
+        try @import("../network/Upstreams.zig").publish(setup orelse return error.NoBridge, settings.resolver.servers);
 }
 
 fn volumeInitUid(settings: *const launch.Settings, uid: u32) ?u32 {
@@ -874,6 +967,8 @@ fn volumeInitUid(settings: *const launch.Settings, uid: u32) ?u32 {
 }
 
 fn prepareIdentity(io: Io, root: Io.Dir, saved: ?*LaunchRecord, settings: *const launch.Settings) !identity.Ids {
+    if (settings.container_init and (saved == null or saved.?.sharesPid())) return error.InitRequiresPrivatePid;
+    if (settings.group_add.len != 0 and (saved == null or saved.?.sharesPid())) return error.SharedPidIdentity;
     if (settings.cap_add != 0 and (saved == null or saved.?.sharesPid())) return error.InvalidCapabilities;
     if (settings.image_init) {
         if (saved == null or saved.?.sharesPid() or settings.user.len != 0 or saved.?.secrets.len != 0)
@@ -884,10 +979,12 @@ fn prepareIdentity(io: Io, root: Io.Dir, saved: ?*LaunchRecord, settings: *const
         if (slot.root_fd >= 0) return slot.ids;
         slot.accounts.capture(io, root);
         slot.ids = if (settings.image_init) .{ .uid = 0, .gid = 0 } else try slot.accounts.service(settings.user, slot.sharesPid());
+        slot.ids.supplementary = try slot.accounts.supplementary(settings.group_add);
         break :blk slot.ids;
     } else try identity.resolve(io, root, settings.user);
     if (!settings.image_init and settings.user.len == 0 and !settings.read_only_root)
         try workdir.prepare(io, root, settings.cwd, ids, settings.image_workdir);
+    try prepareBridgeOutput(io, root, ids, settings.bridge_output);
     return ids;
 }
 
@@ -900,11 +997,45 @@ fn prepareImage(io: Io, settings: *const launch.Settings, saved: ?*LaunchRecord,
     std.process.exit(0);
 }
 
-fn validateHost(nat: bool, saved: ?*LaunchRecord, settings: launch.Settings) !void {
-    if (!nat) return privatePorts();
+// Linux 6.12.121 Documentation/filesystems/proc.rst, /proc/pid/oom_score_adj,
+// and kernel/sched/syscalls.c sched_setaffinity. Apply to this process only,
+// before chroot. Workload children inherit both settings.
+fn taskLimits(limits: @import("../container/Limits.zig"), joining: bool) !void {
+    if (limits.cpu_zero) {
+        var mask: linux.cpu_set_t = @splat(0);
+        mask[0] = 1;
+        try linux.sched_setaffinity(0, &mask);
+    }
+    if (limits.oom_score == 0) return;
+    if (limits.oom_score < -1000 or limits.oom_score > 1000) return error.InvalidLimits;
+    // Exec and health checks have joined the application's mount namespace.
+    // Keep the temporary proc mount invisible to the running workload.
+    if (joining and linux.unshare(linux.CLONE.NEWNS) != 0) return error.PrivateMounts;
+    const flags = linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;
+    if (linux.mount("proc", "/mnt", "proc", flags, 0) != 0) return error.ScoreMount;
+    const raw = linux.openat(linux.AT.FDCWD, "/mnt/self/oom_score_adj", .{ .ACCMODE = .WRONLY, .CLOEXEC = true, .NOFOLLOW = true }, 0);
+    if (raw > std.math.maxInt(i32)) return error.ScoreOpen;
+    const fd: i32 = @intCast(raw);
+    var buf: [5]u8 = undefined;
+    const bytes = try std.fmt.bufPrint(&buf, "{d}", .{limits.oom_score});
+    const n = linux.write(fd, bytes.ptr, bytes.len);
+    if (linux.close(fd) != 0 or n != bytes.len) return error.ScoreWrite;
+    if (linux.umount2("/mnt", 0) != 0) return error.ScoreUnmount;
+}
+
+fn prepareNamespaces(nat: bool, saved: ?*LaunchRecord, settings: launch.Settings) !void {
+    try taskLimits(settings.limits, false);
+    if (saved != null and saved.?.network_peer != null) {
+        if (nat or settings.sysctls != null or settings.service_name.len != 0 or settings.egress or
+            @import("../network/ipam.zig").any(settings.endpoints) or settings.bindings.len != 0 or
+            settings.cap_add & (1 << linux.CAP.NET_ADMIN) != 0) return error.InvalidNetwork;
+        return;
+    }
+    if (!nat) return privateNetwork(settings.sysctls);
+    if (settings.sysctls != null) return error.HostSysctls;
     if (saved != null and saved.?.host_network) {
         if (settings.cap_add & (1 << linux.CAP.NET_ADMIN) != 0 or settings.service_name.len != 0 or
-            settings.endpoint != null or settings.bindings.len != 0) return error.InvalidNetwork;
+            @import("../network/ipam.zig").any(settings.endpoints) or settings.bindings.len != 0) return error.InvalidNetwork;
     }
 }
 
@@ -981,12 +1112,20 @@ const LaunchInput = struct {
 
     fn parse(input: LaunchInput, a: std.mem.Allocator, saved: ?*LaunchRecord) !launch.Settings {
         const settings = try std.json.parseFromSliceLeaky(launch.Settings, a, input.data, .{});
+        try settings.mount_limits.validate();
+        if (settings.private_tmp) {
+            for (settings.mounts) |mount| if (settings.mount_limits.conflicts(mount.target)) return error.ConflictingMounts;
+            for (settings.config_files) |file| if (settings.mount_limits.conflicts(file.target)) return error.ConflictingMounts;
+        } else if (settings.mount_limits.count != 0) return error.UnsupportedTmpfs;
+        if (settings.mount_limits.upper != null and (settings.base == null or !settings.base.?.overlay)) return error.UnsupportedRoot;
         if (input.file == null and settings.base == null) return error.InvalidBase;
         if (saved) |slot| {
             slot.bindings = .{};
             for (settings.bindings) |binding| try slot.bindings.append(binding);
+            slot.gateway_lane = try gatewayLane(&settings);
             slot.membership = settings.membership;
-            slot.endpoint = settings.endpoint;
+            slot.egress = settings.egress;
+            slot.endpoints = settings.endpoints;
             slot.vip_port = settings.vip_port;
         }
         return settings;
@@ -1024,58 +1163,10 @@ pub fn inspectSize(
     return .{ .writable = writable, .root = try std.math.add(u48, image_size, writable) };
 }
 
-pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecord) !noreturn {
-    // SAFETY: load returns only initialized bytes from the file or the packet.
-    var prefix: launch.LaunchPrefix = undefined;
-    const input = try LaunchInput.load(io, slot_index, saved, &prefix);
-    var offset: u64 = launch.settings_offset + input.data.len;
-    var scratch: [131072]u8 = undefined;
-    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-    const a = fixed.allocator();
-    var settings = try input.parse(a, saved);
-    try prepareImage(io, &settings, saved, setup);
-    try validateHost(nat, saved, settings);
-
-    const group = try @import("cgroup.zig").prepare(settings.limits, slot_index, setup, saved != null);
-    // Pin every source before entering the image. Keep descriptors owned
-    // here through partial setup, then release them before execve.
+fn attachVolumes(io: Io, root: Io.Dir, mount_trees: *@import("../volumes/volume_guest.zig").Trees, init_uid: ?u32) !void {
     const volumes = @import("../volumes/volume_guest.zig");
-    var mount_trees = volumes.Trees{};
-    defer mount_trees.close();
-    for (settings.mounts) |entry| {
-        if (entry.source != .guest or !entry.file) continue;
-        const fd = setup orelse return error.MonitorNeedsPool;
-        var reply: [1]u8 = undefined;
-        const request = socketRequest(entry);
-        if (linux.sendto(fd, &request, 1, linux.MSG.NOSIGNAL, null, 0) != 1 or
-            linux.read(fd, &reply, 1) != 1 or reply[0] != '+') return error.MonitorSetup;
-    }
-    try mount_trees.prepareAll(io, settings.mounts, slot_index);
-    if (saved != null and saved.?.root_fd >= 0) {
-        try restoreRoot(saved.?.root_fd, settings.read_only_root);
-    } else {
-        const progress = Meter.socket(saved, setup);
-        try mountRoot(io, slot_index, settings, input.file, &offset, progress);
-    }
-    const root = Io.Dir.cwd();
-    if (input.file) |f| f.close(io);
-    const ids = try prepareIdentity(io, root, saved, &settings);
-    try prepareVolumes(io, root, &mount_trees, saved == null or saved.?.root_fd < 0);
-    try devices(io, root);
-    try processes(io, root);
-    if (!nat) try configureNetwork(settings, setup, slot_index);
-    try networkFiles(io, root, settings, nat, slot_index);
-    var secret_env: [64]Str = undefined;
-    if (saved) |slot| {
-        if (slot.secrets.len != 0) {
-            var entries: [runtime.limit]runtime.Entry = undefined;
-            const grants = try slot.secrets.parse(&entries);
-            try installSecrets(io, root, grants, settings);
-            settings.env = try secretEnvironment(a, &secret_env, settings.env, grants);
-        }
-    }
     for (mount_trees.list.slice(), 0..) |volume, i| {
-        const policy = targetPolicy(mount_trees.list.slice()[0..i], volume, volumeInitUid(&settings, ids.uid));
+        const policy = targetPolicy(mount_trees.list.slice()[0..i], volume, init_uid);
         // Many images make /var/run a link to /run. Recognize only
         // those exact spellings and walk the new parent without links.
         var target = volume.target[1..];
@@ -1094,30 +1185,109 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
         defer dir.close(io);
         try volumes.attach(io, mount_trees.fds[i], dir, volume, policy.create, policy.init_uid);
     }
-    mount_trees.close();
-    if (settings.private_tmp) {
-        // Linux 6.12.121 Documentation/filesystems/tmpfs.rst. Reject an
-        // image symlink before mounting in the still-private namespace.
-        root.createDir(io, "tmp", .default_dir) catch |err| {
-            if (err != error.PathAlreadyExists) return err;
-        };
-        const tmp = try root.openDir(io, "tmp", .{ .follow_symlinks = false, .iterate = true });
-        tmp.close(io);
-        const flags = flags_root | linux.MS.NOEXEC;
-        const data_tmp = "size=16m,nr_inodes=4096,mode=1777";
-        if (linux.mount("tmpfs", "/tmp", "tmpfs", flags, @intFromPtr(data_tmp)) != 0)
-            return error.TmpMount;
+}
+
+fn mountTmp(io: Io, root: Io.Dir, limits: *const @import("../container/MountLimits.zig")) !void {
+    if (limits.count == 0) return mountScratch(io, root, "/tmp", &.{ .len = 0, .size = limits.tmp, .mode = limits.mode }, 4096);
+    for (limits.entries[0..limits.count]) |*item| {
+        const entry = &item.*.?;
+        try mountScratch(io, root, entry.path(), entry, @as(u32, 4096) / limits.count);
     }
+}
+
+fn mountScratch(io: Io, root: Io.Dir, path: Str, entry: *const @import("../container/MountLimits.zig").Entry, inodes: u32) !void {
+    // Linux 6.12.121 Documentation/filesystems/tmpfs.rst. Reject an
+    // image symlink before mounting in the still-private namespace.
+    const dir = try parent(io, root, path[1..]);
+    defer dir.close(io);
+    const leaf = std.fs.path.basename(path);
+    dir.createDir(io, leaf, .default_dir) catch |err| {
+        if (err != error.PathAlreadyExists) return err;
+    };
+    const tmp = try dir.openDir(io, leaf, .{ .follow_symlinks = false, .iterate = true });
+    tmp.close(io);
+    var flags: u32 = flags_root | linux.MS.NOEXEC;
+    if (entry.read_only) flags |= linux.MS.RDONLY;
+    var tmp_options: [96]u8 = undefined;
+    const data_tmp = try std.fmt.bufPrintSentinel(&tmp_options, "size={d},nr_inodes={d},mode={o},uid={d},gid={d}", .{ entry.size, inodes, entry.mode, entry.uid, entry.gid }, 0);
+    var buf: [129]u8 = undefined;
+    const dest = try std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0);
+    if (linux.mount("tmpfs", dest.ptr, "tmpfs", flags, @intFromPtr(data_tmp.ptr)) != 0)
+        return error.TmpMount;
+}
+
+fn sharedMemory(saved: ?*LaunchRecord) !?i32 {
+    const slot = saved orelse return null;
+    if (slot.ipc_failure) |err| return err;
+    return @import("shared_memory.zig").prepare(slot.ipc_owner orelse slot.ipc_peer);
+}
+
+pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecord) !noreturn {
+    const shared = try sharedMemory(saved);
+    defer if (shared) |fd| {
+        _ = linux.close(fd);
+    };
+    // SAFETY: load returns only initialized bytes from the file or the packet.
+    var prefix: launch.LaunchPrefix = undefined;
+    const input = try LaunchInput.load(io, slot_index, saved, &prefix);
+    var offset: u64 = launch.settings_offset + input.data.len;
+    var scratch: [131072]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    const a = fixed.allocator();
+    var settings = try input.parse(a, saved);
+    try prepareImage(io, &settings, saved, setup);
+    try prepareNamespaces(nat, saved, settings);
+    var configs = @import("config_files.zig"){};
+    defer configs.close();
+
+    const group = try @import("cgroup.zig").prepare(settings.limits, slot_index, setup, saved != null);
+    // Pin every source before entering the image. Keep descriptors owned
+    // here through partial setup, then release them before execve.
+    const volumes = @import("../volumes/volume_guest.zig");
+    var mount_trees = volumes.Trees{};
+    defer mount_trees.close();
+    for (settings.mounts) |entry| {
+        if (entry.source != .guest or !entry.file) continue;
+        const fd = setup orelse return error.MonitorNeedsPool;
+        var reply: [1]u8 = undefined;
+        const request = socketRequest(entry);
+        if (linux.sendto(fd, &request, 1, linux.MSG.NOSIGNAL, null, 0) != 1 or
+            linux.read(fd, &reply, 1) != 1 or reply[0] != '+') return error.MonitorSetup;
+    }
+    try configs.prepare(io, &settings);
+    try mount_trees.prepareAll(io, settings.mounts, slot_index);
+    if (saved != null and saved.?.root_fd >= 0) {
+        try restoreRoot(saved.?.root_fd, settings.read_only_root);
+    } else {
+        const progress = Meter.socket(saved, setup);
+        try mountRoot(io, slot_index, settings, input.file, &offset, progress);
+    }
+    const root = Io.Dir.cwd();
+    if (input.file) |f| f.close(io);
+    const ids = try prepareIdentity(io, root, saved, &settings);
+    try prepareVolumes(io, root, &mount_trees, saved == null or saved.?.root_fd < 0);
+    try devices(io, root, settings.mount_limits.shm, shared);
+    try processes(io, root);
+    const joined = saved != null and saved.?.network_peer != null;
+    if (!nat and !joined) try configureNetwork(settings, setup, slot_index);
+    try networkFiles(io, root, settings, nat, slot_index, joined);
+    try configs.attach(io, root, settings.config_files);
+    var secret_env: [64]Str = undefined;
+    try prepareSecrets(io, root, saved, &settings, a, &secret_env);
+    try attachVolumes(io, root, &mount_trees, volumeInitUid(&settings, ids.uid));
+    mount_trees.close();
+    if (settings.private_tmp) try mountTmp(io, root, &settings.mount_limits);
     // Linux 6.12.121 fs/namespace.c do_reconfigure_mnt. Change only this
     // private root mount after setup. Child mounts keep their own flags.
     if (settings.read_only_root) {
         const flags = flags_root | linux.MS.BIND | linux.MS.REMOUNT | linux.MS.RDONLY;
         if (linux.mount(null, "/", null, flags, 0) != 0) return error.ReadOnlyRoot;
     }
-    if (group) |fd| try @import("cgroup.zig").join(fd);
+    try @import("cgroup.zig").enter(group, settings.limits);
     if (saved) |slot| {
         slot.merged = slot.root_fd < 0 and settings.base != null and settings.base.?.overlay;
         slot.policy = settings.policy;
+        slot.sample_interval_ms = settings.limits.sampleIntervalMs();
         slot.retain_root = settings.retain_root;
         if (slot.retain_root or settings.policy.mode != .no) {
             // Wick pool setup v1. Wait until PID 1 pins the writable root.
@@ -1190,8 +1360,11 @@ pub fn execExisting(
     }
     // Extend only this launch using the existing capability and namespace policy.
     if (config.Privileged) {
-        if (saved.sharesPid() or saved.host_network) return error.InvalidCapabilities;
+        if (saved.sharesPid() or saved.host_network or saved.network_peer != null or (!saved.egress and settings.service_name.len != 0)) return error.InvalidCapabilities;
         settings.cap_add = @import("../container/capabilities.zig").supported;
+        // Privileged exec can override only the four reviewed additions.
+        // Preserve reductions to the independent image initialization set.
+        settings.cap_drop &= ~settings.cap_add;
     }
     for (settings.mounts) |volume| {
         if (volume.source == .disk) try @import("../workspace/disk_guest.zig").refresh(io);
@@ -1219,11 +1392,13 @@ pub fn execExisting(
             }
         }
     }
+    try taskLimits(settings.limits, true);
     try enter(if (saved.merged) "/mnt/merged" else "/mnt");
-    const ids = if (config.User.len == 0)
+    var ids = if (config.User.len == 0)
         saved.ids
     else
         try saved.accounts.exec(config.User, saved.sharesPid());
+    ids.supplementary = saved.ids.supplementary;
     const mode: @import("isolation.zig").IdentityMode = if (config.User.len == 0)
         .inherit
     else if (config.Privileged)
@@ -1306,10 +1481,22 @@ fn secretEnvironment(a: std.mem.Allocator, env: *[64]Str, base: []const Str, gra
 
 // Linux v6.8 mount(2), tmpfs(5). The container has no processes yet.
 // Walk without following image links before mounting inside the private root.
+fn prepareSecrets(io: Io, root: Io.Dir, saved: ?*LaunchRecord, settings: *launch.Settings, a: std.mem.Allocator, secret_env: *[64]Str) !void {
+    if (saved) |slot| {
+        if (slot.secrets.len != 0) {
+            var entries: [runtime.limit]runtime.Entry = undefined;
+            const grants = try slot.secrets.parse(&entries);
+            try installSecrets(io, root, grants, settings.*);
+            settings.env = try secretEnvironment(a, secret_env, settings.env, grants);
+        }
+    }
+}
+
 fn installSecrets(io: Io, root: Io.Dir, grants: []const runtime.Entry, settings: launch.Settings) !void {
     for (grants) |entry| {
         if (!entry.env) break;
     } else return;
+    if (settings.private_tmp and settings.mount_limits.conflicts("/run/secrets")) return error.SecretMountConflict;
     for (settings.mounts) |v| if (runtime.conflicts(v.target)) return error.SecretMountConflict;
     const mountpoint = try parent(io, root, "run/secrets/.");
     mountpoint.close(io);
@@ -1435,4 +1622,17 @@ test "PAX timestamps preserve the hard link header or explicit target" {
 
 test {
     _ = @import("inspect_size.zig");
+}
+
+// Bridge writes to a private directory in the retained root. No host
+// directory is mounted. Refuse links or pre-populated output trees.
+fn prepareBridgeOutput(io: Io, root: Io.Dir, ids: identity.Ids, enabled: bool) !void {
+    if (!enabled) return;
+    root.createDir(io, "out", .fromMode(0o700)) catch |err| if (err != error.PathAlreadyExists) return err;
+    const dir = try root.openDir(io, "out", .{ .follow_symlinks = false, .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    if (try it.next(io) != null) return error.BridgeOutputNotEmpty;
+    if (linux.fchown(dir.handle, ids.uid, ids.gid) != 0 or linux.fchmod(dir.handle, 0o700) != 0)
+        return error.DirectoryOwnership;
 }

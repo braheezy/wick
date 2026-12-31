@@ -91,7 +91,7 @@ fn enter(
     saved: *const @import("rootfs.zig").LaunchRecord,
 ) !u8 {
     const flags = linux.CLONE.NEWNS | linux.CLONE.NEWPID | linux.CLONE.NEWNET |
-        linux.CLONE.NEWIPC | linux.CLONE.NEWUTS;
+        linux.CLONE.NEWIPC | linux.CLONE.NEWUTS | linux.CLONE.NEWCGROUP;
     if (linux.setns(target, flags) != 0) return error.JoinFailed;
     const pid = try @import("cgroup.zig").forkExec(slot_index);
     if (pid == 0) {

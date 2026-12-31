@@ -83,8 +83,9 @@ pub fn create(self: *Exec, server: *Server, fd: i32, body: []const u8) !void {
 
 fn allowsPrivileged(server: *Server) bool {
     const detached = &server.detached;
+    if (detached.identity.networkOwner()) |owner| if (owner.internalOnly()) return false;
     return server.pool != null and server.primary().streams and detached.image_len != 0 and
-        !detached.host_pid and detached.pid_peer == null and !detached.host_network;
+        !detached.host_pid and detached.pid_peer == null and detached.network_peer == null and !detached.host_network;
 }
 
 pub fn lookup(self: *const Exec, run: *const [64]u8, rest: []const u8) ?u64 {
@@ -251,6 +252,14 @@ test "privileged exec requires a managed image and private namespaces" {
     try t.expect(!allowsPrivileged(&server));
     server.detached.image_len = 1;
     try t.expect(allowsPrivileged(&server));
+    server.detached.identity = try @import("../compose/wire.zig").Identity.init(.{
+        .project = "demo",
+        .service = "db",
+        .hash = &@as([64]u8, @splat('a')),
+        .internal = 1,
+    }, "demo-db-1");
+    try t.expect(!allowsPrivileged(&server));
+    server.detached.identity = .{};
     server.detached.host_pid = true;
     try t.expect(!allowsPrivileged(&server));
     server.detached.host_pid = false;

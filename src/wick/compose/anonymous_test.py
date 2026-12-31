@@ -116,6 +116,35 @@ volumes:
         assert "demo_data" in run(wick, "volume", "ls")
         compose("down", "-v")
         assert "demo_" not in run(wick, "volume", "ls")
+        # Image defaults go through the same per-replica reuse and renewal
+        # path even when the service has no volumes section.
+        file.write_text("""services:
+  web:
+    image: demo-image-volumes:local
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM alpine
+        LABEL org.example.version="1.2" tier="image" com.docker.compose.service="forged"
+        VOLUME ["/cache"]
+    labels:
+      tier: service
+    command: sleep 300
+""")
+        compose("build", "web")
+        up("--no-build")
+        rows = compose("ps", "--format", '{{.Label "org.example.version"}} {{.Label "tier"}} {{.Label "com.docker.compose.service"}}')
+        assert rows.splitlines() == ["1.2 service web"] * 2, rows
+        for index in (1, 2):
+            execute(index, f"echo {index} >/cache/id")
+        up("--no-build", "--force-recreate")
+        for index in (1, 2):
+            assert execute(index, "cat /cache/id") == str(index)
+        up("--no-build", "--force-recreate", "--renew-anon-volumes")
+        for index in (1, 2):
+            execute(index, "test ! -e /cache/id")
+        assert compose("down", "--dry-run", "-v").count("remove volume anon") == 2
+        compose("down", "-v", "-t0")
     finally:
         run(engine, "engine", "stop")
 

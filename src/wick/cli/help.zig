@@ -10,6 +10,14 @@ pub fn flag(arg: Str) bool {
     return eq(u8, arg, "-h") or eq(u8, arg, "--help");
 }
 
+fn subgroup(group: Str, name: Str) ?[]const Row {
+    if (eq(u8, group, "buildx") and eq(u8, name, "imagetools")) return &catalog.imagetools;
+    if (eq(u8, group, "compose") and eq(u8, name, "bridge")) return &catalog.bridge;
+    if (eq(u8, group, "bridge") and eq(u8, name, "transformations")) return &catalog.transformations;
+    if (eq(u8, group, "compose") and eq(u8, name, "alpha")) return &catalog.alpha;
+    return null;
+}
+
 fn children(name: Str) ?[]const Row {
     if (eq(u8, name, "network")) return &catalog.network;
     if (eq(u8, name, "engine")) return &catalog.engine;
@@ -32,6 +40,7 @@ const Page = struct {
 
     fn list(self: Page, rows: []const Row) !void {
         for (rows) |row| {
+            if (eq(u8, row.name, "docker-cli-plugin-hooks")) continue;
             if (row.summary.len == 0) {
                 try self.out.print("\n{s}{s}:{s}\n", .{ self.bold, row.name, self.reset });
             } else try self.out.print("  {s}{s:<14}{s}{s}\n", .{ self.purple, row.name, self.reset, row.summary });
@@ -43,7 +52,7 @@ const Page = struct {
         var item: Row = .{ .name = "wick", .summary = "Run Linux containers on Apple Silicon.", .syntax = "COMMAND [OPTIONS]" };
         for (path, 0..) |part, i| {
             item = lookup(rows orelse return error.UnknownCommand, part) orelse return error.UnknownCommand;
-            rows = if (i == 0) children(part) else if (i == 1 and eq(u8, path[0], "buildx") and eq(u8, part, "imagetools")) &catalog.imagetools else null;
+            rows = if (i == 0) children(part) else subgroup(path[i - 1], part);
         }
         try self.out.print("{s}\n\n{s}Usage:{s}\n  {s}wick", .{ item.summary, self.bold, self.reset, self.purple });
         for (path) |part| try self.out.print(" {s}", .{part});
@@ -65,14 +74,65 @@ const Page = struct {
         try self.options(path, item);
     }
 
+    fn imageToolOptions(self: Page, item: Row) !void {
+        if (eq(u8, item.name, "inspect")) {
+            try self.option("    --raw", "Print the original registry JSON");
+            try self.option("    --format TEMPLATE", "Format the result with a Go template");
+        } else {
+            try self.option("-t, --tag IMAGE", "Publish under this name (repeatable)");
+            try self.option("    --annotation KEY=VALUE", "Set metadata such as index:io.example.revision=abc");
+            try self.option("    --dry-run", "Print the index without publishing");
+            try self.option("    --append", "Append to an existing index");
+            try self.option("-p, --platform PLATFORM", "Include only selected platforms");
+            try self.option("-f, --file FILE", "Read a source descriptor from a file");
+        }
+    }
+
+    fn alphaOptions(self: Page, item: Row) !void {
+        if (eq(u8, item.name, "generate")) {
+            try self.option("    --format yaml|json", "Select output format");
+            try self.option("    --name NAME", "Set project name");
+            try self.option("    --project-dir PATH", "Relativize bind mounts against PATH");
+        } else {
+            try self.option("    --image", "Include image names");
+            try self.option("    --networks", "Include service networks");
+            try self.option("    --ports", "Include published ports");
+            try self.option("    --spaces", "Indent with spaces");
+            try self.option("    --indentation-size N", "Indentation width (0 to 64)");
+        }
+        try self.option("    --dry-run", "Do not change containers");
+        try self.composeProjectOptions();
+    }
+
+    fn bridgeOptions(self: Page, path: Args) !void {
+        if (path.len == 3 and eq(u8, path[2], "convert")) {
+            try self.option("-o, --output DIR", "Write resources under DIR (default out)");
+            try self.option("-t, --transformation IMAGE", "Select a transformer image, repeatable");
+            try self.option("    --templates DIR", "Supply local templates");
+            try self.option("-y, --yes", "Replace matching output files");
+        } else if (path.len == 4 and eq(u8, path[3], "create")) {
+            try self.option("-f, --from IMAGE", "Read templates from a local image");
+        } else if (path.len == 4) {
+            try self.option("-q, --quiet", "Only display transformer names");
+            try self.option("    --format table|json", "Select output format");
+        }
+    }
+
     fn options(self: Page, path: Args, item: Row) !void {
         try self.heading("Options");
         try self.option("-h, --help", "Show help for this command");
+        if (eq(u8, item.name, "docker-cli-plugin-hooks")) return self.option("    --dry-run", "Execute command in dry run mode");
+        if (path.len >= 2 and eq(u8, path[1], "bridge")) {
+            return self.bridgeOptions(path);
+        }
+        if (path.len == 3 and eq(u8, path[1], "alpha")) return self.alphaOptions(item);
         if (eq(u8, item.name, "build")) {
             try self.option("    --ssh default|ID=PATH", "Forward an SSH agent during build");
         }
         if (path.len == 2 and eq(u8, path[0], "engine") and eq(u8, item.name, "provision")) {
             try self.option("    --archive FILE", "Read BuildKit from a local archive");
+            try self.option("    --with-git", "Install pinned Git tools on a new builder disk");
+            try self.option("    --git-packages DIR", "Install Git from local pinned Alpine packages");
             try self.option("    --gib N", "Create a disk of 1 to 128 GiB (default 16)");
             try self.option("    --add-amd64-emulator", "Install QEMU beside an existing disk without changing it");
         }
@@ -80,19 +140,7 @@ const Page = struct {
             try self.option("-i, --interactive", "Keep standard input open");
             try self.option("-t, --tty", "Allocate a pseudo-terminal");
         }
-        if (path.len == 3 and eq(u8, path[1], "imagetools")) {
-            if (eq(u8, item.name, "inspect")) {
-                try self.option("    --raw", "Print the original registry JSON");
-                try self.option("    --format TEMPLATE", "Format the result with a Go template");
-            } else {
-                try self.option("-t, --tag IMAGE", "Publish under this name (repeatable)");
-                try self.option("    --annotation KEY=VALUE", "Set metadata such as index:io.example.revision=abc");
-                try self.option("    --dry-run", "Print the index without publishing");
-                try self.option("    --append", "Append to an existing index");
-                try self.option("-p, --platform PLATFORM", "Include only selected platforms");
-                try self.option("-f, --file FILE", "Read a source descriptor from a file");
-            }
-        }
+        if (path.len == 3 and eq(u8, path[1], "imagetools")) try self.imageToolOptions(item);
         if (path.len == 2 and eq(u8, path[0], "buildx") and eq(u8, item.name, "bake")) {
             try self.option("-f, --file FILE", "Read HCL or JSON (default docker-bake.hcl)");
             try self.option("    --builder NAME", "Use a builder profile or a Wick context");
@@ -140,28 +188,109 @@ const Page = struct {
     fn composeStartupOptions(self: Page, command: []const u8) !void {
         if (eq(u8, command, "start"))
             try self.option("    --wait", "Wait for running or healthy services");
-        if (eq(u8, command, "up")) {
+        const create = eq(u8, command, "create");
+        const up = eq(u8, command, "up");
+        if (create or eq(u8, command, "scale"))
+            try self.option("    --dry-run", "Preview changes without applying them");
+        if (create) try self.option("    --quiet-pull", "Suppress pull progress");
+        if (up or eq(u8, command, "scale"))
+            try self.option("    --no-deps", "Skip dependencies");
+        if (up or create) {
+            try self.option("-y, --yes", "Assume yes for confirmation prompts");
+            try self.option("    --force-recreate", "Replace selected containers");
+            try self.option("    --no-recreate", "Keep existing containers despite changes");
+            try self.option("    --build", "Build images before starting");
+            try self.option("    --no-build", "Skip image builds");
+            try self.option("    --scale SERVICE=N", "Set the replica count");
+            try self.option("    --pull POLICY", "Set the image pull policy");
+        }
+        if (up) {
             try self.option("-w, --watch", "Watch files using each service’s develop rules");
             try self.option("-d, --detach", "Run in the background");
             try self.option("    --no-start", "Create service containers without starting them");
-            try self.option("-y, --yes", "Assume yes for confirmation prompts");
             try self.option("    --wait", "Wait for running or healthy services (implies -d)");
             try self.option("    --abort-on-container-exit", "Stop services when a container exits");
             try self.option("    --abort-on-container-failure", "Stop services when a container fails");
             try self.option("    --exit-code-from SERVICE", "Return the selected service exit status");
             try self.option("-V, --renew-anon-volumes", "Use fresh anonymous volumes when recreating containers");
-            try self.option("    --force-recreate", "Replace selected containers");
             try self.option("    --always-recreate-deps", "Replace implicit dependencies");
-            try self.option("    --no-recreate", "Keep existing containers despite changes");
-            try self.option("    --build", "Build images before starting");
-            try self.option("    --no-build", "Skip image builds");
-            try self.option("    --no-deps", "Skip dependencies");
-            try self.option("    --scale SERVICE=N", "Set the replica count");
             try self.option("-t, --timeout SECONDS", "Override the stop grace period");
         }
     }
 
+    fn composeContainerOptions(self: Page, name: Str) !void {
+        try self.dryRunOption(name);
+        if (eq(u8, name, "ls") or eq(u8, name, "volumes")) {
+            try self.option("-q, --quiet", "Print names only");
+            try self.option("    --format FORMAT", "Select table or json output");
+        }
+        if (eq(u8, name, "ls")) {
+            try self.option("-a, --all", "Include stopped projects");
+            try self.option("    --filter name=PATTERN", "Match project names");
+        }
+        if (eq(u8, name, "kill")) {
+            try self.option("-s, --signal SIGNAL", "Send a signal (default SIGKILL)");
+            try self.option("    --remove-orphans", "Include orphaned service containers");
+        } else if (eq(u8, name, "rm")) {
+            try self.option("-f, --force", "Skip confirmation");
+            try self.option("-s, --stop", "Stop running services before removal");
+            try self.option("-v, --volumes", "Remove attached anonymous volumes");
+        } else if (eq(u8, name, "wait")) {
+            try self.option("    --down-project", "Remove the project after waiting");
+        } else if (eq(u8, name, "stats")) {
+            try self.option("-a, --all", "Include stopped containers");
+            try self.option("    --aggregate", "Sum resource usage by project");
+            try self.option("    --all-projects", "Show every Compose project");
+            try self.option("    --format FORMAT", "Select table, json or a field template");
+            try self.option("    --no-stream", "Read one sample");
+            try self.option("    --no-trunc", "Show full container IDs");
+        } else if (eq(u8, name, "events")) {
+            try self.option("    --json", "Print one JSON object per event");
+            try self.option("    --since TIME", "Replay events since a timestamp or duration ago");
+            try self.option("    --until TIME", "Stop at a timestamp or duration ago");
+        } else if (eq(u8, name, "commit")) {
+            try self.option("-a, --author NAME", "Set the image author");
+            try self.option("-c, --change INSTRUCTION", "Apply an image configuration change");
+            try self.option("    --index N", "Select a service replica");
+            try self.option("-m, --message TEXT", "Set the commit message");
+            try self.option("-p, --pause", "Pause while snapshotting (default true)");
+        } else if (eq(u8, name, "export")) {
+            try self.option("    --index N", "Select a service replica");
+            try self.option("-o, --output FILE", "Write a new tar file instead of stdout");
+        } else if (eq(u8, name, "cp")) {
+            try self.option("    --all", "Include one-off containers");
+            try self.option("-a, --archive", "Preserve ownership");
+            try self.option("-L, --follow-link", "Follow source links");
+            try self.option("    --index N", "Select a service replica");
+        } else if (eq(u8, name, "port")) {
+            try self.option("    --index N", "Select a service replica");
+            try self.option("    --protocol PROTOCOL", "Select TCP or UDP");
+        } else if (eq(u8, name, "images")) {
+            try self.option("-q, --quiet", "Print distinct image IDs");
+            try self.option("    --format FORMAT", "Select table or json output");
+        }
+    }
+
+    fn dryRunOption(self: Page, name: Str) !void {
+        if (eq(u8, name, "publish")) return self.publishOptions();
+        for ([_]Str{ "images", "ls", "volumes", "stats", "events", "top", "cp", "commit", "export", "port", "kill", "pause", "unpause", "rm", "wait" }) |command| {
+            if (!eq(u8, name, command)) continue;
+            try self.option("    --dry-run", "Read current state without making changes");
+            break;
+        }
+    }
+
+    fn publishOptions(self: Page) !void {
+        try self.option("-y, --yes", "Confirm publishing the source files");
+        try self.option("    --oci-version VERSION", "Use OCI 1.0 or 1.1 (default)");
+        try self.option("    --insecure-registry", "Allow anonymous HTTP on 127.0.0.1");
+        try self.option("    --resolve-image-digests", "Include a locked image override");
+        try self.option("    --with-env", "Include referenced service env files");
+        try self.option("    --dry-run", "Validate without uploading");
+    }
+
     fn composeOptions(self: Page, item: Row) !void {
+        try self.composeContainerOptions(item.name);
         if (eq(u8, item.name, "cat")) return self.catOptions();
         if (eq(u8, item.name, "exec"))
             try self.option("-T, --no-TTY", "Disable automatic terminal allocation");
@@ -169,7 +298,7 @@ const Page = struct {
         if (eq(u8, item.name, "build"))
             try self.option("    --push", "Publish builds with an explicit service image");
         if (eq(u8, item.name, "plan")) try self.planOptions();
-        for ([_]Str{ "up", "down", "plan", "run", "watch" }) |command| {
+        for ([_]Str{ "up", "create", "down", "plan", "run", "watch" }) |command| {
             if (eq(u8, item.name, command)) {
                 try self.option("    --remove-orphans", "Remove orphaned project containers");
                 break;
@@ -199,6 +328,10 @@ const Page = struct {
         if (eq(u8, item.name, "version")) {
             try self.option("    --short", "Print only the version number");
             try self.option("-f, --format FORMAT", "Select pretty or json output");
+        } else if (eq(u8, item.name, "push")) {
+            try self.option("    --include-deps", "Include service dependencies");
+            try self.option("    --ignore-missing", "Skip missing local images");
+            try self.option("-q, --quiet", "Suppress successful push messages");
         } else if (eq(u8, item.name, "pull")) {
             try self.option("    --include-deps", "Pull dependencies of selected services");
             try self.option("    --ignore-buildable", "Skip services with build definitions");
@@ -212,10 +345,15 @@ const Page = struct {
     fn composeProjectOptions(self: Page) !void {
         try self.heading("Project options before the command");
         try self.option("-f, --file FILE", "Read a Compose file (repeatable)");
+        try self.option("    --compatibility", "Use underscores in generated container and image names");
+        try self.option("    --all-resources", "Include unreferenced resources in config");
+        try self.option("    --ansi MODE", "Set color mode to auto, always or never (legacy --no-ansi)");
+        try self.option("    --project-directory DIR", "Set the project base directory (legacy --workdir)");
+        try self.option("-v, --version", "Show the Compose version");
         try self.option("-p, --project-name NAME", "Set the project name");
         try self.option("    --env-file FILE", "Load variables from a file");
         try self.option("    --profile NAME", "Enable a service profile");
-        try self.option("    --progress MODE", "Progress output (auto, plain, json, quiet)");
+        try self.option("    --progress MODE", "Progress output (auto, tty, plain, json, quiet or none)");
         try self.option("    --parallel N", "Limit concurrent pulls, builds and container preparations");
         try self.option("    --dry-run", "Preview the plan");
     }
@@ -295,8 +433,8 @@ fn requested(args: Args) bool {
         if (eq(u8, arg, "--")) return false;
         if (eq(u8, arg, "--help")) return true;
         // Docker also uses -h for hostname, so retain the bare help form.
-        if (eq(u8, arg, "-h") and index == args.len - 1 and index <= 3) {
-            var path: [3][:0]const u8 = undefined;
+        if (eq(u8, arg, "-h") and index == args.len - 1 and index <= 4) {
+            var path: [4][:0]const u8 = undefined;
             if (catalogPath(args[0..index], &path)) |topic| {
                 if (topic.len == index) return true;
             } else if (index == 1 or index == 2) return true;
@@ -321,7 +459,7 @@ fn composeCommandArgs(args: Args) Args {
     return args[args.len..];
 }
 
-fn catalogPath(args: Args, path: *[3][:0]const u8) ?Args {
+fn catalogPath(args: Args, path: *[4][:0]const u8) ?Args {
     if (args.len == 0) return path[0..0];
     path[0] = args[0];
     if (lookup(&root, path[0]) == null) return null;
@@ -334,10 +472,17 @@ fn catalogPath(args: Args, path: *[3][:0]const u8) ?Args {
     else
         rest[0];
     if (lookup(group, path[1]) == null) return null;
-    if (eq(u8, path[0], "buildx") and eq(u8, path[1], "imagetools")) {
+    if (subgroup(path[0], path[1])) |commands| {
         if (rest.len > 1 and !flag(rest[1])) {
-            if (lookup(&catalog.imagetools, rest[1]) == null) return null;
+            if (lookup(commands, rest[1]) == null) return null;
             path[2] = rest[1];
+            if (subgroup(path[1], path[2])) |nested| {
+                if (rest.len > 2 and !flag(rest[2])) {
+                    if (lookup(nested, rest[2]) == null) return null;
+                    path[3] = rest[2];
+                    return path[0..4];
+                }
+            }
             return path[0..3];
         }
     }
@@ -364,7 +509,7 @@ fn genericHelp(a: std.mem.Allocator, args: Args) !?Str {
 pub fn show(mode: Color, a: std.mem.Allocator, env: std.process.Environ, args: Args) !?Str {
     const implicit = args.len == 0 or (args.len == 1 and children(args[0]) != null);
     if (!implicit and !requested(args)) return null;
-    var storage: [3][:0]const u8 = undefined;
+    var storage: [4][:0]const u8 = undefined;
     const path = if (args.len != 0 and std.mem.startsWith(u8, args[0], "-"))
         storage[0..0]
     else

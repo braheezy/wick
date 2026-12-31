@@ -15,51 +15,108 @@ const Options = struct {
     path: Str,
 };
 
-pub fn resolveProject(a: A, project: std.json.Value, environ: std.process.Environ) !void {
+fn collect(a: A, references: *std.ArrayList(*std.json.Value), container: Map, mounts: bool) !void {
+    if (container.getPtr("image")) |value| {
+        if (value.* != .string) return error.InvalidReference;
+        if (value.string.len != 0) try references.append(a, value);
+    }
+    if (!mounts) return;
+    const list = container.get("volumes") orelse return;
+    for (list.array.items) |item| {
+        if (!@import("image_mounts.zig").matches(item)) continue;
+        const source = item.object.getPtr("source") orelse return error.InvalidVolumeSource;
+        if (source.* != .string or source.string.len == 0) return error.InvalidVolumeSource;
+        try references.append(a, source);
+    }
+}
+
+pub fn warnHooks(project: std.json.Value) void {
+    const services = project.object.get("services") orelse return;
+    for (services.object.keys(), services.object.values()) |name, service| {
+        const hooks = service.object.get("pre_start") orelse continue;
+        for (hooks.array.items) |hook| {
+            const image = hook.object.get("image") orelse continue;
+            if (image.string.len == 0) continue;
+            std.log.warn("service {f} has pre_start images omitted by --lock-image-digests. Use --resolve-image-digests to pin them.", .{std.zig.fmtString(name)});
+            break;
+        }
+    }
+}
+
+pub fn resolveProject(a: A, project: std.json.Value, environ: std.process.Environ, raw: bool) !void {
     var cache: Map = .empty;
     var socket: ?Str = null;
     var threaded = std.Io.Threaded.init(a, .{ .environ = environ });
     defer threaded.deinit();
     const io = threaded.io();
     var config: ?registry = null;
-    const services = project.object.get("services").?.object;
-    for (services.values()) |*service| {
-        if (service.object.getPtr("image")) |value| {
-            const canonical = try canonicalName(a, value.string);
-            const cached = try cache.getOrPut(a, canonical);
-            if (!cached.found_existing) {
-                const locked = if (std.mem.indexOfScalar(u8, canonical, '@') != null)
-                    canonical
-                else blk: {
-                    if (socket == null) {
-                        const host = environ.getPosix("DOCKER_HOST") orelse
-                            try @import("../runtime/local.zig").manage(a, environ, .start);
-                        if (!std.mem.startsWith(u8, host, "unix:///"))
-                            return error.ExpectedWickSocket;
-                        socket = host["unix://".len..];
-                        config = try registry.load(a, io, environ);
-                    }
-                    break :blk try resolve(a, config.?, socket.?, canonical);
-                };
-                cached.value_ptr.* = .{ .string = locked };
-            }
-            value.* = cached.value_ptr.*;
+    var references: std.ArrayList(*std.json.Value) = .empty;
+    for ([_]Str{ "services", "jobs" }) |section| {
+        const entries = project.object.get(section) orelse continue;
+        for (entries.object.values()) |entry| {
+            try collect(a, &references, entry.object, true);
+            const hooks = entry.object.get("pre_start") orelse continue;
+            // Compose v5.8.1 cmd/compose/config.go resolveServiceImageDigests
+            // folds hook images, but only parent volume sources, into raw output.
+            for (hooks.array.items) |hook| try collect(a, &references, hook.object, !raw);
         }
+    }
+    for (references.items) |value| {
+        const canonical = try canonicalName(a, value.string);
+        const cached = try cache.getOrPut(a, canonical);
+        if (!cached.found_existing) {
+            const locked = if (std.mem.indexOfScalar(u8, canonical, '@') != null)
+                canonical
+            else blk: {
+                if (socket == null) {
+                    const host = environ.getPosix("DOCKER_HOST") orelse
+                        try @import("../runtime/local.zig").manage(a, environ, .start);
+                    if (!std.mem.startsWith(u8, host, "unix:///"))
+                        return error.ExpectedWickSocket;
+                    socket = host["unix://".len..];
+                    config = try registry.load(a, io, environ);
+                }
+                break :blk try resolve(a, config.?, socket.?, canonical);
+            };
+            cached.value_ptr.* = .{ .string = locked };
+        }
+        value.* = cached.value_ptr.*;
     }
 }
 
 pub fn renderLock(a: A, project: std.json.Value, options: Options, out: *std.Io.Writer) !void {
     if (options.quiet) return;
     var lock: Map = .empty;
-    const services = project.object.get("services").?.object;
-    for (services.keys(), services.values()) |name, service| {
-        var entry: Map = .empty;
-        if (service.object.get("image")) |value| try entry.put(a, "image", value);
-        try lock.put(a, name, .{ .object = entry });
+    if (options.json and options.interpolate) try lock.put(a, "name", .{ .string = "" });
+    for ([_]Str{ "services", "jobs" }) |section| {
+        const entries = project.object.get(section) orelse continue;
+        var rows: Map = .empty;
+        for (entries.object.keys(), entries.object.values()) |name, item| {
+            var entry: Map = .empty;
+            if (item.object.get("image")) |value| try entry.put(a, "image", value);
+            if (item.object.get("volumes")) |list| {
+                var selected = std.json.Array.init(a);
+                for (list.array.items) |mount| {
+                    if (@import("image_mounts.zig").matches(mount)) try selected.append(mount);
+                }
+                if (selected.items.len != 0) try entry.put(a, "volumes", .{ .array = selected });
+            }
+            if (options.json and options.interpolate) {
+                try entry.put(a, "command", .null);
+                try entry.put(a, "entrypoint", .null);
+            }
+            try rows.put(a, name, .{ .object = entry });
+        }
+        try lock.put(a, section, .{ .object = rows });
     }
     var buffered: std.Io.Writer.Allocating = .init(a);
     const writer = if (options.path.len == 0) out else &buffered.writer;
-    try render(a, lock, options, writer);
+    if (options.json) {
+        try std.json.Stringify.value(std.json.Value{ .object = lock }, .{ .whitespace = .indent_2 }, writer);
+        try writer.writeByte('\n');
+    } else {
+        for (lock.keys(), lock.values()) |section, rows| try renderSection(section, rows.object, writer);
+    }
     if (options.path.len != 0) try std.Io.Dir.cwd().writeFile(
         std.Io.Threaded.global_single_threaded.io(),
         .{
@@ -95,27 +152,18 @@ fn resolve(a: A, config: registry, socket: Str, name: Str) !Str {
     return std.fmt.allocPrint(a, "{s}@{s}", .{ name, parsed.Descriptor.digest });
 }
 
-fn render(a: A, lock: Map, options: Options, out: *std.Io.Writer) !void {
-    if (options.json) {
-        if (!options.interpolate) {
-            try std.json.Stringify.value(.{
-                .services = std.json.Value{ .object = lock },
-            }, .{ .whitespace = .indent_2 }, out);
-            return out.writeByte('\n');
-        }
-        for (lock.values()) |*entry| {
-            try entry.object.put(a, "command", .null);
-            try entry.object.put(a, "entrypoint", .null);
-        }
-        try std.json.Stringify.value(.{ .name = "", .services = std.json.Value{ .object = lock } }, .{ .whitespace = .indent_2 }, out);
-        return out.writeByte('\n');
-    }
-    if (lock.count() == 0) return out.writeAll("services: {}\n");
-    try out.writeAll("services:\n");
+fn renderSection(section: Str, lock: Map, out: *std.Io.Writer) !void {
+    try out.writeAll(section);
+    if (lock.count() == 0) return out.writeAll(": {}\n");
+    try out.writeAll(":\n");
     for (lock.keys(), lock.values()) |name, entry| {
         try out.writeAll("  ");
         try std.json.Stringify.value(name, .{}, out);
-        if (entry.object.get("image")) |value| {
+        if (entry.object.contains("volumes")) {
+            try out.writeAll(": ");
+            try std.json.Stringify.value(entry, .{}, out);
+            try out.writeByte('\n');
+        } else if (entry.object.get("image")) |value| {
             try out.writeAll(":\n    image: ");
             try std.json.Stringify.value(value.string, .{}, out);
             try out.writeByte('\n');

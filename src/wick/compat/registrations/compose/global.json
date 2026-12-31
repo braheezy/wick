@@ -1,1 +1,1 @@
-{"flags": ["dry-run", "env-file", "file", "parallel", "profile", "progress", "project-name"], "allow_false": ["dry-run"]}
+{"flags": ["all-resources", "ansi", "compatibility", "dry-run", "env-file", "file", "insecure-registry", "no-ansi", "parallel", "profile", "progress", "project-directory", "project-name", "version", "verbose", "workdir"], "allow_false": ["all-resources", "compatibility", "dry-run", "no-ansi", "verbose", "version"]}

@@ -230,8 +230,9 @@ generation so an old packet cannot match a reused console digit.
 
 The session worker owns the Docker connections and retained state. During a
 detached run it blocks on the listener, guest notifications and cancellation.
-It parses one client request at a time. It can hold the CLI's pre-start waiter,
-one additional running waiter and one lifecycle request. The VM owner alone
+It parses one client request at a time. Each container can hold eight
+waiters and one lifecycle request. A removal waiter stays registered
+across process exits and restarts until the slot is released. The VM owner alone
 writes console commands. Shutdown interrupts the worker before releasing its
 sockets and staged image.
 
@@ -260,6 +261,17 @@ The CLI converts durations and dates to Unix seconds with optional fractional
 nanoseconds. The API uses that decimal form. Both Wick logs command spellings
 forward `--details` and `--details=true` as `details=1`. Explicit false disables
 it. Wick has no configured logging attributes to add, so logs remain unchanged.
+
+Engine v1.52 `HostConfig.LogConfig` accepts `json-file`, `local` and
+`none`. Inspect preserves the driver and supplied `max-size`, `max-file`,
+`mode` and `compress` strings. The two history drivers support explicit
+blocking delivery and disabled compression. Rotation uses fixed-size payload segments within the
+session history. The default `json-file` has no additional rotation limit
+and uses one segment when a size is set. The `local` defaults are five
+20 MiB segments, subject to the much smaller history ceiling. The `none`
+driver skips history allocation and returns HTTP 501 for log reads.
+Native foreground followers use `wick_live=1` with follow enabled for
+live delivery without replay on such services.
 
 - PIPE mode retains the most recent 64 KiB or 4,096 transfer fragments per
   service, whichever fills first. Storage is allocated on first output.
@@ -313,8 +325,12 @@ The session queues the command and signal as one atomic value.
   ID, writable root, log budget, waiters and exec sequence span the restart.
   A failed root capture leaves the original service running.
 
-Manual restart covers running detached services with no active exec, stats
-request or attached stream. Pool services with live project binds retain the
+Manual restart covers running detached services with no active exec,
+stats request or pending refresh. In a pool, the guest reports the old
+process exit with `1 l SLOT -CODE` before launching its replacement. The
+host closes the previous attachment and completes process waiters. A
+successful setup acknowledgement publishes start and restart events
+without increasing the automatic retry count. Pool services with live project binds retain the
 grant and reopen the selected sources. Serial project binds, synchronized
 workspaces, serial NAT sessions and paused containers reject running restart.
 
@@ -503,8 +519,9 @@ The guest-free wire regression is `stats_all_wire_test.py` in the same directory
 For running pooled services, `docker stats --no-stream NAME...` uses
 Engine API v1.52 ContainerStats with `stream=false`. One request per slot
 can wait for samples. A second concurrent request or an exit during
-sampling returns 409. PID 1 takes two fresh CPU readings one guest
-CPU quota period apart (currently 100 ms, see [Limits.zig](../src/wick/container/Limits.zig)).
+sampling returns 409. PID 1 takes two fresh CPU readings at least 100 ms apart, spanning
+whole guest scheduling periods rounded up to a millisecond. The default
+is 100 ms and the longest interval is one second.
 The existing poll loop schedules only pending pairs and services the slots
 concurrently. The shorter interval gives less smoothing on bursty work.
 The API also accepts `one-shot=true` with `stream=false` for a single
@@ -521,8 +538,18 @@ retires any outstanding request before reuse.
 [Stats.zig](../src/wick/engine/Stats.zig) reports CPU time, memory usage and task
 counts from `cpu.stat`, `memory.current` and `pids.current`. Aggregate CPU
 capacity uses host elapsed time times configured guest vCPUs. Unlimited
-memory uses configured guest RAM. Streaming, network and block I/O
-counters are unsupported. Docker can display zeros for omitted fields.
+memory uses configured guest RAM. Streaming remains unsupported.
+
+Before the final reading, the guest can send up to three additional
+acknowledged stats records. The payload starts with M, N or B followed
+by 22 unpadded base64 characters encoding two big-endian u64 byte counts.
+M carries inactive file cache from `memory.stat` and a reserved zero.
+N sums received and transmitted bytes across non-loopback devices in
+`/proc/<pid>/net/dev` under one Engine network key, `aggregate`.
+Host networking and services borrowing a peer's network skip this
+measurement. B sums read and written bytes across `io.stat` devices
+when the kernel provides the cgroup I/O controller. Missing or oversized
+optional readings are omitted. Docker can display zeros for omitted fields.
 
 ## Running commands inside a service
 
@@ -601,13 +628,18 @@ docker rm svc
 | Docker option | Supported positive values | Guest setting |
 | --- | --- | --- |
 | `--memory` | at least 6 MiB, up to signed 64-bit bytes | `memory.max` in bytes |
-| `--cpus` | 0.01–1 in 0.00001 increments | `cpu.max` with a 100,000 µs period |
+| `--cpus` | 0.01–1, truncated to whole µs per period | `cpu.max` with a 100,000 µs period |
 | `--pids-limit` | 1–4096 tasks including threads | `pids.max` |
 
 These ranges are Wick probe policy. Omission or zero leaves the corresponding
 controller unlimited within the VM. A PID limit of -1 also means unlimited.
-Custom CPU periods, quotas, shares, CPU sets, swap limits and memory
-reservations are rejected.
+Engine `MemoryReservation` sets cgroup v2 `memory.low` for best-effort
+protection starting at 6 MiB, bounded by any hard memory limit.
+`CpuShares` from 2 through 262144 maps to `cpu.weight` from 1 through
+10000 via opencontainers/cgroups v0.0.6. Zero preserves the defaults.
+Engine `CpuPeriod` and `CpuQuota` set the cgroup v2 scheduling window and
+budget directly. They cannot be combined with `NanoCpus`. See the
+[Compose limits](COMPOSE.md) for CPU, affinity and swap ranges.
 
 `docker container create/run --cgroup-parent` (also `docker create/run`) accepts a
 cgroupfs parent in the managed guest. Relative and absolute spellings address
@@ -672,14 +704,14 @@ to read /proc/self/smaps. Isolated network namespaces bring up loopback
 without an external interface.
 
 The [guest launcher](../src/wick/guest/isolation.zig) resets capability sets,
-drops supplementary groups, switches to the
+replaces inherited groups with explicit nonzero group grants, switches to the
 [resolved IDs](COMPOSE.md#service-users), sets `no_new_privs` and installs
 the syscall filter. The default capability sets are empty.
 
 A managed image with no configured user can start as UID 0 in
 a private PID namespace when every mount is a named or anonymous volume
 or a VM-local or live VirtioFS bind. An empty mount list also qualifies. This requires
-no runtime secrets, no explicit capability drop and either the original
+no runtime secrets, no `ALL` capability drop and either the original
 `ENTRYPOINT` or, for images without one, the original `CMD`. Replacing
 the entrypoint or overriding a CMD-only image's command disables the grant.
 Without explicit additions the bounding, permitted and effective sets are limited to CHOWN, DAC_OVERRIDE,
@@ -702,7 +734,11 @@ Managed image containers with private PID namespaces can request
 `--cap-add` repeatedly. The [allowlist](../src/wick/container/capabilities.zig)
 accepts NET_ADMIN, NET_BIND_SERVICE, SYS_NICE and SYS_TIME, case-insensitively,
 with an optional CAP_ prefix. `--cap-drop ALL` removes the automatic image
-init grant. The explicit additions still apply. The engine validates the
+init grant. The explicit additions still apply. Named drops in Compose
+or Engine `HostConfig.CapDrop` subtract from the initialization mask before
+the guest selects its syscall filter. The guest always clears the upper
+capability word. A named drop never grants a capability or enables a
+syscall. The engine validates the
 names and the guest validates the mask again. Wick carries the additions
 through execve for non-root processes using the inheritable and ambient
 sets. This applies to a configured non-root image user as well. Default
@@ -721,14 +757,23 @@ No capability implies privileged mode, a writable /proc or a device grant.
 Run `python3 -B src/wick/harness/capabilities_test.py /opt/homebrew/bin/wick`
 for disposable guest checks, including stock Docker when installed.
 
-Each service has a private IPC namespace. Exec and probes join that namespace.
+Each service defaults to a private IPC namespace. Exec and probes join
+the selected namespace. For [Compose IPC sharing](COMPOSE.md#service-ipc-sharing),
+the supervisor stages a bounded tmpfs per shareable slot. Pool start
+suffix `I<bank><slot>` selects a target by pinned container identity.
+For the target, three printable bytes encode the page count minus one
+using two, six and six bits. The child joins only the target's IPC
+namespace with a pidfd, clones the selected mount with `open_tree`,
+detaches the staging directory and installs the clone at `/dev/shm`
+after entering the image. The supervisor releases the staging mount
+when it discards the target launch record.
 The filter permits System V shared memory and semaphore operations, account
 changes subject to Linux credential checks, and FIFO creation through
 `mknodat`. Linux checks `capset` against the task's credentials and bounding
 set. Device creation and namespace changes remain blocked.
 Thread affinity changes via `sched_setaffinity` require PID zero (calling
 thread), including when the PID namespace is shared.
-The launcher mounts a private 64 MiB tmpfs at `/dev/shm` with nodev, nosuid
+The launcher defaults to a private 64 MiB tmpfs at `/dev/shm` with nodev, nosuid
 and noexec. A fresh writable named volume for image initialization inherits
 the image directory's mode and IDs when both directories are empty.
 An explicit service user can also inherit this metadata when the image
@@ -766,9 +811,9 @@ By default, detached processes and noninteractive exec commands inherit a readab
 can check whether stdin is a terminal and receive immediate EOF on read.
 For `OpenStdin` without an attached input client, PIPE modes 6 (logs)
 and 7 (attached output) let PID 1 retain the pipe writer until child
-cleanup. No input buffer or host polling is needed. Attached pipes and
-terminals keep their normal input streams. Live attachment after start
-remains unsupported.
+cleanup. A late input attachment activates forwarding on demand. When
+the client disconnects, the writer stays open for the next attachment.
+Attached pipes and terminals keep their normal input streams.
 
 Docker inspection reports the configured user, capability additions, drops and no-new-privileges
 setting. The [create policy](../src/wick/container/policy.zig) accepts explicit
@@ -1048,3 +1093,13 @@ for `ExecInspect`. Detached output is separate from container logs. The
 existing one-exec-per-container limit also applies to detached commands.
 Run `python3 src/wick/harness/exec_detach_test.py zig-out/bin/wick` against
 an installed runtime to check this behavior and stopping with an exec active.
+
+## Compose process settings
+
+With a disposable managed engine and a cached Alpine image, run
+`python3 src/wick/harness/compose_process_test.py "$PWD/zig-out/bin/wick" /absolute/path/to/socket alpine`.
+The probe checks supplementary groups, the file creation mask and open-file
+limits in both the service and exec. It also checks that a private PID 1
+forwards the configured stop signal and returns the application's exit code.
+The init runs after the normal credential and isolation setup and closes
+its inherited descriptors. Shared PID namespaces cannot request it.

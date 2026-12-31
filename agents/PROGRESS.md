@@ -10,7 +10,8 @@ interactive navigation or complex text layout becomes necessary.
 
 - Auto selects inline output for an interactive stdout, plain output for
   pipes and dumb terminals. Respect NO_COLOR and Wick's color setting.
-  Compose accepts --progress auto, plain, json or quiet. Plain keeps action
+  Compose accepts `--progress` with auto, tty, plain, json, quiet or none.
+  Tty forces inline output. None aliases quiet. Plain keeps action
   lines for scripts. Quiet suppresses progress while preserving service logs.
   JSON emits one object per line. Diagnostics belong on stderr.
 - Dry runs describe intent. Live actions begin at dispatch and complete only

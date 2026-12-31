@@ -20,6 +20,7 @@ secrets: Map = .empty,
 agents: Map = .empty,
 stores: Map = .empty,
 writable: Map = .empty,
+cache_tags: Map = .empty,
 outputs: std.ArrayList(?Destination) = .empty,
 exporters: std.ArrayList(Str) = .empty,
 cache: std.ArrayList(struct { import: bool, data: Str }) = .empty,
@@ -155,16 +156,22 @@ pub fn cacheOption(r: *Request, import: bool, s: Str) !void {
         const key = if (import) "src" else "dest";
         const dir = f.values.get(key) orelse return error.MissingCacheDirectory;
         const root = try r.path(dir);
-        try r.stores.put(r.a, try u.fmt(r.a, "local:{s}", .{dir}), root);
-        if (!import) try r.writable.put(r.a, try u.fmt(r.a, "local:{s}", .{dir}), root);
-        if (import and !f.values.contains("digest")) {
-            const index = u.read(r.a, r.io, try u.fmt(r.a, "{s}/index.json", .{root}), 1 << 20) catch |err| switch (err) {
+        const id = try u.fmt(r.a, "local:{s}", .{dir});
+        const tag = f.values.get("tag") orelse "latest";
+        if (tag.len == 0) return error.InvalidCacheTag;
+        const explicit: Str = f.values.get("digest") orelse "";
+        if (import and explicit.len == 0) {
+            const cache_index = @import("cache_index.zig");
+            const index = u.read(r.a, r.io, try u.fmt(r.a, "{s}/index.json", .{root}), cache_index.max_bytes) catch |err| switch (err) {
                 error.FileNotFound => return,
                 else => return err,
             };
-            const entries = try u.list(try u.parse(r.a, index), "manifests");
-            if (entries.len == 0) return error.MissingCacheManifest;
-            try f.values.put(r.a, "digest", try u.field(entries[0], "digest"));
+            try f.values.put(r.a, "digest", try cache_index.digest(try u.parse(r.a, index), tag));
+        }
+        try r.stores.put(r.a, id, root);
+        if (!import) {
+            try r.writable.put(r.a, id, root);
+            try r.cache_tags.put(r.a, id, tag);
         }
     }
     if (import) {

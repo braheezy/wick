@@ -77,8 +77,11 @@ pub fn metadata(req: *Request, bytes: u.Str) !u.V {
             v = try u.parse(a, data);
             if (req.writable.get("export")) |root| try index(req, root, v);
         } else if (u.eq(u8, key, "cache.manifest")) {
-            var it = req.writable.iterator();
-            while (it.next()) |entry| if (std.mem.startsWith(u8, entry.key_ptr.*, "local:")) try index(req, entry.value_ptr.*, try u.parse(a, value));
+            var it = req.cache_tags.iterator();
+            while (it.next()) |entry| {
+                const root = req.writable.get(entry.key_ptr.*) orelse return error.ReadOnlyStore;
+                try @import("cache_index.zig").save(a, req.io, root, try u.parse(a, value), entry.value_ptr.*);
+            }
         }
         try u.put(a, &result, key, v);
     }

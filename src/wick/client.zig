@@ -658,7 +658,7 @@ pub const Response = struct {
             .{ method, route, connection, extension, if (auth.len == 0) "" else "X-Registry-Auth: ", auth, if (auth.len == 0) "" else "\r\n", if (options.tar) "x-tar" else "json", framing },
         );
         try writeAll(fd, message);
-        if (options.archive) |reader| try sendArchive(fd, reader) else try writeAll(fd, body);
+        if (options.archive) |reader| try sendArchive(fd, body, reader) else try writeAll(fd, body);
         const end = try self.readHead(fd);
         const status = try parseStatus(self.data[0..end]);
         self.status = status;
@@ -740,9 +740,14 @@ fn commandProgress(a: std.mem.Allocator, invocation: @import("compat/docker.zig"
 }
 
 // Docker Engine v1.52 ImageLoad, RFC 9112 §7.1 chunked transfer coding.
-fn sendArchive(fd: i32, reader: *std.Io.Reader) !void {
+fn sendArchive(fd: i32, prefix: Str, reader: *std.Io.Reader) !void {
     var buffer: [65536]u8 = undefined;
     var header: [24]u8 = undefined;
+    if (prefix.len != 0) {
+        try writeAll(fd, try std.fmt.bufPrint(&header, "{x}\r\n", .{prefix.len}));
+        try writeAll(fd, prefix);
+        try writeAll(fd, "\r\n");
+    }
     while (true) {
         const n = try reader.readSliceShort(&buffer);
         try writeAll(fd, try std.fmt.bufPrint(&header, "{x}\r\n", .{n}));

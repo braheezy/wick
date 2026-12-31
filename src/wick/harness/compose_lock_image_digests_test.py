@@ -69,6 +69,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as temp:
             result = subprocess.run([*cli, "config", *flags], cwd=root, env=env,
                                     capture_output=True, text=True, timeout=20)
             assert bool(result.returncode) == fail, (result.stdout, result.stderr)
+            invoke.stderr = result.stderr
             return result.stdout
 
         native = [binary, "compose"]
@@ -141,6 +142,60 @@ with tempfile.TemporaryDirectory(dir="/tmp") as temp:
                                    "serveraddress": "https://index.docker.io/v1/"}
         assert invoke(native, "--lock-image-digests=bad", fail=True) == ""
         assert server.seen == []
+        (root / "compose.yaml").write_text("""name: demo
+services: {api: {image: alpine:3}}
+jobs:
+  archive: {image: busybox, triggers: {manual: true}}
+  inactive: {image: missing, profiles: [dev], triggers: {manual: true}}
+""")
+        for flag in ("--lock-image-digests", "--resolve-image-digests"):
+            expected = json.loads(invoke(reference, flag, "--format", "json"))
+            actual = json.loads(invoke(native, flag, "--format", "json"))
+            assert actual == expected, (actual, expected)
+            assert len(server.seen) == 2
+        assert "jobs:" in invoke(native, "--lock-image-digests", "--format", "yaml")
+        for project in ("""name: demo
+services:
+  app:
+    image: alpine:3
+    volumes: [{type: image, source: alpine:3, target: /parent}]
+    pre_start:
+      - command: echo prepare
+      - image: busybox
+        command: [echo, check]
+        per_replica: true
+        volumes: [{type: image, source: org/tools:1, target: /tools}]
+""", """name: demo
+jobs:
+  batch: {image: alpine:3, triggers: {manual: true}}
+"""):
+            (root / "compose.yaml").write_text(project)
+            for mode in ([], ["--no-interpolate"], ["--no-interpolate", "--no-normalize"]):
+                for flag in ("--lock-image-digests", "--resolve-image-digests"):
+                    args = [flag, "--format=json", *mode]
+                    expected = json.loads(invoke(reference, *args))
+                    warning = "pre_start" in invoke.stderr
+                    actual = json.loads(invoke(native, *args))
+                    assert actual == expected, (args, actual, expected)
+                    assert ("pre_start" in invoke.stderr) == warning, invoke.stderr
+                    assert len(server.seen) == len(set(server.seen)), server.seen
+        (root / "compose.yaml").write_text("""name: demo
+services: {web: {build: .}}
+jobs:
+  worker: {build: ., triggers: {manual: true}}
+  disabled: {build: ., profiles: [extra], triggers: {manual: true}}
+""")
+        for extra in ([], ["--compatibility"], ["--profile", "extra"]):
+            for target in ([], ["web"]):
+                args = ["--images", *target]
+                expected = invoke([*reference, *extra], *args)
+                actual = invoke([*native, *extra], *args)
+                assert sorted(actual.splitlines()) == sorted(expected.splitlines()), (extra, actual, expected)
+                assert not server.seen
+        for field in ("pre_start: wrong", "pre_start: [wrong]", "volumes: [{type: image, target: /data}]"):
+            (root / "compose.yaml").write_text(f"services: {{app: {{image: alpine, {field}}}}}")
+            invoke(native, "--no-interpolate", "--resolve-image-digests", fail=True)
+            assert not server.seen and "panic" not in invoke.stderr, invoke.stderr
         server.shutdown()
     assert not (root / ".wick").exists()
 print("Compose digest resolution and locks match the pinned client on a disposable socket")

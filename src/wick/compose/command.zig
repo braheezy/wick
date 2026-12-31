@@ -24,41 +24,66 @@ fn split(arena: Allocator, raw: []const u8) !Value {
     var start: usize = 0;
     var end: usize = 0;
     var quote: ?u8 = null;
-    var escaped = false;
-    // An empty pair of quotes is an argument even without any bytes.
+    var quoted = false;
     var active = false;
-    for (raw) |byte| {
-        if (escaped) {
-            escaped = false;
-        } else if (byte == '\\' and quote != '\'') {
-            escaped = true;
-            continue;
+    var dollar = false;
+    var i: usize = 0;
+    // Docker Compose v5.8.1 links go-shellwords v1.0.17, Parser.Parse
+    // with ParseEnv, ParseBacktick and ParseComment disabled.
+    while (i < raw.len) : (i += 1) {
+        var byte = raw[i];
+        const after_dollar = dollar;
+        dollar = false;
+        const group = quote == '`' or quote == ')';
+        if (byte == '\\' and quote != '\'') {
+            i += 1;
+            if (i == raw.len) return error.InvalidCommand;
+            quoted = true;
+            if (group) {
+                buf[end] = byte;
+                end += 1;
+                byte = raw[i];
+            } else byte = switch (raw[i]) {
+                'n' => '\n',
+                't' => '\t',
+                else => raw[i],
+            };
         } else if (quote) |delimiter| {
             if (byte == delimiter) {
                 quote = null;
-                continue;
-            }
+                if (!group) continue;
+            } else if (delimiter == ')' and byte == '(') return error.InvalidCommand;
         } else switch (byte) {
             ' ', '\t', '\n', '\r' => {
                 if (active) try result.append(.{ .string = buf[start..end] });
                 start = end;
                 active = false;
+                quoted = false;
                 continue;
             },
             '\'', '"' => {
+                quoted = true;
                 active = true;
                 quote = byte;
                 continue;
             },
-            // Reject ambiguous syntax rather than silently dropping a suffix.
-            '|', '&', '<', '>', ';', '(', ')', '`' => return error.UseExplicitShell,
+            '$' => dollar = true,
+            '`' => quote = byte,
+            '(' => quote = if (after_dollar) ')' else return error.InvalidCommand,
+            ')' => return error.InvalidCommand,
+            '|', '&', '<', '>', ';' => {
+                // A bare descriptor in 2>file belongs to the redirect.
+                if ((byte == '<' or byte == '>') and !quoted and start < end and
+                    std.mem.findNone(u8, buf[start..end], "0123456789") == null) active = false;
+                break;
+            },
             else => {},
         }
         active = true;
         buf[end] = byte;
         end += 1;
     }
-    if (escaped or quote != null) return error.InvalidCommand;
+    if (quote != null) return error.InvalidCommand;
     if (active) try result.append(.{ .string = buf[start..end] });
     return .{ .array = result };
 }
@@ -76,5 +101,17 @@ test "scalar commands preserve empty arguments and quoting without evaluating sh
     for (args.array.items, expected) |item, text| try std.testing.expectEqualStrings(text, item.string);
     try std.testing.expectError(error.InvalidCommand, split(arena, "echo 'oops"));
     try std.testing.expectError(error.InvalidCommand, split(arena, "echo x\\"));
-    try std.testing.expectError(error.UseExplicitShell, split(arena, "echo hello | cat"));
+    for ([_][]const u8{ "echo (", "echo )", "echo $(oops", "echo `oops", "echo $(nested())" }) |bad|
+        try std.testing.expectError(error.InvalidCommand, split(arena, bad));
+    const words = try split(arena,
+        \\echo a\tb \n `a b` $(echo "c | d") \| '2'>file
+    );
+    const literal = [_][]const u8{ "echo", "a\tb", "\n", "`a b`", "$(echo \"c | d\")", "|", "2" };
+    try std.testing.expectEqual(literal.len, words.array.items.len);
+    for (words.array.items, literal) |item, text| try std.testing.expectEqualStrings(text, item.string);
+    for ([_][]const u8{ "echo hello | cat", "echo hello;ignored", "echo hello 23>file", "echo hello&&exit" }) |line| {
+        const parsed = try split(arena, line);
+        try std.testing.expectEqual(2, parsed.array.items.len);
+        try std.testing.expectEqualStrings("hello", parsed.array.items[1].string);
+    }
 }

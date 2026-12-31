@@ -14,12 +14,12 @@ const Allocator = std.mem.Allocator;
 const Record = struct { Config: Str, RepoTags: []const Str, Layers: []const Str };
 // Only Docker save still uses a fixed output buffer.
 const payload_max = 128 * 1024 * 1024;
-const max_bytes = payload_max + 4 * 1024 * 1024;
+pub const max_bytes = payload_max + 4 * 1024 * 1024;
 const blob_prefix = "blobs/sha256/";
 const media = "application/vnd.oci.image.";
 const Store = image.Store;
 
-fn descriptor(arena: Allocator, data: Str, digest: image.Digest, kind: Str) !image.Descriptor {
+pub fn descriptor(arena: Allocator, data: Str, digest: image.Digest, kind: Str) !image.Descriptor {
     return .{
         .size = data.len,
         .digest = try std.fmt.allocPrint(arena, "sha256:{s}", .{&digest}),
@@ -43,7 +43,7 @@ fn blobKey(name: Str, data: Str) !image.Digest {
 }
 
 // Never extract client paths. Retain views into the upload until publication.
-fn indexTar(arena: Allocator, bytes: Str) !Files {
+pub fn indexTar(arena: Allocator, bytes: Str) !Files {
     if (bytes.len < 1024 or bytes.len % 512 != 0 or
         !std.mem.allEqual(u8, bytes[bytes.len - 1024 ..], 0)) return error.InvalidArchive;
     var reader = std.Io.Reader.fixed(bytes);
@@ -310,7 +310,7 @@ pub const Transfer = struct {
         return error.InvalidChunk;
     }
 
-    fn receive(self: *Transfer, out: *std.Io.Writer, length: ?usize, limit: usize) !usize {
+    pub fn receive(self: *Transfer, out: *std.Io.Writer, length: ?usize, limit: usize) !usize {
         if (length) |n| {
             if (n > limit) return error.InvalidSize;
             try self.copyBody(out, n);

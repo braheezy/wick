@@ -255,3 +255,84 @@ test "unpublished egress shares the stack with other slots and survives release"
     nat.release(second);
     try t.expect(nat.thread == null);
 }
+
+test "ranged TCP and UDP requests skip occupied ports and keep relay slots concrete" {
+    var context: u8 = 0;
+    var nat = Nat{ .context = &context, .wake = wake };
+    try nat.init();
+    defer nat.deinit();
+    for ([_]publish.Protocol{ .tcp, .udp }) |protocol| {
+        var req = publish.Set{};
+        req.entries[0] = .{ .host = 0, .guest = 8080, .protocol = protocol };
+        req.len = 1;
+        const first = try nat.acquire(req, 1, false);
+        defer nat.release(first);
+        const busy = first.entries[0].host;
+        req.entries[0].range = .{ .first = busy, .last = busy };
+        try t.expectError(error.PortUnavailable, nat.acquire(req, 2, false));
+        const start = @min(busy, 65520);
+        req.entries[0].range = .{ .first = start, .last = start + 15 };
+        req.entries[1] = req.entries[0];
+        req.entries[1].guest = 8081;
+        req.len = 2;
+        const second = try nat.acquire(req, 2, false);
+        defer nat.release(second);
+        try t.expect(second.entries[0].host != second.entries[1].host);
+        for (second.slice()) |b| {
+            try t.expect(b.host >= start and b.host <= start + 15);
+            try t.expect(b.host != busy and b.range == null);
+        }
+        for (req.relays(2, false).slice()) |relay| try t.expect(relay.host != 0 and relay.range == null);
+    }
+}
+
+test "overlapping TCP and UDP ranges leave the constrained mapping its only free port" {
+    var context: u8 = 0;
+    var nat = Nat{ .context = &context, .wake = wake };
+    try nat.init();
+    defer nat.deinit();
+    for ([_]publish.Protocol{ .tcp, .udp }) |protocol| {
+        var req = publish.Set{};
+        req.entries[0] = .{ .host = 0, .guest = 80, .protocol = protocol, .range = .{ .first = 32000, .last = 32100 } };
+        req.len = 1;
+        const free = try nat.acquire(req, 1, false);
+        const busy = try nat.acquire(req, 2, false);
+        defer nat.release(busy);
+        nat.release(free);
+        req.entries[1] = req.entries[0];
+        req.entries[1].guest = 81;
+        req.entries[1].range.?.last = busy.entries[0].host;
+        req.len = 2;
+        const assigned = try nat.acquire(req, 3, false);
+        defer nat.release(assigned);
+        try t.expectEqual(free.entries[0].host, assigned.entries[1].host);
+        try t.expect(assigned.entries[0].host > busy.entries[0].host);
+        try t.expectEqual(80, assigned.entries[0].guest);
+        try t.expectEqual(81, assigned.entries[1].guest);
+    }
+}
+
+test "preflight hints steer separate services regardless of start order and retry a busy choice" {
+    var context: u8 = 0;
+    var nat = Nat{ .context = &context, .wake = wake };
+    try nat.init();
+    defer nat.deinit();
+    for ([_]publish.Protocol{ .tcp, .udp }) |protocol| {
+        var request = publish.Set{};
+        request.entries[0] = .{ .host = 0, .guest = 80, .protocol = protocol, .range = .{ .first = 32200, .last = 32300 } };
+        request.len = 1;
+        const first = try nat.acquire(request, 1, false);
+        const second = try nat.acquire(request, 2, false);
+        nat.release(second);
+        nat.release(first);
+        var hints: publish.Hints = @splat(0);
+        hints[0] = second.entries[0].host;
+        try request.prefer(hints);
+        const early = try nat.acquire(request, 2, false);
+        defer nat.release(early);
+        try t.expectEqual(second.entries[0].host, early.entries[0].host);
+        const late = try nat.acquire(request, 1, false);
+        defer nat.release(late);
+        try t.expectEqual(first.entries[0].host, late.entries[0].host);
+    }
+}

@@ -44,6 +44,11 @@ pub const Entry = struct {
 // Linux 6.12.121 include/uapi/linux/utsname.h __NEW_UTS_LEN.
 pub fn validateHostname(name: Str) !void {
     if (name.len == 0 or name.len > 64) return error.InvalidHostName;
+    try validateDomain(name);
+}
+
+pub fn validateDomain(name: Str) !void {
+    if (name.len == 0 or name.len > 253) return error.InvalidHostName;
     var parts = std.mem.splitScalar(u8, name, '.');
     while (parts.next()) |part| {
         if (part.len == 0 or part.len > 63 or part[0] == '-' or part[part.len - 1] == '-')
@@ -55,14 +60,22 @@ pub fn validateHostname(name: Str) !void {
 }
 
 // Keep the existing ExtraHosts budget independent of the container record.
-pub const File = [bytes_max + 96]u8;
+pub const File = [bytes_max + 160]u8;
 
-pub fn renderFile(entries: []const Str, private: bool, name: Str, ip: [4]u8, gateway: ?[4]u8, buffer: *File) !Str {
+pub fn qualified(name: Str, domain: Str, buffer: *[64]u8) !Str {
+    try validateHostname(name);
+    if (domain.len == 0) return name;
+    try validateDomain(domain);
+    return std.fmt.bufPrint(buffer, "{s}.{s}", .{ name, domain }) catch error.InvalidHostName;
+}
+
+pub fn renderFile(entries: []const Str, private: bool, name: Str, domain: Str, ip: [4]u8, gateway: ?[4]u8, buffer: *File) !Str {
     const base = try renderInto(entries, private, gateway, buffer[0..bytes_max]);
     if (name.len == 0) return base;
-    try validateHostname(name);
-    const line = try std.fmt.bufPrint(buffer[base.len..], "{d}.{d}.{d}.{d}\t{s}\n", .{
-        ip[0], ip[1], ip[2], ip[3], name,
+    var storage: [64]u8 = @splat(0);
+    const full = try qualified(name, domain, &storage);
+    const line = try std.fmt.bufPrint(buffer[base.len..], "{d}.{d}.{d}.{d}\t{s}{s}{s}\n", .{
+        ip[0], ip[1], ip[2], ip[3], full, if (domain.len == 0) "" else " ", if (domain.len == 0) "" else name,
     });
     return buffer[0 .. base.len + line.len];
 }
@@ -139,9 +152,9 @@ test "container hosts record uses the local slot address and preserves extra hos
     const t = std.testing;
     var buffer: File = @splat(0);
     const ip = [4]u8{ 10, 74, 0, 2 };
-    const data = try renderFile(&.{"gateway:host-gateway"}, true, "web.test", ip, null, &buffer);
-    try t.expect(std.mem.endsWith(u8, data, "10.74.0.1\tgateway\n10.74.0.2\tweb.test\n"));
+    const data = try renderFile(&.{"gateway:host-gateway"}, true, "web", "test", ip, null, &buffer);
+    try t.expect(std.mem.endsWith(u8, data, "10.74.0.1\tgateway\n10.74.0.2\tweb.test web\n"));
     for ([_]Str{ "a..b", "a.", "-x", "x-", "a b", "a\nb", "bad\x00name", &@as([65]u8, @splat('a')) }) |name| {
-        try t.expectError(error.InvalidHostName, renderFile(&.{}, true, name, ip, null, &buffer));
+        try t.expectError(error.InvalidHostName, renderFile(&.{}, true, name, "", ip, null, &buffer));
     }
 }

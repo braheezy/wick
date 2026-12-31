@@ -67,7 +67,7 @@ pub fn launch(
 
 fn run(target: i32, index: u16, saved: *Record) !u8 {
     const flags = linux.CLONE.NEWNS | linux.CLONE.NEWPID | linux.CLONE.NEWNET |
-        linux.CLONE.NEWIPC | linux.CLONE.NEWUTS;
+        linux.CLONE.NEWIPC | linux.CLONE.NEWUTS | linux.CLONE.NEWCGROUP;
     if (linux.setns(target, flags) != 0) return error.JoinFailed;
     // No console, other slots' pipes, or host-visible probe output.
     const options = linux.CLOSE_RANGE{ .UNSHARE = false, .CLOEXEC = false };

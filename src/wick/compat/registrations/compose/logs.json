@@ -1,1 +1,1 @@
-{"flags": ["dry-run", "follow", "index", "no-color", "no-log-prefix", "since", "tail", "timestamps", "until"]}
+{"flags": ["dry-run", "follow", "index", "no-color", "no-log-prefix", "since", "tail", "timestamps", "until"], "allow_false": ["dry-run", "follow", "no-color", "no-log-prefix", "timestamps"]}

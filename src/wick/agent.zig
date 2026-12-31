@@ -450,6 +450,10 @@ fn cloneService(flags: u32, owner: ?i32) usize {
     return child;
 }
 
+fn joinNamespace(saved: ?*@import("guest/rootfs.zig").LaunchRecord) void {
+    if (saved) |record| record.joinNamespace();
+}
+
 fn checkSlot(mode: Mode, cache: bool) !void {
     if (shared_source and !mode.image()) return error.UnsupportedSession;
     const volume = mode.volume();
@@ -500,7 +504,7 @@ pub fn spawnSlot(
     const pid = if (saved != null and saved.?.host_pid)
         linux.syscall5(.clone, flags, 0, 0, 0, 0)
     else
-        cloneService(flags, if (saved) |record| record.pid_owner else null);
+        cloneService(flags, if (saved) |record| record.pidOwner() else null);
     if (pid > std.math.maxInt(i32)) {
         close(output[1]);
         close(diagnostic[1]);
@@ -508,6 +512,7 @@ pub fn spawnSlot(
     }
     if (pid == 0) {
         close(fd);
+        joinNamespace(saved);
         if (setup) |ends| close(ends[0]);
         close(output[0]);
         close(diagnostic[0]);

@@ -6,6 +6,23 @@ pub const Docker = Parser(@import("flags.zig"), false);
 pub const Compose = Parser(@import("compose/flags.zig"), true);
 const Text = [:0]const u8;
 const Args = []const [:0]const u8;
+// Compose v5.8.1 pflag bool.go uses strconv.ParseBool. Canonicalize
+// boolean tokens only, preserving strings and the guest argv verbatim.
+fn composeBoolean(raw: Text) Text {
+    const value = parseComposeBool(raw) orelse return raw;
+    return if (value) "true" else "false";
+}
+
+pub fn parseComposeBool(raw: []const u8) ?bool {
+    for ([_]Text{ "1", "t", "T", "TRUE", "True", "true" }) |yes| {
+        if (std.mem.eql(u8, raw, yes)) return true;
+    }
+    for ([_]Text{ "0", "f", "F", "FALSE", "False", "false" }) |no| {
+        if (std.mem.eql(u8, raw, no)) return false;
+    }
+    return null;
+}
+
 fn Parser(comptime schema: type, comptime compose: bool) type {
     return struct {
         const Token = struct { id: ?schema.Flag = null, boolean: bool = false, value: [:0]const u8 };
@@ -71,7 +88,7 @@ fn Parser(comptime schema: type, comptime compose: bool) type {
             if (self.short.len != 0) return try self.shorthand();
             if (self.rest.len == 0) return null;
             const arg = self.take();
-            if (compose and !self.positional and std.mem.eql(u8, arg, "-")) return error.Usage;
+            if (compose and self.table.handler != .cp and !self.positional and std.mem.eql(u8, arg, "-")) return error.Usage;
             if (self.positional or arg.len < 2 or arg[0] != '-') {
                 self.positional = self.positional or !self.table.interspersed;
                 return .{ .value = arg };
@@ -87,7 +104,13 @@ fn Parser(comptime schema: type, comptime compose: bool) type {
             }
             const raw = std.mem.sliceTo(arg[2..], '=');
             // cmd/compose/{exec,run}.go normalize the legacy spelling.
-            const key = if (compose and std.mem.eql(u8, raw, "no-TTY")) "no-tty" else raw;
+            // Docker Compose 5.8.1 cmd/compose/down.go normalizes --volume.
+            const key = if (compose and std.mem.eql(u8, raw, "no-TTY"))
+                "no-tty"
+            else if (compose and self.table.handler == .down and std.mem.eql(u8, raw, "volume"))
+                "volumes"
+            else
+                raw;
             for (self.table.flags) |spec| {
                 if (std.mem.eql(u8, key, @tagName(spec.id))) {
                     return try self.option(spec, arg[2 + raw.len ..], 0);
@@ -120,7 +143,7 @@ fn Parser(comptime schema: type, comptime compose: bool) type {
         }
 
         fn option(self: *Scanner, spec: schema.Spec, suffix: [:0]const u8, short: u8) !Token {
-            const value = if (suffix.len != 0)
+            const raw = if (suffix.len != 0)
                 if (suffix[0] == '=') suffix[1..] else suffix
             else if (spec.kind == .boolean)
                 "true"
@@ -136,6 +159,7 @@ fn Parser(comptime schema: type, comptime compose: bool) type {
                 if (self.diagnostic) |d| d.record(.flag, @tagName(spec.id), short);
                 return error.NotYetSupported;
             }
+            const value = if (compose and spec.kind == .boolean) composeBoolean(raw) else raw;
             if (spec.kind == .boolean and !std.mem.eql(u8, value, "true")) {
                 if (!std.mem.eql(u8, value, "false")) {
                     if (self.diagnostic) |d| d.record(.boolean, @tagName(spec.id), short);

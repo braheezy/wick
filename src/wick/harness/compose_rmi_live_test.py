@@ -68,6 +68,12 @@ volumes: {data: {}}
         run("image", "inspect", "alpine:3.22", fail=True)
         run("image", "inspect", "busybox:1.37")
         assert not run("ps", "-aq").strip()
+        run("volume", "inspect", "rmitest_data")
+        (home / "compose.yaml").rename(home / "saved.yaml")
+        run(*stack, "down", "--volume", "--remove-orphans", "built")
+        run("volume", "inspect", "rmitest_data")
+        run(*stack, "down", "-v")
+        run("volume", "inspect", "rmitest_data", fail=True)
     finally:
         run("engine", "stop")
 

@@ -87,9 +87,11 @@ def extensions(rows, compose):
     if compose:
         rows["pull"]["flags"]["preview"] = dict(type="bool", short="", implicit="true")
         rows["pull"]["handled"].add("preview")
+        rows["pull"]["allow_false"].add("preview")
         for name in ("up", "logs"):
             rows[name]["flags"]["log-filter"] = dict(type="bool", short="", implicit="true")
             rows[name]["handled"].add("log-filter")
+            rows[name]["allow_false"].add("log-filter")
         # Wick also accepts the root progress option after these commands.
         for name in ("pull", "up", "start", "stop", "restart", "down", "watch"):
             rows[name]["flags"]["progress"] = rows["global"]["flags"]["progress"]
@@ -109,7 +111,7 @@ def extensions(rows, compose):
                                    "exit-code-from", "attach", "attach-dependencies", "no-attach",
                                    "no-start", "yes"}
         rows["plan"] = dict(up, target="plan", flags=flags, handled=handled | {"offline", "format"},
-                            allow_false=up["allow_false"] & handled)
+                            allow_false=(up["allow_false"] & handled) | {"offline"})
     else:
         rows["run"]["flags"]["secret"] = dict(type="list", short="", implicit="")
         rows["run"]["handled"].add("secret")

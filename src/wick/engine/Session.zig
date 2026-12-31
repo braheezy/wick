@@ -287,7 +287,7 @@ fn takeJoin(self: *Session, i: usize, peer: @import("Detached.zig").PidPeer) !?[
         self.signal_frame[24..26].* = .{ ' ', '0' };
         break :blk @as(usize, 26);
     } else bytes.len - 1;
-    self.signal_frame[end..][0..4].* = .{ 'P', Server.slots.bank(index), Server.slots.id(index), '\n' };
+    self.signal_frame[end..][0..4].* = .{ @backingInt(peer.kind), Server.slots.bank(index), Server.slots.id(index), '\n' };
     return self.signal_frame[0 .. end + 4];
 }
 
@@ -1099,6 +1099,7 @@ const Commands = struct {
     stream_mode: stream_wire.Mode = .none,
     host_pid: bool = false,
     host_network: bool = false,
+    shareable_shm: ?u32 = null,
     extraction: bool = false,
     resume_root: bool = false,
     discard: std.atomic.Value(bool) = .init(false),
@@ -1108,6 +1109,7 @@ const Commands = struct {
     dispatched_id: [64]u8 = @splat(0),
     exec_resize: std.atomic.Value(u64) = .init(0),
     resize: std.atomic.Value(u32) = .init(0),
+    wake_input: std.atomic.Value(bool) = .init(false),
     start: std.atomic.Value(u64) = .init(0),
     exec: std.atomic.Value(u8) = .init(0),
     pages: ?*Server.ring.Region = null,
@@ -1138,9 +1140,10 @@ const Commands = struct {
             self.resume_root = record.root_saved;
             record.root_saved = false;
             self.stream_mode = record.detached.attach.mode;
-            self.peer = record.detached.pid_peer;
+            self.peer = record.detached.namespacePeer();
             self.host_pid = record.detached.host_pid;
             self.host_network = record.detached.host_network;
+            self.shareable_shm = if (record.detached.ipc_shareable) try record.detached.mount_limits.sharedAllocation() else null;
             self.extraction = record.extraction.fd >= 0;
             self.next_id = record.identity;
             // Release transfers sole packet ownership to the VM owner.
@@ -1153,6 +1156,11 @@ const Commands = struct {
         if (record.execution.stream.size) |size| {
             record.execution.stream.size = null;
             self.exec_resize.store(@as(u64, record.execution.serial) << 32 | size, .release);
+            pending = true;
+        }
+        if (record.detached.attach.wake_input) {
+            record.detached.attach.wake_input = false;
+            self.wake_input.store(true, .release);
             pending = true;
         }
         if (record.detached.attach.size) |size| {
@@ -1211,12 +1219,43 @@ const Commands = struct {
         self.stop.store(0, .release);
         self.lifecycle.store(0, .release);
         self.stats.store(0, .release);
+        self.wake_input.store(false, .release);
         self.resize.store(0, .release);
         self.exec_resize.store(0, .release);
     }
 
+    fn startFrame(self: *const Commands, output: *[32]u8, id: u8, ns: u64, packet_pending: bool) ![]const u8 {
+        const request = Request{ .mode = if (ns >> 63 != 0) .PUB else .DET, .id = id, .unix_ns = @as(u63, @truncate(ns)) };
+        const n = try request.encode(output);
+        if (self.stream_mode == .none and !packet_pending and !self.host_pid and !self.host_network and !self.extraction and self.shareable_shm == null) return output[0..n];
+        std.debug.assert(n == 25);
+        // Wick pool v1 G replaces the separator to keep PID joins within 31 bytes.
+        const marker: u8 = if (self.host_network)
+            (if (self.extraction) 'B' else 'N')
+        else if (self.extraction) 'G' else ' ';
+        output[24..26].* = .{ marker, @backingInt(self.stream_mode) };
+        var end: usize = 26;
+        if (packet_pending) {
+            output[end] = if (self.inline_stage) 'L' else 'S';
+            end += 1;
+        }
+        if (self.shareable_shm) |size| {
+            std.debug.assert(self.peer == null and !self.host_pid);
+            output[end..][0..3].* = @import("../transport/protocol.zig").StartOptions.shareable(size);
+            end += 3;
+        }
+        if (self.host_pid) {
+            std.debug.assert(self.peer == null);
+            output[end] = 'H';
+            end += 1;
+        }
+        output[end] = '\n';
+        return output[0 .. end + 1];
+    }
+
     fn take(self: *Commands, id: u8, output: *[32]u8) !?[]const u8 {
         const stopping = self.stop.load(.acquire) != 0;
+        const waking = self.wake_input.load(.acquire);
         const resizing = self.resize.load(.acquire) != 0;
         const controlling = self.lifecycle.load(.acquire) != 0;
         const sampling = self.stats.load(.acquire) != 0;
@@ -1241,28 +1280,10 @@ const Commands = struct {
                 const mode = @backingInt(self.stream_mode);
                 return try std.fmt.bufPrint(output, "1 U {c} {c} {d}\n", .{ id, mode, ns >> 63 });
             }
-            const request = Request{ .mode = if (ns >> 63 != 0) .PUB else .DET, .id = id, .unix_ns = @as(u63, @truncate(ns)) };
-            const n = try request.encode(output);
-            if (self.stream_mode == .none and !packet_pending and !self.host_pid and !self.host_network and !self.extraction) return output[0..n];
-            std.debug.assert(n == 25);
-            // Wick pool v1 G replaces the separator to keep PID joins within 31 bytes.
-            const marker: u8 = if (self.host_network)
-                (if (self.extraction) 'B' else 'N')
-            else if (self.extraction) 'G' else ' ';
-            output[24..26].* = .{ marker, @backingInt(self.stream_mode) };
-            var end: usize = 26;
-            if (packet_pending) {
-                output[end] = if (self.inline_stage) 'L' else 'S';
-                end += 1;
-            }
-            if (self.host_pid) {
-                std.debug.assert(self.peer == null);
-                output[end] = 'H';
-                end += 1;
-            }
-            output[end] = '\n';
-            return output[0 .. end + 1];
+            return try self.startFrame(output, id, ns, packet_pending);
         }
+        if (waking and self.wake_input.swap(false, .acquire))
+            return try std.fmt.bufPrint(output, "1 I {c}\n", .{id});
         if (resizing) {
             const size = self.resize.swap(0, .acquire);
             if (size != 0) return try std.fmt.bufPrint(output, "1 W {c} {x}\n", .{ id, size });
@@ -1736,6 +1757,12 @@ test "dispatch a banked PID owner first and reject stale slot reuse" {
     try t.expectEqualStrings(" 0P11\n", second[24..]);
     try t.expect(try session.pollControl(true) == null);
 
+    primary.detached.network_peer = .{ .index = index, .id = owner.identity, .kind = .network };
+    primary.detached.pid_peer = null;
+    primary.start_pending = true;
+    try t.expect(try session.publishSlot(&primary));
+    try t.expectEqualStrings(" 0N11\n", (try session.pollControl(true)).?[24..]);
+
     owner.identity = @splat('b');
     owner.start_pending = true;
     try t.expect(try session.publishSlot(owner));
@@ -1744,7 +1771,19 @@ test "dispatch a banked PID owner first and reject stale slot reuse" {
     primary.detached.attach.mode = .logs;
     try t.expect(try session.publishSlot(&primary));
     const stale = (try session.pollControl(true)).?;
-    try t.expectEqualStrings(" 5P 1\n", stale[24..]);
+    try t.expectEqualStrings(" 5N 1\n", stale[24..]);
+    primary.detached.ipc_peer = primary.detached.network_peer;
+    primary.detached.ipc_peer.?.kind = .ipc;
+    primary.detached.network_peer = null;
+    primary.start_pending = true;
+    try t.expect(try session.publishSlot(&primary));
+    try t.expectEqualStrings(" 5I 1\n", (try session.pollControl(true)).?[24..]);
+    primary.detached.pid_peer = primary.detached.ipc_peer;
+    primary.detached.ipc_peer = null;
+    primary.detached.pid_peer.?.kind = .pid;
+    primary.start_pending = true;
+    try t.expect(try session.publishSlot(&primary));
+    try t.expectEqualStrings(" 5P 1\n", (try session.pollControl(true)).?[24..]);
 }
 
 test "exec resize includes the serial and consumes the pending size once" {
@@ -1823,4 +1862,22 @@ test "force remove with volumes waits for guest exit and volume acknowledgement"
     try t.expectEqualStrings("204", response[9..12]);
     try t.expectEqual(0, catalog.count);
     try t.expectEqual(.idle, catalog.op);
+}
+
+test "pipe input wake follows startup and retires with its generation" {
+    const t = std.testing;
+    var record = Server{ .listener = -1, .state = .running, .start_pending = true };
+    var commands = Commands{};
+    var frame: [32]u8 = undefined;
+    record.detached.attach.mode = .logs_open;
+    record.detached.attach.wake_input = true;
+    try t.expect(try commands.publish(&record, false, t.io));
+    try t.expect(!try commands.publish(&record, false, t.io));
+    try t.expect(std.mem.startsWith(u8, (try commands.take('1', &frame)).?, "1 DET "));
+    try t.expectEqualStrings("1 I 1\n", (try commands.take('1', &frame)).?);
+    try t.expect(try commands.take('1', &frame) == null);
+    record.detached.attach.wake_input = true;
+    try t.expect(try commands.publish(&record, false, t.io));
+    commands.retire();
+    try t.expect(try commands.take('1', &frame) == null);
 }

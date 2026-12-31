@@ -1,0 +1,1 @@
+{"flags": ["build", "dry-run", "force-recreate", "no-build", "no-recreate", "pull", "quiet-pull", "remove-orphans", "scale", "yes"], "allow_false": ["build", "dry-run", "force-recreate", "no-build", "no-recreate", "quiet-pull", "remove-orphans", "yes"]}

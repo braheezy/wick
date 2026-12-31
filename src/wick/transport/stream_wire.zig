@@ -18,8 +18,9 @@ pub const Mode = enum(u8) {
     tty = '3',
     interactive = '4',
     logs = '5', // Detached output, no attach backpressure or stdin.
-    // PIPE v1: an unconnected pipe writer keeps stdin open without
-    // polling the host or allocating an input buffer.
+    // PIPE v1: held pipes keep stdin open without idle host polling.
+    // Host "1 I <slot>" enables guest I0 reads. A zero-byte reply
+    // parks a held writer, while duplex still closes stdin on EOF.
     logs_open = '6',
     output_open = '7',
 
@@ -32,7 +33,8 @@ pub const Mode = enum(u8) {
     }
 
     pub fn afterRetry(self: Mode) Mode {
-        if (self == .none) return .none;
+        // A fresh PTY outlives each individual attach connection.
+        if (self == .none or self.terminal()) return self;
         return detached(self.held() or self.input());
     }
 
@@ -46,6 +48,13 @@ pub const Mode = enum(u8) {
         return self == .tty or self == .interactive;
     }
 };
+
+test "policy retries keep the terminal and detach pipe readers" {
+    try std.testing.expectEqual(Mode.interactive, Mode.interactive.afterRetry());
+    try std.testing.expectEqual(Mode.tty, Mode.tty.afterRetry());
+    try std.testing.expectEqual(Mode.logs_open, Mode.duplex.afterRetry());
+    try std.testing.expectEqual(Mode.logs, Mode.output.afterRetry());
+}
 
 pub fn length(text: []const u8) !usize {
     if (text.len == 0 or text.len > 6) return error.BadStreamLength;

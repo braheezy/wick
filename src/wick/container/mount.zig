@@ -6,15 +6,24 @@ pub const Mount = struct {
     Source: []const u8,
     Target: []const u8,
     ReadOnly: bool = false,
+    WickPrivate: bool = false,
+    // Number of trailing VolumesFrom entries with a higher priority.
+    WickLaterSources: u8 = 0,
     BindOptions: ?std.json.Value = null,
     VolumeOptions: ?std.json.Value = null,
     TmpfsOptions: ?std.json.Value = null,
+    ImageOptions: ?struct { Subpath: []const u8 = "", WickManifest: []const u8 = "" } = null,
     Consistency: []const u8 = "",
 };
 
 pub const HostConfig = struct {
     NetworkMode: []const u8,
+    Links: ?[]const []const u8 = null,
+    LogConfig: ?@import("LogConfig.zig").Wire = null,
     RestartPolicy: ?@import("restart.zig").Wire = null,
+    Dns: ?[]const []const u8 = null,
+    DnsSearch: ?[]const []const u8 = null,
+    DnsOptions: ?[]const []const u8 = null,
     ExtraHosts: ?[]const []const u8 = null,
     Privileged: bool = false,
     CapAdd: ?[]const []const u8 = null,
@@ -42,7 +51,12 @@ pub const HostConfig = struct {
     CpusetCpus: []const u8 = "",
     CpusetMems: []const u8 = "",
     PidsLimit: ?i64 = null,
+    Ulimits: ?[]const @import("ProcessLimits.zig").Rule = null,
+    Umask: ?u9 = null,
+    Init: ?bool = null,
     CgroupParent: []const u8 = "",
+    OomScoreAdj: i64 = 0,
+    MemorySwappiness: ?i64 = null,
     OomKillDisable: ?bool = null,
     Annotations: ?std.json.Value = null,
     AutoRemove: bool = false,
@@ -51,38 +65,48 @@ pub const HostConfig = struct {
     Binds: ?[]const []const u8 = null,
     Mounts: ?[]const Mount = null,
     VolumesFrom: ?[]const []const u8 = null,
+    ShmSize: ?u64 = null,
+    StorageOpt: ?std.json.Value = null,
     Tmpfs: ?std.json.Value = null,
+
+    pub fn resolver(self: *const HostConfig) @import("../network/resolv.zig").Config {
+        return .{ .servers = self.Dns orelse &.{}, .search = self.DnsSearch orelse &.{}, .options = self.DnsOptions orelse &.{} };
+    }
 };
 
 // Engine v1.52 HostConfig.Tmpfs maps absolute destinations to option
-// strings. Consume only the plain /tmp form. No client text reaches mount(2).
-pub fn takeTmp(host: *HostConfig) !bool {
+// strings. Consume only bounded options. No client text reaches mount(2).
+pub fn takeTmp(host: *HostConfig, limits: *@import("MountLimits.zig")) !bool {
     const map = host.Tmpfs orelse return false;
-    if (map != .object or map.object.count() != 1) return error.UnsupportedMount;
-    const options = map.object.get("/tmp") orelse return error.UnsupportedMount;
-    if (options != .string or options.string.len != 0) return error.UnsupportedMount;
+    if (map != .object or map.object.count() == 0) return error.UnsupportedMount;
+    for (map.object.keys(), map.object.values()) |path, options| {
+        if (options != .string) return error.UnsupportedMount;
+        limits.add(path, options.string) catch return error.UnsupportedMount;
+    }
+    limits.finish() catch return error.UnsupportedMount;
     host.Tmpfs = null;
     return true;
 }
 
-test "private tmp accepts one fixed target without mount options" {
+test "private tmp rejects unsafe and overlapping targets" {
+    var limits: @import("MountLimits.zig") = .{};
     const t = std.testing;
     var host = HostConfig{ .NetworkMode = "none" };
-    try t.expect(!try takeTmp(&host));
+    try t.expect(!try takeTmp(&host, &limits));
     const plain = try std.json.parseFromSlice(std.json.Value, t.allocator, "{\"/tmp\":\"\"}", .{});
     defer plain.deinit();
     host.Tmpfs = plain.value;
-    try t.expect(try takeTmp(&host));
+    try t.expect(try takeTmp(&host, &limits));
     try t.expect(host.Tmpfs == null);
     const invalid = [_][]const u8{
-        "[]",                          "{}",              "{\"/tmp\":1}", "{\"/tmp\":\"exec\"}",
-        "{\"/tmp\":\"\",\"/a\":\"\"}", "{\"/dev\":\"\"}",
+        "[]",                              "{}",              "{\"/tmp\":1}", "{\"/tmp\":\"exec\"}",
+        "{\"/tmp\":\"\",\"/tmp/a\":\"\"}", "{\"/dev\":\"\"}",
     };
     for (invalid) |json| {
         const value = try std.json.parseFromSlice(std.json.Value, t.allocator, json, .{});
         defer value.deinit();
         host.Tmpfs = value.value;
-        try t.expectError(error.UnsupportedMount, takeTmp(&host));
+        try t.expectError(error.UnsupportedMount, takeTmp(&host, &limits));
     }
 }
 
@@ -109,7 +133,7 @@ pub fn select(host: HostConfig, allowed: ?[]const u8, cache: bool) !Plan {
     var source = false;
     var writable = false;
     for (mounts) |m| {
-        if (m.BindOptions != null or m.VolumeOptions != null or m.TmpfsOptions != null or
+        if (m.ImageOptions != null or m.BindOptions != null or m.VolumeOptions != null or m.TmpfsOptions != null or
             m.Consistency.len != 0) return error.UnsupportedMount;
         if (m.ReadOnly and std.mem.eql(u8, m.Type, "bind") and
             std.mem.eql(u8, m.Source, root) and std.mem.eql(u8, m.Target, "/src"))
@@ -205,6 +229,7 @@ pub const Guest = enum {
 };
 
 pub const Source = enum {
+    image,
     guest,
     volume,
     live,
@@ -221,7 +246,7 @@ pub const Source = enum {
         return self == .volume or self.localBind();
     }
     pub fn projectBind(self: Source) bool {
-        return self != .volume and self != .guest and !self.localBind();
+        return self != .image and self != .volume and self != .guest and !self.localBind();
     }
 };
 
@@ -238,10 +263,13 @@ pub fn initStorage(mounts: []const Named) InitStorage {
 }
 
 pub const Named = struct {
+    image_base: ?struct { index: u8, manifest: []const u8 } = null,
     name: []const u8,
     target: []const u8,
     read_only: bool = false,
     no_copy: bool = false,
+    external: bool = false,
+    volume_labels: ?std.json.Value = null,
     source: Source = .volume,
     relative: []const u8 = "",
     file: bool = false,
@@ -261,6 +289,12 @@ pub const Named = struct {
             if (self.relative.len != 0 or !self.no_copy or self.file != (kind == .socket)) return error.UnsupportedMount;
             return kind.check(self.target, self.read_only);
         }
+        if (self.source == .image) {
+            if (!self.read_only or !self.no_copy or self.file or self.name.len > 192) return error.UnsupportedMount;
+            _ = try @import("../images/reference.zig").Ref.parseName(self.name);
+            if (self.relative.len != 0) try validateSubpath(self.relative);
+            return validateTarget(self.target);
+        }
         if (self.source.localBind()) {
             if (self.name.len > 256 or !std.mem.startsWith(u8, self.name, "/") or
                 self.relative.len != 0 or self.file or !self.no_copy) return error.InvalidBindSource;
@@ -270,13 +304,22 @@ pub const Named = struct {
             return error.InvalidProject;
         if ((self.source == .replica or self.source == .disk) and !self.read_only) return error.ReadOnlyProject;
         if (self.relative.len != 0) {
-            if (self.source != .live) return error.NoExport;
-            try validateRelative(self.relative);
+            if (self.source == .volume) {
+                if (self.file) return error.InvalidVolumeSubpath;
+                try validateSubpath(self.relative);
+            } else {
+                if (self.source != .live) return error.NoExport;
+                try validateRelative(self.relative);
+            }
         } else if (self.file) return error.InvalidProject;
         if (!self.source.localBind() and !validName(self.name)) return error.InvalidVolumeName;
-        if (self.target.len < 2 or self.target.len > 256 or self.target[0] != '/')
+        try validateTarget(self.target);
+    }
+
+    pub fn validateTarget(target: []const u8) !void {
+        if (target.len < 2 or target.len > 256 or target[0] != '/')
             return error.InvalidVolumeTarget;
-        var parts = std.mem.splitScalar(u8, self.target[1..], '/');
+        var parts = std.mem.splitScalar(u8, target[1..], '/');
         var depth: usize = 0;
         while (parts.next()) |part| {
             if (depth == 0 and std.mem.eql(u8, part, "proc")) return error.InvalidVolumeTarget;
@@ -327,6 +370,12 @@ pub const Project = struct {
 };
 
 pub const limit = 8;
+
+// Docker Engine v1.52 Mount.VolumeOptions.Subpath. The guest opens
+// existing directories only. Keep the same component budget as binds.
+pub fn validateSubpath(path: []const u8) !void {
+    validateRelative(path) catch return error.InvalidVolumeSubpath;
+}
 
 fn validateRelative(path: []const u8) !void {
     if (path.len == 0 or path.len > 256) return error.NoExport;
@@ -445,6 +494,8 @@ pub fn imageMount(host: HostConfig, project: ?Project, volumes: bool) !?Named {
         };
     } else {
         const m = mounts[0];
+        if (std.mem.eql(u8, m.Type, "image")) return try imageSource(m);
+        if (m.ImageOptions != null) return error.UnsupportedMount;
         const bind = std.mem.eql(u8, m.Type, "bind");
         if (!bind and !std.mem.eql(u8, m.Type, "volume")) return error.UnsupportedMount;
         if (m.TmpfsOptions != null or m.Consistency.len != 0) return error.UnsupportedMount;
@@ -463,14 +514,7 @@ pub fn imageMount(host: HostConfig, project: ?Project, volumes: bool) !?Named {
             .read_only = m.ReadOnly,
             .source = if (bind) .live else .volume,
         };
-        if (m.VolumeOptions) |opts| {
-            if (opts != .object) return error.UnsupportedMount;
-            if (opts.object.count() != 0) {
-                const skip = opts.object.get("NoCopy") orelse return error.UnsupportedMount;
-                if (opts.object.count() != 1 or skip != .bool) return error.UnsupportedMount;
-                result.no_copy = skip.bool;
-            }
-        }
+        if (m.VolumeOptions) |opts| try volumeOptions(&result, opts);
     }
     if (result.source == .live) {
         result.name = std.mem.trimEnd(u8, result.name, "/");
@@ -487,6 +531,38 @@ pub fn imageMount(host: HostConfig, project: ?Project, volumes: bool) !?Named {
     try result.validate();
     return result;
 }
+// Engine v1.52 Mount.ImageOptions.Subpath. The pool checks the expected
+// manifest against the resolved local reference before reserving the base.
+pub fn imageSource(m: Mount) !Named {
+    if (!m.ReadOnly or m.BindOptions != null or m.VolumeOptions != null or m.TmpfsOptions != null or m.Consistency.len != 0) return error.UnsupportedMount;
+    const opts = m.ImageOptions orelse return error.UnsupportedMount;
+    const selected = Named{ .source = .image, .name = m.Source, .target = m.Target, .relative = opts.Subpath, .no_copy = true, .read_only = true, .image_base = .{ .index = 0, .manifest = opts.WickManifest } };
+    try selected.validate();
+    return selected;
+}
+
+fn volumeOptions(result: *Named, opts: std.json.Value) !void {
+    if (opts != .object) return error.UnsupportedMount;
+    for (opts.object.keys(), opts.object.values()) |key, value| {
+        if (std.mem.eql(u8, key, "Subpath")) {
+            if (value != .string) return error.InvalidVolumeSubpath;
+            result.relative = value.string;
+            continue;
+        }
+        if (std.mem.eql(u8, key, "Labels")) {
+            if (value != .object) return error.UnsupportedMount;
+            result.volume_labels = value;
+            continue;
+        }
+        if (value != .bool) return error.UnsupportedMount;
+        if (std.mem.eql(u8, key, "NoCopy")) {
+            result.no_copy = value.bool;
+        } else if (std.mem.eql(u8, key, "WickExternal")) {
+            result.external = value.bool;
+        } else return error.UnsupportedMount;
+    }
+}
+
 fn liveSource(result: *Named, allowed: Project, volumes: bool, create: bool) !void {
     if (!std.fs.path.isAbsolute(result.name)) return error.UnsupportedMount;
     result.relative = try relativeSource(allowed.path, result.name);
@@ -549,15 +625,21 @@ test "image volumes reject host paths, traversal, multiple mounts and unsupporte
     try t.expect(selected.read_only);
 }
 
-test "explicit NoCopy is distinct from an implicit volume mount" {
+test "external volume and NoCopy are independent mount requirements" {
     const t = std.testing;
     const config = try std.json.parseFromSlice(HostConfig, t.allocator,
         \\{"NetworkMode":"none","Mounts":[{"Type":"volume","Source":"cache",
-        \\"Target":"/data","VolumeOptions":{"NoCopy":true}}]}
+        \\"Target":"/data","VolumeOptions":{"NoCopy":true,"Subpath":"db/data","WickExternal":true}}]}
     , .{});
     defer config.deinit();
     const selected = (try named(config.value)).?;
-    try t.expect(selected.no_copy and !selected.read_only);
+    try t.expect(selected.external and selected.no_copy and !selected.read_only);
+    try t.expectEqualStrings("db/data", selected.relative);
+    for ([_][]const u8{ "/absolute", ".", "../escape", "a/../b", "a//b", "a/", "a\x00b", "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q", &@as([257]u8, @splat('x')) }) |path| {
+        var invalid = selected;
+        invalid.relative = path;
+        try t.expectError(error.InvalidVolumeSubpath, invalid.validate());
+    }
 }
 
 test "project mounts require exact authority and keep host paths out of launch settings" {
@@ -699,3 +781,50 @@ test "managed local binds stay separate from host grants and named volumes" {
     host.Mounts = &.{.{ .Type = "bind", .Source = "/opt/data", .Target = "/data" }};
     try t.expect((try imageMount(host, project, true)).?.source == .local);
 }
+
+test "Tmpfs create options survive launch serialization and inspect" {
+    const t = std.testing;
+    const Limits = @import("MountLimits.zig");
+    var limits = Limits{};
+    const map = try std.json.parseFromSlice(std.json.Value, t.allocator,
+        \\{"/run":"mode=755","/cache":"size=4m"}
+    , .{});
+    defer map.deinit();
+    var host = HostConfig{ .NetworkMode = "none", .Tmpfs = map.value };
+    try t.expect(try takeTmp(&host, &limits));
+    const record = try std.json.Stringify.valueAlloc(t.allocator, limits, .{});
+    defer t.allocator.free(record);
+    const decoded = try std.json.parseFromSlice(Limits, t.allocator, record, .{});
+    defer decoded.deinit();
+    try decoded.value.validate();
+    const inspect = try std.json.Stringify.valueAlloc(t.allocator, Limits.Wire{ .limits = &decoded.value }, .{});
+    defer t.allocator.free(inspect);
+    try t.expectEqualStrings(
+        \\{"/run":"size=12582912,mode=755","/cache":"size=4194304,mode=1777"}
+    , inspect);
+}
+
+// Moby v28.5.1 daemon/volumes.go registerMountPoints. Walk live
+// providers last to first. Only a lower-priority service mount can
+// be displaced. An explicit consumer bind always retains its target.
+pub const Inheritance = struct {
+    specs: []const Mount,
+    rank: usize = 0,
+    replaced: [limit]bool = @splat(false),
+
+    pub fn claim(self: *Inheritance, selected: *List, target: []const u8) bool {
+        for (selected.slice(), 0..) |other, i| {
+            if (!std.mem.eql(u8, target, other.target)) continue;
+            for (self.specs, 0..) |spec, j| {
+                if (!std.mem.eql(u8, target, spec.Target)) continue;
+                if (spec.WickPrivate or self.replaced[j] or self.rank > spec.WickLaterSources) return false;
+                self.replaced[j] = true;
+                std.mem.copyForwards(Named, selected.entries[i .. selected.len - 1], selected.entries[i + 1 .. selected.len]);
+                selected.len -= 1;
+                return true;
+            }
+            return false;
+        }
+        return true;
+    }
+};

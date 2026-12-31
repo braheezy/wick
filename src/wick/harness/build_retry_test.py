@@ -79,10 +79,11 @@ def check(binary, codes, retries=None, running=False):
             assert err.count("Retrying build") == len(codes) - 1, err
 
 
-binary = Path(sys.argv[1]).resolve()
-check(binary, [502, 503, 0])
-check(binary, [504, 504], 1)
-check(binary, [502], 0)
-check(binary, [401])
-check(binary, [502], running=True)
-print("BuildKit retry recovery, exhaustion, opt-out and authentication checks passed")
+if __name__ == "__main__":
+    binary = Path(sys.argv[1]).resolve()
+    check(binary, [502, 503, 0])
+    check(binary, [504, 504], 1)
+    check(binary, [502], 0)
+    check(binary, [401])
+    check(binary, [502], running=True)
+    print("BuildKit retry recovery, exhaustion, opt-out and authentication checks passed")

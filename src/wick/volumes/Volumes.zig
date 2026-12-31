@@ -73,7 +73,6 @@ sent: usize = 0,
 remaining: [mounts.volumes_max]Name = undefined,
 prune_count: usize = 0,
 reclaimed: u64 = 0,
-project: bool = false,
 left: usize = 0,
 
 fn index(self: *const Volumes, name: []const u8) ?usize {
@@ -93,6 +92,7 @@ fn add(self: *Volumes, name: Name) !void {
 pub fn clear(self: *Volumes) void {
     for (self.names[0..self.count]) |*item| item.tags.clear();
     self.count = 0;
+    self.clearRemaining();
     self.pending.tags.clear();
     self.copy.clear();
     if (self.list_size) |pending| pending.destroy(true);
@@ -123,25 +123,45 @@ pub fn mountAll(self: *Volumes, fd: i32, entries: []const mounts.Named) !bool {
     return self.mountProject(fd, entries, false);
 }
 
+fn anonymous(tags: labels.Stored) !bool {
+    var filter = labels.Query{ .count = 1 };
+    filter.predicates[0] = "com.docker.volume.anonymous";
+    return filter.matches(tags, .{});
+}
+
+fn clearRemaining(self: *Volumes) void {
+    for (self.remaining[0..self.left]) |*item| item.tags.clear();
+    self.left = 0;
+}
+
 pub fn mountProject(self: *Volumes, fd: i32, entries: []const mounts.Named, project: bool) !bool {
     if (entries.len > mounts.limit) return error.TooManyMounts;
     var count: usize = 0;
+    errdefer for (self.remaining[0..count]) |*item| item.tags.clear();
     for (entries) |item| {
-        if (item.source != .volume or self.index(item.name) != null) continue;
+        if (item.source != .volume) continue;
+        if (self.index(item.name)) |i| {
+            if (item.external and try anonymous(self.names[i].tags)) return error.AnonymousExternalVolume;
+            continue;
+        }
+        if (item.external) return error.MissingExternalVolume;
         for (self.remaining[0..count]) |*other| {
             if (std.mem.eql(u8, other.slice(), item.name)) break;
         } else {
             self.remaining[count] = try Name.init(item.name);
+            if (project) self.remaining[count].tags = try projectLabels(item);
             count += 1;
         }
     }
     if (self.count + count > self.names.len) return error.VolumeLimit;
     if (count == 0) return false;
     self.left = count - 1;
-    const pending = try self.mount(fd, self.remaining[self.left].slice());
-    self.project = project;
-    if (pending) try self.markAnonymous();
-    return pending;
+    self.pending = self.remaining[self.left];
+    self.remaining[self.left].tags = .{};
+    self.sent = 0;
+    self.fd = fd;
+    self.op = .mount;
+    return true;
 }
 
 pub fn mount(self: *Volumes, fd: i32, name: []const u8) !bool {
@@ -149,15 +169,24 @@ pub fn mount(self: *Volumes, fd: i32, name: []const u8) !bool {
     if (self.count == self.names.len) return error.VolumeLimit;
     self.pending = try Name.init(name);
     self.fd = fd;
-    self.project = false;
     self.op = .mount;
     return true;
 }
 
-fn markAnonymous(self: *Volumes) !void {
-    self.sent = 0;
-    if (!self.project or !mounts.anonymousName(self.pending.slice())) return;
-    self.pending.tags.json = try std.heap.smp_allocator.dupe(u8, "{\"com.docker.volume.anonymous\":\"\"}");
+// Docker Engine v1.52 Mount.VolumeOptions.Labels. Stage the cleanup
+// marker with the user labels before sending any volume creation requests.
+fn projectLabels(item: mounts.Named) !labels.Stored {
+    if (!mounts.anonymousName(item.name)) return labels.Stored.volume(item.volume_labels);
+    const allocator = std.heap.smp_allocator;
+    var map: std.json.ObjectMap = .empty;
+    defer map.deinit(allocator);
+    if (item.volume_labels) |value| {
+        if (value != .object) return error.InvalidLabels;
+        try labels.validate(value.object);
+        map = try value.object.clone(allocator);
+    }
+    try map.put(allocator, "com.docker.volume.anonymous", .{ .string = "" });
+    return labels.Stored.volume(.{ .object = map });
 }
 
 fn show(fd: i32, item: *const Name, status: []const u8) !void {
@@ -244,8 +273,6 @@ pub fn handle(self: *Volumes, server: *Server, fd: i32, req: Server.Request, pat
 // referenced by any other container, including containers which never started.
 pub fn containerVolumes(self: *Volumes, target: *Server) !usize {
     std.debug.assert(self.op == .idle);
-    var filter = labels.Query{ .count = 1 };
-    filter.predicates[0] = "com.docker.volume.anonymous";
     var count: usize = 0;
     volumes: for (self.names[0..self.count]) |*item| {
         if (!target.detached.usesVolume(item.slice())) continue;
@@ -255,7 +282,7 @@ pub fn containerVolumes(self: *Volumes, target: *Server) !usize {
                 if (slot.detached.usesVolume(item.slice())) continue :volumes;
             }
         }
-        if (!try filter.matches(item.tags, .{})) continue;
+        if (!try anonymous(item.tags)) continue;
         std.debug.assert(count < mounts.limit);
         self.remaining[count] = try Name.init(item.slice());
         count += 1;
@@ -397,34 +424,37 @@ fn replyQuery(self: *Volumes, server: *Server, data: []const u8) !void {
     }
 }
 
+fn replyListSize(self: *Volumes, data: []const u8) void {
+    const pending = self.list_size.?;
+    std.debug.assert(self.op == .inspect_size);
+    const more = pending.reply(self.fd, data) catch |err| blk: {
+        std.log.warn("size list response failed: {s}", .{@errorName(err)});
+        break :blk false;
+    };
+    if (more) return;
+    pending.destroy(true);
+    self.list_size = null;
+    Server.close(self.fd);
+    self.fd = -1;
+    self.slot_index = 0;
+    self.op = .idle;
+}
+
+fn replyArchive(self: *Volumes, server: *Server, data: []const u8) void {
+    const moved = self.copy.finish(server, self.fd, std.mem.eql(u8, data, "+")) catch false;
+    self.copy.clear();
+    if (!moved) Server.close(self.fd);
+    self.fd = -1;
+    self.slot_index = 0;
+    self.op = .idle;
+}
+
 pub fn reply(self: *Volumes, server: *Server, data: []const u8) !void {
     if (!self.ready()) return error.UnexpectedVolumeReply;
-    if (self.list_size) |pending| {
-        std.debug.assert(self.op == .inspect_size);
-        const more = pending.reply(self.fd, data) catch |err| blk: {
-            std.log.warn("size list response failed: {s}", .{@errorName(err)});
-            break :blk false;
-        };
-        if (more) return;
-        pending.destroy(true);
-        self.list_size = null;
-        Server.close(self.fd);
-        self.fd = -1;
-        self.slot_index = 0;
-        self.op = .idle;
-        return;
-    }
+    if (self.list_size != null) return self.replyListSize(data);
     if (self.op == .grow or self.op == .usage or self.op == .inspect_size)
         return self.replyQuery(server, data);
-    if (self.op == .archive) {
-        const moved = self.copy.finish(server, self.fd, std.mem.eql(u8, data, "+")) catch false;
-        self.copy.clear();
-        if (!moved) Server.close(self.fd);
-        self.fd = -1;
-        self.slot_index = 0;
-        self.op = .idle;
-        return;
-    }
+    if (self.op == .archive) return self.replyArchive(server, data);
     if (self.op == .scan) return self.scanReply(data);
     if (self.op == .initialize or self.op == .snapshot or self.op == .apply) {
         const wb = server.writeback orelse return error.UnexpectedVolumeReply;
@@ -478,7 +508,8 @@ pub fn reply(self: *Volumes, server: *Server, data: []const u8) !void {
         server.detached.volumeCreated(self.pending.slice());
         self.left -= 1;
         self.pending = self.remaining[self.left];
-        try self.markAnonymous();
+        self.remaining[self.left].tags = .{};
+        self.sent = 0;
         return;
     }
     if (self.op == .remove and self.left > 0 and std.mem.eql(u8, data, "+")) {
@@ -489,7 +520,7 @@ pub fn reply(self: *Volumes, server: *Server, data: []const u8) !void {
     }
     defer {
         self.pending.tags.clear();
-        self.left = 0;
+        self.clearRemaining();
         Server.close(self.fd);
         self.fd = -1;
         self.slot_index = 0;
@@ -791,4 +822,54 @@ test "container volume removal selects attached anonymous volumes without other 
     try t.expect(catalog.index("shared") != null);
     try t.expect(catalog.index("unrelated") != null);
     try t.expect(catalog.index(lookalike) != null);
+}
+
+test "external volume mounts never schedule implicit creation" {
+    var store = Volumes{};
+    const entries = [_]mounts.Named{
+        .{ .name = "new-data", .target = "/data" },
+        .{ .name = "shared", .target = "/shared", .external = true },
+    };
+    try std.testing.expectError(error.MissingExternalVolume, store.mountProject(-1, &entries, true));
+    try std.testing.expect(store.op == .idle and store.count == 0);
+    try store.add(try Name.init("shared"));
+    try std.testing.expect(!try store.mountProject(-1, entries[1..], true));
+}
+
+test "Compose stages independent volume labels and releases staged metadata on failure" {
+    const t = std.testing;
+    var store = Volumes{};
+    defer store.clear();
+    const raw = try std.json.parseFromSlice(std.json.Value, t.allocator, "{\"tier\":\"db\"}", .{});
+    defer raw.deinit();
+    const entries = [_]mounts.Named{
+        .{ .name = "data", .target = "/data", .volume_labels = raw.value },
+        .{ .name = "logs", .target = "/logs", .volume_labels = raw.value },
+        .{ .name = "missing", .target = "/external", .external = true },
+    };
+    try t.expectError(error.MissingExternalVolume, store.mountProject(-1, &entries, true));
+    try t.expectEqual(0, store.remaining[0].tags.json.len);
+    try t.expect(try store.mountProject(-1, entries[0..2], true));
+    try t.expectEqualStrings("{\"tier\":\"db\"}", store.pending.tags.json);
+    try t.expectEqualStrings(store.pending.tags.json, store.remaining[0].tags.json);
+    try t.expect(store.pending.tags.json.ptr != store.remaining[0].tags.json.ptr);
+}
+
+test "anonymous volume creation retains user labels and the cleanup marker" {
+    const t = std.testing;
+    var store = Volumes{};
+    defer store.clear();
+    const raw = try std.json.parseFromSlice(std.json.Value, t.allocator, "{\"tier\":\"cache\"}", .{});
+    defer raw.deinit();
+    const entries = [_]mounts.Named{
+        .{ .name = "anon01234567890123456789", .target = "/cache", .volume_labels = raw.value },
+        .{ .name = "anonabcdefabcdefabcdefab", .target = "/scratch" },
+    };
+    try t.expect(try store.mountProject(-1, &entries, true));
+    try t.expect(try anonymous(store.pending.tags));
+    try t.expect(try anonymous(store.remaining[0].tags));
+    var filter = labels.Query{ .count = 1 };
+    filter.predicates[0] = "tier=cache";
+    try t.expect(try filter.matches(store.remaining[0].tags, .{}));
+    try t.expect(!try filter.matches(store.pending.tags, .{}));
 }

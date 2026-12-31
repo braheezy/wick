@@ -51,6 +51,15 @@ def exercise(wick, root, listener):
                          timestamps=["true"], tail=["3"], since=["12.250000000"],
                          until=["13.123456789"]), query
 
+    env["TZ"] = "EST5"
+    query, = run([*base, "--index=1", "--since=1970-01-01", "--until=1970-01-01T10:30:01.01+05:30"], containers[:1])
+    assert query["since"] == ["18000.000000000"] and query["until"] == ["18001.010000000"], query
+    query, = run([*base, "--index=1", "--until=1970-01-01T00:00:13-01:00"], containers[:1])
+    assert query["until"] == ["3613.000000000"], query
+
+    query, = run([*base, "--index=1", "-ft", "--follow=false", "--timestamps=false"], containers[:1])
+    assert query.get("follow", ["false"]) == query.get("timestamps", ["false"]) == ["false"], query
+
     start = time.time_ns()
     queries = run([*base, "--until=1h"], containers)
     finish = time.time_ns()

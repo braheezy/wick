@@ -36,6 +36,8 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
     networks:
       dns-net:
         ipv4_address: 172.20.0.2
+        mac_address: "02:42:ac:14:00:02"
+        link_local_ips: [169.254.5.6]
 networks:
   dns-net:
     ipam:
@@ -52,7 +54,12 @@ networks:
         file.write_text(fixture.replace("networks: [dns-net]", "networks: {dns-net: {ipv4_address: 172.20.0.2}}"))
         run(*stack, "up", "-d", fail=True)
         file.write_text(fixture)
+        one_off = (*stack, "run", "-T", "--rm", "--no-deps", "proxy", "ip", "addr")
+        addresses = run(*one_off)
+        for expected in ("172.20.0.2/24", "02:42:ac:14:00:02", "169.254.5.6/16"):
+            assert expected in addresses, addresses
         run(*stack, "up", "-d")
+        run(*one_off, fail=True)
         assert "default via 172.20.0.1" in run("exec", "trial-client-1", "ip", "route")
         assert "172.20.0.1\trouter" in run("exec", "trial-client-1", "cat", "/etc/hosts")
         info = json.loads(run("network", "inspect", "trial_dns-net"))[0]

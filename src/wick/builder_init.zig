@@ -38,7 +38,7 @@ fn daemon() !noreturn {
         "--oci-worker=true",                      "--oci-worker-net=host",             "--oci-worker-snapshotter=overlayfs",
         "--oci-worker-binary=/bin/buildkit-runc",
     };
-    const env = [_:null]?[*:0]const u8{ "PATH=/bin:/run/tools", "HOME=/root", "GODEBUG=netdns=go" };
+    const env = [_:null]?[*:0]const u8{ "PATH=/bin:/usr/bin:/run/tools", "HOME=/root", "GODEBUG=netdns=go" };
     _ = linux.execve(path, &argv, &env);
     return error.ExecFailed;
 }

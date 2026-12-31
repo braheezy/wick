@@ -1,4 +1,4 @@
-// Docker Compose v5.8.1 pkg/compose/watch.go. A single owner serializes
+// Docker Compose v5.8.1 internal/devwatch/watch.go. A single owner serializes
 // build, copy, restart and exec. The dispatch callbacks only signal the pipe.
 const std = @import("std");
 const u = @import("../runtime/util.zig");
@@ -21,12 +21,13 @@ options: Options,
 rules: []Rule,
 io: std.Io,
 engine: *execute.Engine,
+notify_fd: i32 = -1,
 
 pub const Options = struct {
     standalone: bool = false,
     enabled: bool = false,
     no_up: bool = false,
-    prune: bool = false,
+    prune: bool = true,
     quiet: bool = false,
 };
 
@@ -39,6 +40,7 @@ const Rule = struct {
     tree: Tree,
     scanned: bool = false,
     changed: bool = false,
+    exec_pending: bool = false,
 
     fn init(a: A, io: std.Io, fd: i32, service: Str, model: V, spec: V) !Rule {
         const action = std.meta.stringToEnum(develop.Action, try u.field(spec, "action")).?;
@@ -46,6 +48,13 @@ const Rule = struct {
         const path = try u.field(spec, "path");
         const target = u.field(spec, "target") catch "";
         var filter = try patterns(a, io, model, path);
+        if (develop.syncs(action)) {
+            for (try u.list(model, "volumes")) |mount| {
+                const source = bindSource(mount) orelse continue;
+                const base = std.mem.trimEnd(u8, path, "/");
+                if (Tree.within(base, source)) try filter.binds.append(a, std.mem.trimStart(u8, source[base.len..], "/"));
+            }
+        }
         for (try u.list(spec, "include")) |v| try filter.rule.add(a, try u.str(v), false);
         for (try u.list(spec, "ignore")) |v| try filter.rule.add(a, try u.str(v), true);
         var item = Rule{
@@ -57,47 +66,23 @@ const Rule = struct {
         };
         errdefer item.tree.close(io);
         if (develop.syncs(action)) try sync.validate(target, item.tree.directory);
-        if (action == .@"sync+exec") try item.command(a, u.get(spec, "exec").?);
+        if (action == .@"sync+exec") item.hook = try @import("hooks.zig").command(a, u.get(spec, "exec").?);
         return item;
     }
 
     fn start(rule: *Rule, a: A, io: std.Io) !void {
         try rule.tree.start(a);
         try rule.tree.diff(io);
+        if (rule.initial) rule.tree.filterInitial();
         rule.scanned = true;
         rule.changed = rule.initial and rule.tree.writes.items.len > 0;
-    }
-
-    fn command(item: *Rule, a: A, spec: V) !void {
-        if (u.get(spec, "privileged") != null) return error.PrivilegedExecUnsupported;
-        const cmd = u.get(spec, "command") orelse return error.MissingWatchCommand;
-        if (cmd != .array or cmd.array.items.len == 0) return error.MissingWatchCommand;
-        const argv = try a.alloc(Str, cmd.array.items.len);
-        for (argv, cmd.array.items) |*arg, v| arg.* = try u.str(v);
-        item.hook.argv = argv;
-        item.hook.user = u.field(spec, "user") catch "";
-        item.hook.directory = u.field(spec, "working_dir") catch "";
-        if (u.get(spec, "environment")) |env| {
-            for (env.object.keys(), env.object.values()) |key, v| {
-                if (v == .null) continue;
-                try item.hook.env.append(a, try u.fmt(a, "{s}={s}", .{ key, try u.str(v) }));
-            }
-        }
-        const config = @import("../transport/protocol.zig").ExecConfig{
-            .Cmd = argv,
-            .User = item.hook.user,
-            .WorkingDir = item.hook.directory,
-            .Env = item.hook.env.items,
-            .AttachStdout = true,
-            .AttachStderr = true,
-        };
-        try config.validate();
     }
 };
 
 fn patterns(a: A, io: std.Io, model: V, source: Str) !Filter {
     var filter = Filter{};
     const build = u.get(model, "build") orelse return filter;
+    filter.dockerfile = std.fs.path.basename(u.field(build, "dockerfile") catch "");
     const context = try u.field(build, "context");
     const relative = std.mem.cutPrefix(u8, source, context) orelse return filter;
     if (relative.len > 0 and relative[0] != '/') return filter;
@@ -121,6 +106,21 @@ fn patterns(a: A, io: std.Io, model: V, source: Str) !Filter {
     return filter;
 }
 
+fn bindSource(mount: V) ?Str {
+    if (!u.eq(u8, u.field(mount, "type") catch return null, "bind")) return null;
+    return u.field(mount, "source") catch null;
+}
+
+fn covered(model: V, spec: V) !bool {
+    const action = std.meta.stringToEnum(develop.Action, try u.field(spec, "action")) orelse return error.InvalidWatchAction;
+    if (!develop.syncs(action)) return false;
+    const path = try u.field(spec, "path");
+    for (try u.list(model, "volumes")) |mount| {
+        if (Tree.within(bindSource(mount) orelse continue, path)) return true;
+    }
+    return false;
+}
+
 fn collectRules(a: A, io: std.Io, project: Map, config: execute.Options, notify: i32, rules: []Rule, count: *usize) !void {
     const services = project.get("services").?.object;
     for (services.keys(), services.values()) |name, model| {
@@ -129,6 +129,12 @@ fn collectRules(a: A, io: std.Io, project: Map, config: execute.Options, notify:
         if (targets.count() != 0 and !targets.contains(name)) continue;
         const dev = u.get(model, "develop") orelse continue;
         for (try u.list(dev, "watch")) |spec| {
+            if (config.builds.mode == .never and u.eq(u8, try u.field(spec, "action"), "rebuild"))
+                return error.WatchNeedsBuild;
+            if (try covered(model, spec)) {
+                std.log.warn("skipping watch sync for bind-mounted path in {s}", .{name});
+                continue;
+            }
             if (count.* == rules.len) return error.TooManyWatchRules;
             errdefer std.log.err("invalid watch rule for service {s}", .{name});
             rules[count.*] = try Rule.init(a, io, notify, name, model, spec);
@@ -144,6 +150,20 @@ pub const Interactive = struct {
     config: execute.Options,
     engine: *execute.Engine,
     active: ?*Active = null,
+    // The outer watch invocation holds the rules and descriptors for the
+    // whole foreground call. Menu-only sessions allocate Active on demand.
+    prepared: ?*Session = null,
+    paused: bool = false,
+
+    pub fn activate(self: *Interactive, a: A, session: *Session) !void {
+        try session.batch(a, true);
+        self.prepared = session;
+        try client.writeAll(1, "Watch enabled\n");
+    }
+
+    pub fn enabled(self: *const Interactive) bool {
+        return self.active != null or (self.prepared != null and !self.paused);
+    }
 
     const Active = struct {
         storage: std.heap.ArenaAllocator,
@@ -201,6 +221,10 @@ pub const Interactive = struct {
     }
 
     pub fn toggle(self: *Interactive) !void {
+        if (self.prepared) |session| {
+            self.paused = !try session.toggleWatch(!self.paused);
+            return;
+        }
         if (self.active != null) {
             self.stop();
             try client.writeAll(1, "Watch disabled\n");
@@ -214,10 +238,12 @@ pub const Interactive = struct {
     }
 
     pub fn pollFd(self: *const Interactive) i32 {
+        if (self.prepared) |session| return if (self.paused) -1 else session.notify_fd;
         return if (self.active) |active| active.pipe[0] else -1;
     }
 
     pub fn process(self: *Interactive) anyerror!void {
+        if (self.prepared) |session| return session.process(session.notify_fd);
         const active = self.active orelse unreachable;
         try active.session.process(active.pipe[0]);
     }
@@ -256,7 +282,7 @@ pub fn run(a: A, project: Map, config: execute.Options, options: Options) !void 
         else
             try @import("../runtime/local.zig").manage(a, opts.environ, .start);
     }
-    if (!options.no_up) try launch(a, project, opts, options.quiet);
+    if (options.standalone and !options.no_up) try launch(a, project, opts, options.quiet);
     const engine = try a.create(execute.Engine);
     try engine.init(opts.host, opts.environ);
     var session = Session{
@@ -266,21 +292,21 @@ pub fn run(a: A, project: Map, config: execute.Options, options: Options) !void 
         .rules = rules[0..count],
         .engine = engine,
         .io = io,
+        .notify_fd = pipe[0],
     };
+    if (!options.standalone) {
+        // Rebuild launches use the detached config, never a nested foreground
+        // session. Preflight and baseline capture still precede startup.
+        session.config.foreground = false;
+        session.config.menu = false;
+        opts.initial_watch = &session;
+        return launch(a, project, opts, options.quiet);
+    }
     const signals = Signals.install(pipe[1]);
     defer signals.restore();
     try session.batch(a, true);
     try client.writeAll(1, "Watch enabled\n");
-    session.loop(pipe[0], opts.menu) catch |err| switch (err) {
-        error.MenuDetached => if (!Signals.stopping.load(.acquire)) return,
-        else => return err,
-    };
-    if (!options.standalone) {
-        opts.command = .stop;
-        opts.policy = .{};
-        opts.scales = .{};
-        try launch(a, project, opts, options.quiet);
-    }
+    try session.loop(pipe[0]);
 }
 
 fn launch(a: A, project: Map, opts: execute.Options, quiet: bool) !void {
@@ -291,42 +317,15 @@ fn launch(a: A, project: Map, opts: execute.Options, quiet: bool) !void {
 
 const Signals = @import("Signals.zig");
 
-fn loop(s: *Session, fd: i32, menu_enabled: bool) !void {
-    const Menu = @import("Menu.zig");
-    const menu = if (menu_enabled) Menu.open() catch null else null;
-    defer if (menu) |terminal| terminal.close();
-    var watching = true;
-    if (menu != null) try Menu.intro(watching);
-    var events = [_]std.c.pollfd{
-        .{ .fd = fd, .events = std.c.POLL.IN },
-        .{ .fd = if (menu != null) 0 else -1, .events = std.c.POLL.IN },
-    };
+fn loop(s: *Session, fd: i32) !void {
+    var events = [_]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN }};
     while (!Signals.stopping.load(.acquire)) {
         if (std.c.poll(&events, events.len, -1) < 0) {
             if (std.c.errno(-1) == .INTR) continue;
             return error.WatchPollFailed;
         }
         if (Signals.stopping.load(.acquire)) return;
-        if (events[0].revents != 0) {
-            if (watching) {
-                try s.process(fd);
-            } else {
-                var bytes: [develop.rules_max]u8 = undefined;
-                if (std.c.read(fd, &bytes, bytes.len) <= 0) return error.WatchReadFailed;
-            }
-        }
-        if (Signals.stopping.load(.acquire)) return;
-        if (events[1].revents != 0) {
-            switch (try Menu.read(&events[1])) {
-                .none => {},
-                .detach => return error.MenuDetached,
-                .redraw => try Menu.intro(watching),
-                .watch => {
-                    watching = try s.toggleWatch(watching);
-                    try Menu.intro(watching);
-                },
-            }
-        }
+        if (events[0].revents != 0) try s.process(fd);
     }
 }
 
@@ -368,18 +367,20 @@ fn process(s: *Session, fd: i32) !void {
     };
 }
 
-fn batch(s: *Session, a: A, initial: bool) !void {
+fn batch(s: *Session, a: A, initial: bool) anyerror!void {
     var rebuilds: Map = .empty;
     if (!initial) {
         var changed = false;
         for (s.rules) |*rule| {
             rule.scanned = rule.tree.pending.swap(false, .acq_rel);
             rule.changed = false;
+            rule.exec_pending = false;
             if (!rule.scanned) continue;
             try rule.tree.diff(s.io);
             rule.changed = rule.tree.writes.items.len + rule.tree.deletes.items.len > 0;
             if (!rule.changed) continue;
             changed = true;
+            rule.exec_pending = rule.action == .@"sync+exec";
             if (rule.action == .rebuild) try rebuilds.put(a, rule.service, .null);
         }
         if (!changed) return;
@@ -390,11 +391,16 @@ fn batch(s: *Session, a: A, initial: bool) !void {
             if (!rule.initial or !rebuilds.contains(rule.service)) continue;
             try rule.tree.diff(s.io);
             try rule.tree.allFiles();
+            rule.tree.filterInitial();
             rule.scanned = true;
             rule.changed = true;
         }
     }
     const snapshot = try s.engine.read(a, wire.route);
+    if (s.options.prune and snapshot.project_images and rebuilds.count() > 0) {
+        const scope = @import("image_scope.zig").init(s.project, rebuilds, null);
+        try @import("remove_images.zig").dangling(a, s.engine, scope);
+    }
     for (s.rules) |*rule| {
         if (!initial and !rule.changed) continue;
         const ids = try s.replicas(a, snapshot, rule.service);
@@ -420,14 +426,13 @@ fn afterSync(s: *Session, a: A, snapshot: wire.Snapshot, rebuilds: Map) !void {
         if ((try restarted.getOrPut(a, rule.service)).found_existing) continue;
         const service = s.project.get("services").?.object.get(rule.service).?;
         const raw = u.field(service, "stop_grace_period") catch "10s";
-        const grace = try @import("lifecycle.zig").seconds(raw[0 .. raw.len - 1]);
+        const grace = try @import("lifecycle.zig").grace(raw);
         for (try s.replicas(a, snapshot, rule.service)) |id| {
             try s.engine.mutate(.restart, id, grace);
         }
     }
     for (s.rules) |*rule| {
-        if (!rule.changed or rule.action != .@"sync+exec") continue;
-        if (rebuilds.contains(rule.service)) continue;
+        if (!rule.exec_pending) continue;
         for (try s.replicas(a, snapshot, rule.service)) |id| {
             const code = try @import("stream.zig").execute(
                 a,
@@ -449,6 +454,7 @@ fn replicas(s: *const Session, a: A, snapshot: wire.Snapshot, service: Str) ![]c
     var ids: std.ArrayList(Str) = .empty;
     for (snapshot.containers) |record| {
         const owner = record.owner orelse continue;
+        if (owner.one_off_service != null) continue;
         if (!u.eq(u8, project, owner.project) or !u.eq(u8, service, owner.service)) continue;
         if (record.state != .running or record.restarting) return error.ServiceNotRunning;
         try ids.append(a, record.id);
@@ -467,7 +473,4 @@ fn rebuild(s: *Session, a: A, services: Map) !void {
     opts.policy = .{ .force = services };
     if (opts.watch_entries == null) opts.scales = .{};
     try launch(a, s.project, opts, s.options.quiet);
-    if (s.options.prune) {
-        _ = try s.engine.response.request(s.engine.path, "POST", "/images/prune", 200);
-    }
 }

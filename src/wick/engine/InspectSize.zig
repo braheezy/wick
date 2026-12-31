@@ -26,7 +26,7 @@ fn materialize(slot: *Server) !void {
 
 fn supported(slot: *Server) bool {
     return slot.pool != null and slot.primary().volumes and slot.imageBase().overlay and
-        slot.staged and slot.state != .empty;
+        slot.staged and slot.state != .empty and slot.detached.mount_limits.upper == null;
 }
 
 fn unavailable(fd: i32) !void {

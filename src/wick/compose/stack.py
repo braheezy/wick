@@ -204,6 +204,8 @@ def policies(config, compose, invoke, inspect):
 
     recovering = service("unless-stopped",
                          "if ! test -f /tmp/first; then touch /tmp/first; exit 0; fi; exec sleep 300")
+    recovering.update(tty=True, stdin_open=True)
+    recovering["command"][2] = "test -t 0 && test -t 1 && test -t 2 || exit 42; " + recovering["command"][2]
     recovering["healthcheck"] = dict(test=["CMD", "test", "-f", "/tmp/first"],
                                       interval="1s", timeout="1s", retries=1)
     save(api=recovering, loop=service("always", "exit 0"), peer=service("no", "sleep 300"))
@@ -230,7 +232,27 @@ def policies(config, compose, invoke, inspect):
     wait("loop", lambda r: r["State"]["Restarting"])
     wait("api", lambda r: r["State"]["Health"]["Status"] == "healthy")
     compose("down", "-t", "0")
-    print("Verified retry budgets, backoff, retained roots, health and stop during restart")
+    api = service("any", "exec sleep 300")
+    api["healthcheck"] = dict(test=["CMD", "true"], interval="100ms", timeout="1s")
+    save(api=api, once=service("none", "exit 7"), limited=service("on-failure:+1", "exit 3"))
+    compose("up", "-d")
+    assert inspect("api")["HostConfig"]["RestartPolicy"]["Name"] == "always"
+    assert wait("once", lambda r: r["State"]["Status"] == "exited")["RestartCount"] == 0
+    assert wait("limited", lambda r: r["State"]["Status"] == "exited")["RestartCount"] == 1
+    compose("down", "-t", "0")
+    one_off = compose("run", "-d", "api").strip()
+    try:
+        for _ in range(120):
+            row = json.loads(invoke("docker", "inspect", one_off))[0]
+            if row["State"].get("Health", {}).get("Status") == "healthy":
+                break
+            time.sleep(0.04)
+        else:
+            raise AssertionError(row)
+        assert row["HostConfig"]["RestartPolicy"]["Name"] == "no", row
+    finally:
+        invoke("docker", "rm", "-f", one_off)
+    print("Verified retry budgets, aliases, backoff, retained roots, one-off health and stop during restart")
 
 
 def fetch_application(invoke, port):
@@ -744,6 +766,35 @@ def host_pid_services(config, compose, invoke, inspect, phase):
     print("Verified guest-wide process visibility, private siblings, retries and orphan reaping")
 
 
+def ipc_services(config, compose, inspect):
+    services = {
+        "owner": dict(ipc="shareable", shm_size="8m"),
+        "reader": dict(ipc="service:owner"),
+        "private": dict(ipc="private"),
+    }
+    for service in services.values():
+        service.update(image="alpine", command="sleep 300")
+    config.write_text(json.dumps(dict(name="trial", services=services)))
+
+    def ns(service, kind):
+        return compose("exec", service, "readlink", "/proc/self/ns/" + kind).strip()
+
+    for _ in range(2):
+        compose("up", "-d")
+        assert ns("owner", "ipc") == ns("reader", "ipc") != ns("private", "ipc")
+        assert ns("owner", "pid") != ns("reader", "pid")
+        assert ns("owner", "mnt") != ns("reader", "mnt")
+        host = inspect("reader")["HostConfig"]
+        assert host["IpcMode"] == "container:" + inspect("owner")["Id"], host
+        assert host["ShmSize"] == 8 << 20, host
+        compose("exec", "owner", "test", "!", "-e", "/dev/shm/marker")
+        compose("exec", "owner", "sh", "-ec", "echo shared >/dev/shm/marker")
+        assert compose("exec", "reader", "cat", "/dev/shm/marker").strip() == "shared"
+        compose("exec", "private", "test", "!", "-e", "/dev/shm/marker")
+        compose("down", "-t", "0")
+    print("Verified IPC namespaces, shared memory, private siblings and slot reuse")
+
+
 def pid_services(config, compose, invoke, inspect):
     owner = dict(image="alpine", command="sleep 300")
     (config.parent / "side.key").write_text("trial")
@@ -981,6 +1032,10 @@ def labels(root, config, compose, invoke, inspect):
     db = inspect("db")["Id"]
     actual = original["Config"]["Labels"]
     assert actual["com.docker.compose.service"] == "app"
+    assert actual["com.docker.compose.project.config_files"] == str(config.resolve())
+    assert actual["com.docker.compose.project.working_dir"] == str(config.resolve().parent)
+    projects = json.loads(compose("ls", "--format=json", "--filter=name=^trial$"))
+    assert len(projects) == 1 and projects[0]["ConfigFiles"] == str(config.resolve()), projects
     assert actual["com.datadoghq.ad.logs"] == metadata
     assert actual["mode"] == "local" and actual["owner"] == "second"
     assert actual["tier"] == "api"
@@ -1325,6 +1380,7 @@ def exercise(wick, root, host, mode, stage, phase=None):
             invoke("docker", "pull", "alpine")
         application(root, config, compose, invoke, inspect)
         pid_services(config, compose, invoke, inspect)
+        ipc_services(config, compose, inspect)
         policies(config, compose, invoke, inspect)
         identities(root, config, compose, invoke, inspect)
         networks(root, config, compose, invoke, inspect)
@@ -1431,6 +1487,10 @@ def exercise(wick, root, host, mode, stage, phase=None):
         target = inspect(last)["Id"]
         assert invoke("docker", "exec", target, "echo", last).strip() == last
         assert f"10.74.0.{count + 1}" in invoke("docker", "exec", first, "nslookup", last)
+        if count == 32:
+            reading = json.loads(compose("stats", "--no-stream", "--format=json", "s00"))
+            received, sent = reading["NetIO"].split(" / ")
+            assert received != "0B" and sent != "0B", reading
         invoke("docker", "create", "--name", "extra", "alpine", "true", fail=True)
         invoke("docker", "exec", first, "sh", "-ec", "echo first >/tmp/private")
         invoke("docker", "exec", target, "sh", "-ec", "test ! -e /tmp/private; echo last >/tmp/private")

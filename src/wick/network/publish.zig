@@ -2,6 +2,8 @@
 const std = @import("std");
 const HostConfig = @import("../container/mount.zig").HostConfig;
 pub const Protocol = enum { tcp, udp };
+pub const Defaults = [8]?Address;
+pub const binding_key = "com.docker.network.bridge.host_binding_ipv4";
 pub const Address = enum {
     loopback,
     wildcard,
@@ -21,18 +23,65 @@ pub const Address = enum {
     }
 };
 
+// Docker Engine v1.52 PortBinding.HostPort may request an inclusive range.
+// Only unresolved host requests carry an interval. Guest relays are concrete.
+pub const Range = struct {
+    first: u16,
+    last: u16,
+
+    pub fn parse(text: []const u8) !Range {
+        var parts = std.mem.splitScalar(u8, text, '-');
+        const first = try port(parts.first());
+        const last = if (parts.next()) |end| try port(end) else first;
+        if (parts.next() != null or last < first) return error.InvalidPort;
+        return .{ .first = first, .last = last };
+    }
+
+    // Cap host bind attempts on the engine lifecycle thread.
+    pub fn attempts(self: Range) usize {
+        return @min(self.count(), 1024);
+    }
+
+    pub fn count(self: Range) usize {
+        return @as(usize, self.last) - self.first + 1;
+    }
+};
+
 pub const Binding = struct {
+    range: ?Range = null,
     address: Address = .loopback,
     host: u16,
     guest: u16,
     protocol: Protocol = .tcp,
+
+    pub fn requested(self: Binding, text: []const u8) !Binding {
+        var result = self;
+        result.host = 0;
+        result.range = null;
+        if (text.len == 0 or std.mem.eql(u8, text, "0")) return result;
+        const span = try Range.parse(text);
+        if (span.first == span.last) result.host = span.first else result.range = span;
+        return result;
+    }
+
+    pub fn hostText(self: Binding, buffer: *[11]u8) []const u8 {
+        if (self.range) |span| {
+            // Two five-digit u16 values and a hyphen fit exactly.
+            const n = std.fmt.printInt(buffer, span.first, 10, .lower, .{});
+            buffer[n] = '-';
+            const m = std.fmt.printInt(buffer[n + 1 ..], span.last, 10, .lower, .{});
+            return buffer[0 .. n + 1 + m];
+        }
+        if (self.host == 0) return "";
+        return buffer[0..std.fmt.printInt(buffer, self.host, 10, .lower, .{})];
+    }
 
     pub fn key(self: Binding) usize {
         return @as(usize, @backingInt(self.protocol)) * 65536 + self.host;
     }
 };
 
-fn port(text: []const u8) !u16 {
+pub fn port(text: []const u8) !u16 {
     if (text.len == 0 or text.len > 5 or text[0] == '0') return error.InvalidPort;
     for (text) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidPort;
     return std.fmt.parseInt(u16, text, 10) catch return error.InvalidPort;
@@ -40,9 +89,66 @@ fn port(text: []const u8) !u16 {
 
 pub const per_service = 8;
 pub const per_pool = 32;
+// Assign fixed ports first, then take the lowest available port from
+// each interval in order of its last probe. Keep equal deadlines stable.
+// Sort indices so inspect and guest relay slots retain declaration order.
+pub fn allocationOrder(bindings: []const Binding, indices: []usize) []const usize {
+    std.debug.assert(bindings.len <= per_pool and bindings.len <= indices.len);
+    for (bindings, 0..) |binding, i| {
+        const end = deadline(binding);
+        var j = i;
+        while (j != 0 and deadline(bindings[indices[j - 1]]) > end) : (j -= 1) {
+            indices[j] = indices[j - 1];
+        }
+        indices[j] = i;
+    }
+    return indices[0..bindings.len];
+}
+
+fn deadline(binding: Binding) usize {
+    if (binding.host != 0) return 0;
+    const span = binding.range orelse return std.math.maxInt(usize);
+    return @as(usize, span.first) + span.attempts() - 1;
+}
+
+// Wick Compose snapshot v1 port_hints. Zero means no preference.
+// ContainerCreate groups PortBindings by guest port and protocol, so
+// transmit hint positions in that same order, including fixed entries.
+pub const Hints = [per_service]u16;
+
+pub fn wireHints(bindings: []const Binding, preferred: Hints) Hints {
+    std.debug.assert(bindings.len <= per_service);
+    var hints: Hints = @splat(0);
+    var used: [per_service]bool = @splat(false);
+    var count: usize = 0;
+    for (bindings, 0..) |key, i| {
+        if (used[i]) continue;
+        for (bindings[i..], i..) |other, j| {
+            if (other.guest != key.guest or other.protocol != key.protocol) continue;
+            used[j] = true;
+            hints[count] = preferred[j];
+            count += 1;
+        }
+    }
+    std.debug.assert(count == bindings.len);
+    return hints;
+}
+
 pub const Set = struct {
+    preferred: Hints = @splat(0),
     entries: [per_service]Binding = @splat(.{ .host = 0, .guest = 0 }),
     len: usize = 0,
+
+    pub fn prefer(self: *Set, hints: Hints) !void {
+        for (hints, 0..) |port_number, i| {
+            if (port_number == 0) continue;
+            if (i >= self.len) return error.InvalidPortHint;
+            const span = self.entries[i].range orelse return error.InvalidPortHint;
+            if (port_number < span.first or port_number - span.first >= span.attempts())
+                return error.InvalidPortHint;
+        }
+        self.preferred = hints;
+    }
 
     pub fn slice(self: *const Set) []const Binding {
         return self.entries[0..self.len];
@@ -82,7 +188,9 @@ pub const Set = struct {
         std.debug.assert(slot < slots.max);
         std.debug.assert(!vip or self.len <= 1);
         var routes = self;
+        routes.preferred = @splat(0);
         for (routes.entries[0..routes.len], 0..) |*b, i| {
+            b.range = null;
             b.host = if (vip) base else @intCast(base + 1 + @as(usize, slot) * per_service + i);
         }
         return routes;
@@ -97,6 +205,10 @@ pub const Set = struct {
 };
 
 pub fn parse(host: HostConfig, allowed: bool) !Set {
+    return parseWithDefault(host, allowed, null);
+}
+
+pub fn parseWithDefault(host: HostConfig, allowed: bool, fallback: ?Address) !Set {
     if (host.PublishAllPorts) return error.UnsupportedPublish;
     const ports = host.PortBindings orelse return .{};
     if (ports != .object) return error.InvalidBindings;
@@ -115,8 +227,8 @@ pub fn parse(host: HostConfig, allowed: bool) !Set {
             const number = entry.object.get("HostPort") orelse return error.MissingPort;
             if (ip != .string) return error.UnsupportedIP;
             if (number != .string) return error.InvalidPort;
-            const dynamic = number.string.len == 0 or std.mem.eql(u8, number.string, "0");
-            try result.request(.{ .address = try Address.parseIp(ip.string), .protocol = protocol, .guest = target, .host = if (dynamic) 0 else try port(number.string) });
+            const binding = Binding{ .address = if (ip.string.len == 0) fallback orelse .wildcard else try Address.parseIp(ip.string), .protocol = protocol, .guest = target, .host = 0 };
+            try result.request(try binding.requested(number.string));
         }
     }
     return result;
@@ -131,21 +243,29 @@ pub const ListPort = struct {
 };
 
 pub const Ports = struct {
+    exposed: []const @import("Exposed.zig").Port = &.{},
     bindings: []const Binding,
 
     pub fn jsonStringify(self: Ports, writer: *std.json.Stringify) !void {
         try writer.beginObject();
+        for (self.exposed) |entry| {
+            if (entry.published(self.bindings)) continue;
+            var buf: [9]u8 = undefined;
+            try writer.objectField(try entry.key(&buf));
+            try writer.write(null);
+        }
         for (self.bindings, 0..) |b, i| {
             for (self.bindings[0..i]) |prev| {
                 if (prev.guest == b.guest and prev.protocol == b.protocol) break;
             } else {
                 var key: [9]u8 = undefined;
-                var port_text: [5]u8 = undefined;
-                try writer.objectField(std.fmt.bufPrint(&key, "{d}/{s}", .{ b.guest, @tagName(b.protocol) }) catch unreachable);
+                var port_text: [11]u8 = undefined;
+                const entry = @import("Exposed.zig").Port{ .number = b.guest, .protocol = b.protocol };
+                try writer.objectField(try entry.key(&key));
                 try writer.beginArray();
                 for (self.bindings[i..]) |other| {
                     if (other.guest != b.guest or other.protocol != b.protocol) continue;
-                    const number: []const u8 = if (other.host == 0) "" else std.fmt.bufPrint(&port_text, "{d}", .{other.host}) catch unreachable;
+                    const number = other.hostText(&port_text);
                     try writer.write(.{ .HostIp = other.address.text(), .HostPort = number });
                 }
                 try writer.endArray();
@@ -254,7 +374,7 @@ test "TCP and UDP with identical numbers are distinct mappings" {
 }
 
 test "Docker default and explicit wildcard bind all IPv4 interfaces" {
-    for ([_][]const u8{ "{\"HostPort\":\"80\"}", "{\"HostIp\":\"\",\"HostPort\":\"80\"}", "{\"HostIp\":\"0.0.0.0\",\"HostPort\":\"80\"}" }) |item| {
+    for ([_][]const u8{ "{\"HostPort\":\"80\"}", "{\"HostIp\":\"\",\"HostPort\":\"80\"}", "{\"HostIp\":\"0.0.0.0\",\"HostPort\":\"80\"}" }, 0..) |item, index| {
         const a = std.testing.allocator;
         const json = try std.fmt.allocPrint(a, "{{\"80/tcp\":[{s}]}}", .{item});
         defer a.free(json);
@@ -262,5 +382,48 @@ test "Docker default and explicit wildcard bind all IPv4 interfaces" {
         defer parsed.deinit();
         const set = try parse(.{ .NetworkMode = "default", .PortBindings = parsed.value }, true);
         try std.testing.expectEqual(Address.wildcard, set.entries[0].address);
+        const joined = try parseWithDefault(.{ .NetworkMode = "demo", .PortBindings = parsed.value }, true, .loopback);
+        const expected: Address = if (index == 2) .wildcard else .loopback;
+        try std.testing.expectEqual(expected, joined.entries[0].address);
     }
+}
+
+test "publish allocation preserves stable slots and respects effective probe ends" {
+    const base = Binding{ .host = 0, .guest = 80 };
+    const bindings = [_]Binding{
+        base,
+        try base.requested("10000-20000"),
+        try base.requested("10000-10001"),
+        try base.requested("9999"),
+        try base.requested("10001-11024"),
+        try base.requested("10000-10001"),
+    };
+    var indices: [per_service]usize = undefined;
+    try std.testing.expectEqualSlices(usize, &.{ 3, 2, 5, 1, 4, 0 }, allocationOrder(&bindings, &indices));
+}
+
+test "Compose port hints follow grouped Engine bindings and cannot widen a request" {
+    const t = std.testing;
+    const web = Binding{ .host = 0, .guest = 80 };
+    const other = Binding{ .host = 0, .guest = 81 };
+    const raw = [_]Binding{ try web.requested("10000-20000"), try other.requested("30000"), try web.requested("40000-40001") };
+    const hints = wireHints(&raw, .{ 11023, 0, 40001, 0, 0, 0, 0, 0 });
+    const encoded = try std.json.Stringify.valueAlloc(t.allocator, Ports{ .bindings = &raw }, .{});
+    defer t.allocator.free(encoded);
+    const json = try std.json.parseFromSlice(std.json.Value, t.allocator, encoded, .{});
+    defer json.deinit();
+    var set = try parse(.{ .NetworkMode = "wick", .PortBindings = json.value }, true);
+    try set.prefer(hints);
+    try t.expectEqual(40001, set.preferred[1]);
+    for ([_]u16{ 9999, 11024, 65535 }) |bad| {
+        var invalid = hints;
+        invalid[0] = bad;
+        try t.expectError(error.InvalidPortHint, set.prefer(invalid));
+    }
+    for (2..per_service) |i| {
+        var invalid = hints;
+        invalid[i] = 30000;
+        try t.expectError(error.InvalidPortHint, set.prefer(invalid));
+    }
+    try t.expectEqual(hints, set.preferred);
 }

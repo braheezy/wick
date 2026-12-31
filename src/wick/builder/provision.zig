@@ -17,6 +17,8 @@ const Options = struct {
     disk: Str,
     archive: ?Str = null,
     gib: u8 = 16,
+    git: bool = false,
+    git_packages: ?Str = null,
     add_amd64_emulator: bool = false,
 
     fn parse(args: []const Str) !Options {
@@ -26,6 +28,10 @@ const Options = struct {
         var index: usize = 1;
         while (index < args.len) : (index += 1) {
             const flag = args[index];
+            if (eql(u8, flag, "--with-git")) {
+                options.git = true;
+                continue;
+            }
             if (eql(u8, flag, "--add-amd64-emulator")) {
                 options.add_amd64_emulator = true;
                 continue;
@@ -35,13 +41,16 @@ const Options = struct {
             const value = args[index];
             if (eql(u8, flag, "--archive")) {
                 options.archive = value;
+            } else if (eql(u8, flag, "--git-packages")) {
+                options.git = true;
+                options.git_packages = value;
             } else if (eql(u8, flag, "--gib")) {
                 size_given = true;
                 options.gib = try std.fmt.parseInt(u8, value, 10);
                 if (options.gib == 0 or options.gib > 128) return error.InvalidDiskSize;
             } else return error.InvalidArgument;
         }
-        if (size_given and options.add_amd64_emulator) return error.InvalidArgument;
+        if ((size_given or options.git) and options.add_amd64_emulator) return error.InvalidArgument;
         return options;
     }
 };
@@ -158,27 +167,33 @@ fn formatDisk(io: Io, work: Io.Dir, root: Io.Dir, options: Options) !void {
     defer runtime.close(io);
     const certificates = try Io.Dir.openFileAbsolute(io, "/etc/ssl/cert.pem", .{});
     defer certificates.close(io);
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var entries: std.ArrayList(@import("../runtime/ext4.zig").Entry) = .empty;
+    try entries.appendSlice(a, &.{
+        .{ .path = "bin" },
+        .{ .path = tools[1], .source = .{ .executable = daemon } },
+        .{ .path = tools[2], .source = .{ .executable = runtime } },
+        .{ .path = "etc" },
+        .{ .path = "etc/ssl" },
+        .{ .path = "etc/ssl/certs" },
+        .{ .path = "etc/ssl/certs/ca-certificates.crt", .source = .{ .file = certificates } },
+        .{ .path = "etc/resolv.conf", .source = .{ .text = "nameserver 10.73.0.3\n" } },
+        .{ .path = "etc/hosts", .source = .{ .text = "127.0.0.1 localhost\n" } },
+        .{ .path = "sys" },
+        .{ .path = "proc" },
+        .{ .path = "dev" },
+        .{ .path = "var" },
+        .{ .path = "var/lib" },
+        .{ .path = "run" },
+        .{ .path = "tmp" },
+        .{ .path = "root" },
+    });
+    if (options.git) try @import("git_tools.zig").install(a, io, &entries, options.git_packages);
     try disk_image.create(io, work, "disk", .{
         .size_mib = @as(u32, options.gib) * 1024,
-        .entries = &.{
-            .{ .path = "bin" },
-            .{ .path = tools[1], .source = .{ .executable = daemon } },
-            .{ .path = tools[2], .source = .{ .executable = runtime } },
-            .{ .path = "etc" },
-            .{ .path = "etc/ssl" },
-            .{ .path = "etc/ssl/certs" },
-            .{ .path = "etc/ssl/certs/ca-certificates.crt", .source = .{ .file = certificates } },
-            .{ .path = "etc/resolv.conf", .source = .{ .text = "nameserver 10.73.0.3\n" } },
-            .{ .path = "etc/hosts", .source = .{ .text = "127.0.0.1 localhost\n" } },
-            .{ .path = "sys" },
-            .{ .path = "proc" },
-            .{ .path = "dev" },
-            .{ .path = "var" },
-            .{ .path = "var/lib" },
-            .{ .path = "run" },
-            .{ .path = "tmp" },
-            .{ .path = "root" },
-        },
+        .entries = entries.items,
     });
 }
 
@@ -189,6 +204,11 @@ test "reject invalid disk sizes and paths before touching the filesystem" {
     try expectError(error.InvalidDiskSize, Options.parse(&.{ "/disk", "--gib", "129" }));
     try expectError(error.MissingValue, Options.parse(&.{ "/disk", "--archive" }));
     try expectError(error.InvalidArgument, Options.parse(&.{ "/disk", "--gib", "128", "--add-amd64-emulator" }));
+    try expectError(error.InvalidArgument, Options.parse(&.{ "/disk", "--with-git", "--add-amd64-emulator" }));
+    try expectError(error.MissingValue, Options.parse(&.{ "/disk", "--git-packages" }));
+    const offline = try Options.parse(&.{ "/disk", "--git-packages", "/packages" });
+    try std.testing.expect(offline.git);
+    try std.testing.expectEqualStrings("/packages", offline.git_packages.?);
     const options = try Options.parse(&.{ "/disk", "--add-amd64-emulator" });
     try std.testing.expect(options.add_amd64_emulator);
 }

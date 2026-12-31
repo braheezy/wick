@@ -82,6 +82,15 @@ Treat all processes in that service as engine administrators. No monitor
 grant is required. The special mount keeps the image initialization
 capability grant disabled. Mixing it with observer mounts is rejected.
 
+In Compose, `use_api_socket: true` requests the same writable
+`/var/run/docker.sock` mount. **Only grant this to trusted services.**
+Use an unquoted YAML boolean. A matching explicit writable mount is
+reused. Read-only socket binds, observer mounts and conflicting mount
+targets fail before create. The implicit socket does not propagate through
+`volumes_from`. Setting the field to false removes the implicit grant only.
+Wick forwards requests to the managed engine and does not mount the Mac's
+Docker configuration or copy registry credentials into the container.
+
 The guest supervisor creates a private Unix listener per granted slot
 and pins it through the socket bind. Wick PIPE D carries a channel byte,
 one of O (open), W (write), R (read), H (half-close), X (close), and up to

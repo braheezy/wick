@@ -13,7 +13,7 @@ from engine_snapshot import project
 from refresh import fetch
 
 from catalog import classify, fields, inventory
-from report import START, END, cli_scores, field_score, replace_summary, summary
+from report import START, END, cli_scores, field_score, replace_summary, score, summary
 
 
 class Reports(unittest.TestCase):
@@ -53,7 +53,16 @@ class Reports(unittest.TestCase):
             self.assertTrue(set(row["excluded_flags"]).issubset(row["unsupported"]))
         model = self.data["model"]
         self.assertEqual(model["service"]["credential_spec"], "excluded")
-        self.assertEqual(model["service"]["ipc"], "unsupported")
+        self.assertEqual(model["service"]["ipc"], "partial")
+        self.assertEqual(model["service"]["provider"], "partial")
+        self.assertIn("does not execute", model["limitations"]["provider"])
+        for field in ("service.provider.type", "service.provider.options"):
+            self.assertEqual(model["nested"][field], "partial")
+        for field in ("group_add", "ulimits", "umask", "init", "devices", "device_cgroup_rules", "userns_mode", "cgroup"):
+            self.assertEqual(model["service"][field], "partial")
+        host = self.data["engine"]["operations"]["ContainerCreate"]["request_fields"]["HostConfig"]
+        for field in ("GroupAdd", "Ulimits", "Init", "Devices", "DeviceCgroupRules", "UsernsMode", "CgroupnsMode"):
+            self.assertEqual(host[field], "partial")
         self.assertEqual(model["project"]["secrets"], "partial")
         ops = self.data["engine"]["operations"]
         self.assertEqual(ops["SecretList"]["status"], "excluded")
@@ -87,6 +96,9 @@ class Reports(unittest.TestCase):
         self.assertEqual(cli_scores(rows, ["tag"]), ("50% (1/2)", "33% (1/3)"))
         self.assertEqual(field_score({"name": "partial"}, {"name": "ignored"}), "50% (1/2)")
         self.assertEqual(field_score({}), "—")
+        self.assertEqual(score(253, 254), "99.6% (253/254)")
+        self.assertEqual(score(254, 254), "100% (254/254)")
+        self.assertNotIn("100", score(2999, 3000).split("%")[0])
 
     def test_buildx(self):
         buildx = self.data["buildx"]

@@ -15,6 +15,10 @@ pub const Selection = struct {
     all_services: Map = .empty,
     mode: enum { config, config_target, startup, build, pull, lifecycle } = .config,
     dependencies: bool = true,
+    restart_dependents: bool = false,
+    down_dependents: bool = false,
+    patterns: enum { exact, expand, filter, labels, literal } = .exact,
+    start_dependencies: bool = false,
 
     pub fn needsBuildGraph(self: *const Selection) bool {
         return self.mode != .lifecycle and self.mode != .pull;
@@ -24,12 +28,15 @@ pub const Selection = struct {
         if (self.enabled.count() != 0) return;
         var names = std.mem.splitScalar(u8, raw, ',');
         while (names.next()) |name| {
-            const key = std.mem.trim(u8, name, " \t");
-            if (key.len != 0) try self.enabled.put(arena, key, .null);
+            // compose-go v2.17.0 cli/options.go WithDefaultProfiles
+            // retains empty elements, including the unset default.
+            const trim = @import("dotenv.zig").trimWhitespace;
+            const key = try trim(try trim(name, true), false);
+            try self.enabled.put(arena, key, .null);
         }
     }
 
-    pub fn register(self: *Selection, arena: Allocator, key: Str, service: *Map) !void {
+    pub fn register(self: *Selection, arena: Allocator, service: *Map) !void {
         const profiles = service.getPtr("profiles") orelse return;
         if (profiles.* != .array) return error.ExpectedProfiles;
         var unique: Map = .empty;
@@ -37,7 +44,6 @@ pub const Selection = struct {
             if (item != .string) return error.ExpectedProfileName;
             try unique.put(arena, item.string, .null);
             try self.declared.put(arena, item.string, .null);
-            if (self.targets.contains(key)) try self.enabled.put(arena, item.string, .null);
         }
         if (unique.count() == 0) {
             _ = service.orderedRemove("profiles");
@@ -47,7 +53,7 @@ pub const Selection = struct {
         for (profiles.array.items, unique.keys()) |*item, name| item.* = .{ .string = name };
     }
 
-    fn active(self: *const Selection, service: Map) bool {
+    pub fn active(self: *const Selection, service: Map) bool {
         const profiles = service.get("profiles") orelse return true;
         if (self.enabled.contains("*")) return true;
         for (profiles.array.items) |item| if (self.enabled.contains(item.string)) return true;
@@ -62,9 +68,12 @@ pub const Selection = struct {
             const service = all.get(set.keys()[i]).?.object;
             if (self.dependencies and (!builds or self.mode == .build)) {
                 if (service.get("depends_on")) |deps| {
-                    for (deps.object.keys()) |key| {
+                    for (deps.object.keys(), deps.object.values()) |key, edge| {
                         const dep = all.get(key) orelse return error.UndefinedDependency;
-                        if (!self.active(dep.object)) return error.DisabledDependency;
+                        if (!self.active(dep.object)) {
+                            if (!edge.object.get("required").?.bool) continue;
+                            return error.DisabledDependency;
+                        }
                         try set.put(arena, key, .null);
                     }
                 }
@@ -79,18 +88,88 @@ pub const Selection = struct {
         }
     }
 
+    // Compose 5.8.1 internal/depgraph.WithRootNodesAndDown includes every
+    // active dependent. Restart only follows explicitly restartable edges.
+    fn dependents(self: *const Selection, arena: Allocator, all: Map, included: *Map) !void {
+        for (0..all.count()) |_| {
+            const before = included.count();
+            for (all.keys(), all.values()) |key, service| {
+                if (included.contains(key) or !self.active(service.object)) continue;
+                const deps = service.object.get("depends_on") orelse continue;
+                for (deps.object.keys(), deps.object.values()) |dep, edge| {
+                    if (!included.contains(dep)) continue;
+                    if (!self.down_dependents and !edge.object.contains("restart")) continue;
+                    try included.put(arena, key, .null);
+                    break;
+                }
+            }
+            if (included.count() == before) return;
+        }
+    }
+
+    // compose-go v2.17.0 types/project.go WithServicesEnabled enables
+    // profiles of disabled exact targets after project consistency checks.
+    fn enableTargets(self: *Selection, arena: Allocator, all: Map) !void {
+        var extra: Map = .empty;
+        for (self.targets.keys()) |name| {
+            const service = all.get(name) orelse continue;
+            if (self.active(service.object)) continue;
+            const profiles = service.object.get("profiles").?;
+            for (profiles.array.items) |item| try extra.put(arena, item.string, .null);
+        }
+        for (extra.keys()) |profile| try self.enabled.put(arena, profile, .null);
+    }
+
+    fn expandPatterns(self: *Selection, arena: Allocator, all: Map) !void {
+        if (self.targets.count() == 0) return;
+        switch (self.mode) {
+            .config_target, .build, .pull => {},
+            else => if (self.patterns != .expand and self.patterns != .filter) return,
+        }
+        var active_services: Map = .empty;
+        for (all.keys(), all.values()) |key, service| {
+            if (self.active(service.object)) try active_services.put(arena, key, .null);
+        }
+        var selected: Map = .empty;
+        var budget = @import("service_pattern.zig"){};
+        for (self.targets.keys()) |pattern| try budget.add(arena, &selected, active_services, pattern);
+        // Compose v5.8.1 pkg/compose/containers.go filters by literal
+        // service labels even after project selection validates patterns.
+        if (self.patterns != .filter) self.targets = selected;
+    }
+
+    // Compose v5.8.1 loads selected services with dependencies before
+    // up/run apply IgnoreDependencies or pull/build trim their targets.
+    fn checkTargetDependencies(self: *const Selection, arena: Allocator, all: Map, included: Map) !void {
+        if (self.dependencies or self.targets.count() == 0) return;
+        if (self.mode != .startup and self.mode != .build and self.mode != .pull) return;
+        var validating = self.*;
+        validating.dependencies = true;
+        var reachable = try included.clone(arena);
+        try validating.expand(arena, all, &reachable, false);
+    }
+
     pub fn select(self: *Selection, arena: Allocator, all: Map) !Map {
         self.all_services = all;
-        for (self.targets.keys()) |key| if (!all.contains(key)) return error.UnknownService;
+        try self.enableTargets(arena, all);
+        try self.expandPatterns(arena, all);
+        if (self.patterns == .exact or self.patterns == .labels) {
+            for (self.targets.keys()) |key| {
+                if (self.patterns == .labels and std.mem.findAny(u8, key, "*?[\\") != null) continue;
+                if (!all.contains(key)) return error.UnknownService;
+            }
+        }
         var included: Map = .empty;
         for (all.keys(), all.values()) |key, service| {
             if (self.targets.count() != 0 and !self.targets.contains(key)) continue;
             if (self.active(service.object)) try included.put(arena, key, .null);
         }
         if (self.mode == .startup and included.count() == 0) return error.NoServiceSelected;
-        if (self.mode == .startup or self.mode == .pull or self.mode == .config_target) {
+        try self.checkTargetDependencies(arena, all, included);
+        if (self.start_dependencies or self.mode == .startup or self.mode == .pull or self.mode == .config_target) {
             try self.expand(arena, all, &included, false);
         }
+        if (self.down_dependents or (self.restart_dependents and self.dependencies)) try self.dependents(arena, all, &included);
         for (included.keys()) |key| try self.runtime.put(arena, key, .null);
         if (self.mode == .startup or self.mode == .build) try self.expand(arena, all, &included, true);
 
@@ -99,7 +178,7 @@ pub const Selection = struct {
         for (all.keys(), all.values()) |key, value| {
             if (!included.contains(key)) continue;
             var service = value.object;
-            if (self.mode == .lifecycle) {
+            if (self.mode == .lifecycle or (self.mode == .startup and self.dependencies and self.runtime.contains(key))) {
                 try restrictEdges(arena, &service, included);
             } else if (!self.dependencies or (self.mode == .startup and !self.runtime.contains(key))) {
                 _ = service.orderedRemove("depends_on");

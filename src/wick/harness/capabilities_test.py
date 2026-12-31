@@ -47,6 +47,11 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
     image: busybox:1.37
     cap_add: [SYS_NICE]
     command: ["sleep", "180"]
+  restricted:
+    image: busybox:1.37
+    cap_drop: [CAP_SYS_NICE, net_raw, BPF]
+    shm_size: 0
+    command: ["sleep", "180"]
   hostnet:
     image: busybox:1.37
     network_mode: host
@@ -57,7 +62,7 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
     command: ["sleep", "180"]
 """)
     one_off = (*stack, "run", "--rm", "-T", "--no-deps")
-    for flag in ("--cap-add=ALL", "--cap-add=SYS_ADMIN", "--cap-drop=NET_ADMIN", "--cap-drop=CAP_ALL"):
+    for flag in ("--cap-add=ALL", "--cap-add=SYS_ADMIN", "--cap-drop=invalid", "--cap-drop=CAP_ALL"):
         run(*one_off, flag, "app", "true", fail=True)
     assert not (home / ".wick").exists()
 
@@ -77,6 +82,16 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
         check(mask | (1 << 10), *one_off, "--cap-add=cap_net_bind_service",
               "--cap-add", "NET_ADMIN", "--cap-drop=all", "app")
         check(1 << 23, *one_off, "--cap-drop=ALL", "plain")
+        check(0, *one_off, "--cap-drop=cap_sys_nice", "plain")
+        check(0, *one_off, "--cap-drop=SYS_NICE", "--cap-add=sys_nice", "plain")
+        check(mask & ~(1 << 12), *one_off, "--cap-drop=NET_ADMIN", "app")
+        check(1 << 23, *one_off, "--cap-add=sys_nice", "--cap-drop=BPF", "restricted")
+        run(*stack, "up", "-d", "restricted")
+        restricted = json.loads(run("inspect", "trial-restricted-1"))[0]
+        assert restricted["HostConfig"]["ShmSize"] == 64 << 20
+        assert restricted["HostConfig"]["CapDrop"] == ["NET_RAW", "SYS_NICE", "BPF"]
+        check(0, "exec", "trial-restricted-1")
+        run(*stack, "down", "-t", "0", "restricted")
         check((1 << 23) | (1 << 10), *one_off, "--cap-add=NET_BIND_SERVICE", "plain")
         assert run(*one_off, "app", "echo", "--cap-add=guest").strip() == "--cap-add=guest"
 
@@ -163,6 +178,34 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
         run("exec", name, "ip", "route", "add", "192.0.2.0/24", "dev", "lo", fail=True)
         run("restart", "-t", "0", name)
         check(mask, "exec", name)
+        run(*stack, "down", "-t", "0")
+        # An image entrypoint receives a reduced initialization mask, even
+        # after restart. Dropping SETFCAP must also remove its filter exception.
+        run("pull", "redis:7-alpine")
+        fixture.write_text("""services:
+  init:
+    image: redis:7-alpine
+    command: [sleep, "120"]
+    cap_drop: [cap_chown, SETFCAP, NET_RAW]
+    stop_grace_period: 0s
+""")
+        run(*stack, "up", "-d")
+        init = "trial-init-1"
+        startup = sum(1 << bit for bit in (1, 3, 5, 6, 7, 8))
+        check(startup, "exec", init, root=True)
+        assert f"CapEff:\t{startup:016x}" in run("exec", init, "cat", "/proc/1/status")
+        check(startup | elevated, *exec_plain, "--privileged", "init", root=True)
+        check(startup, "exec", init, root=True)
+        first = json.loads(run("inspect", init))[0]
+        assert first["HostConfig"]["CapDrop"] == ["CHOWN", "NET_RAW", "SETFCAP"]
+        run(*stack, "up", "-d")
+        assert json.loads(run("inspect", init))[0]["Id"] == first["Id"]
+        run(*stack, "restart", "init")
+        check(startup, "exec", init, root=True)
+        fixture.write_text(fixture.read_text().replace("cap_chown, ", ""))
+        run(*stack, "up", "-d")
+        assert json.loads(run("inspect", init))[0]["Id"] != first["Id"]
+        check(startup | 1, "exec", init, root=True)
         run(*stack, "down", "-t", "0")
         check(0, "run", "--rm", image)
         check(1 << 10, "run", "--rm", "--cap-add=net_bind_service", "--cap-drop", "ALL", image)

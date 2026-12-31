@@ -14,9 +14,15 @@ fn eq(a: Str, b: Str) bool {
 }
 
 pub const Options = struct {
+    control: @import("control.zig").Options = .{},
+    commit: @import("commit.zig") = .{},
+    copy: @import("copy.zig") = .{},
+    port: @import("inspection.zig").Port = .{},
     all: bool = false,
     no_trunc: bool = false,
     include_orphans: bool = true,
+    fileless: bool = false,
+    ps_template: ?Str = null,
     format: enum { table, quiet, services, json } = .table,
     statuses: std.ArrayList(Str) = .empty,
     follow: bool = false,
@@ -30,6 +36,8 @@ pub const Options = struct {
     since_ns: ?u64 = null,
     until_ns: ?u64 = null,
     index: ?u16 = null,
+    log_index: i64 = 0,
+    log_service_count: usize = 0,
     argv: []const Str = &.{},
     entrypoint: ?std.json.Value = null,
     name: ?Str = null,
@@ -60,7 +68,7 @@ pub const Options = struct {
     volume_args: std.ArrayList(Str) = .empty,
     run_volumes: std.ArrayList(std.json.Value) = .empty,
     cap_add: Capabilities = .{},
-    cap_drop_all: bool = false,
+    cap_drop: Capabilities.Drops = .{},
     env: std.ArrayList(Str) = .empty,
     env_files: std.ArrayList(Str) = .empty,
     target: ?Str = null,
@@ -69,37 +77,67 @@ pub const Options = struct {
         if (op == .attach) return self.parseAttach(arena, args, selection, diagnostic);
         if (op == .exec or op == .run) return self.process(arena, op, args, selection, diagnostic);
         selection.mode = .lifecycle;
-        var scanner = @import("../compat/parser.zig").Compose.init(if (op == .ps) .ps else .logs, args).reportTo(diagnostic);
+        if (op == .commit) {
+            self.commit.dry = self.dry;
+            try self.commit.parse(arena, args, selection, diagnostic);
+            self.dry = self.commit.dry;
+            if (self.commit.index != 0) self.index = self.commit.index;
+            return;
+        }
+        if (op == .cp or op == .@"export") {
+            self.copy.dry = self.dry;
+            if (op == .cp)
+                try self.copy.parse(arena, args, selection, diagnostic)
+            else
+                try self.copy.parseExport(arena, args, selection, diagnostic);
+            self.dry = self.copy.dry;
+            return;
+        }
+        if (op == .port or op == .images) return self.parseInspection(arena, op, args, selection, diagnostic);
+        return self.parseReports(arena, op, args, selection, diagnostic);
+    }
+
+    fn parseReports(self: *Options, arena: Allocator, op: plan.Command, args: []const [:0]const u8, selection: *@import("profiles.zig").Selection, diagnostic: ?*@import("../compat/Diagnostic.zig")) !void {
+        var scanner = @import("../compat/parser.zig").Compose.init(switch (op) {
+            .top => .top,
+            .ps => .ps,
+            .events => .events,
+            .logs => .logs,
+            else => unreachable,
+        }, args).reportTo(diagnostic);
         var filter: Str = "";
+        var services = false;
         var quiet = false;
         while (try scanner.next()) |token| {
             const value = token.value;
             const flag = token.id orelse {
+                if (op == .logs) self.log_service_count += 1;
                 try selection.targets.put(arena, value, .null);
                 continue;
             };
             switch (flag) {
-                .all => self.all = true,
+                .all => self.all = eq(value, "true"),
                 .@"no-trunc" => self.no_trunc = eq(value, "true"),
                 .orphans => self.include_orphans = eq(value, "true"),
                 .quiet => quiet = eq(value, "true"),
-                .services => self.format = .services,
-                .format => self.format = if (eq(value, "json")) .json else return error.Usage,
-                .status => {
-                    if (!eq(value, "running") and !eq(value, "created") and
-                        !eq(value, "restarting") and !eq(value, "exited")) return error.Usage;
-                    try self.statuses.append(arena, value);
+                .services => services = eq(value, "true"),
+                .format => {
+                    self.format = if (eq(value, "json")) .json else .table;
+                    self.ps_template = try @import("ps.zig").pattern(arena, value);
                 },
+                .status => try self.statuses.append(arena, value),
                 .filter => filter = value,
-                .index => try self.setIndex(value),
+                // Compose v5.8.1 cmd/compose/logs.go only filters positive indices.
+                .index => self.log_index = std.fmt.parseInt(i64, value, 0) catch return error.Usage,
                 // Compose v5.8.1 cmd/compose/ps.go and pkg/compose/logs.go:
                 // dry-run still queries existing containers and reads logs.
                 .@"dry-run" => {},
-                .follow => self.follow = true,
-                .@"log-filter" => self.log_filter = true,
-                .@"no-log-prefix" => self.prefix = false,
-                .@"no-color" => self.no_color = true,
-                .timestamps => self.timestamps = true,
+                .json => self.format = if (eq(value, "true")) .json else .table,
+                .follow => self.follow = eq(value, "true"),
+                .@"log-filter" => self.log_filter = eq(value, "true"),
+                .@"no-log-prefix" => self.prefix = !eq(value, "true"),
+                .@"no-color" => self.no_color = eq(value, "true"),
+                .timestamps => self.timestamps = eq(value, "true"),
                 .since => self.since_ns = try @import("log_since.zig").parse(value),
                 .until => self.until_ns = try @import("log_since.zig").parse(value),
                 .tail => {
@@ -111,6 +149,7 @@ pub const Options = struct {
         }
         // Compose v5.8.1 cmd/compose/ps.go runPs: explicit services always limit ps.
         if (selection.targets.count() != 0) self.include_orphans = false;
+        if (services) self.format = .services;
         if (quiet) self.format = .quiet;
         try self.addStatusFilter(arena, filter);
     }
@@ -130,6 +169,36 @@ pub const Options = struct {
             if (eq(status, state)) return true;
         }
         return false;
+    }
+
+    fn parseInspection(self: *Options, arena: Allocator, op: plan.Command, args: []const [:0]const u8, selection: *@import("profiles.zig").Selection, diagnostic: ?*@import("../compat/Diagnostic.zig")) !void {
+        const Scanner = @import("../compat/parser.zig").Compose;
+        var scanner = Scanner.init(if (op == .port) .port else .images, args).reportTo(diagnostic);
+        var quiet = false;
+        while (try scanner.next()) |token| {
+            const value = token.value;
+            const flag = token.id orelse {
+                if (op == .images or selection.targets.count() == 0) {
+                    try selection.targets.put(arena, value, .null);
+                } else {
+                    if (self.port.target != null) return error.Usage;
+                    self.port.target = try decimal(u16, value);
+                }
+                continue;
+            };
+            switch (flag) {
+                .@"dry-run" => {},
+                .index => if (eq(value, "0")) {
+                    self.index = null;
+                } else try self.setIndex(value),
+                .protocol => try self.port.setProtocol(value),
+                .format => self.format = if (eq(value, "json")) .json else if (eq(value, "table")) .table else return error.Usage,
+                .quiet => quiet = eq(value, "true"),
+                else => return error.NotYetSupported,
+            }
+        }
+        if (op == .port and selection.targets.count() != 1) return error.Usage;
+        if (quiet) self.format = .quiet;
     }
 
     fn parseAttach(self: *Options, arena: Allocator, args: []const [:0]const u8, selection: *@import("profiles.zig").Selection, diagnostic: ?*@import("../compat/Diagnostic.zig")) !void {
@@ -185,6 +254,15 @@ pub const Options = struct {
         self.user = value;
     }
 
+    fn setRunName(self: *Options, value: Str) !void {
+        if (value.len == 0) {
+            self.name = null;
+            return;
+        }
+        try wire.validateContainerName(value);
+        self.name = value;
+    }
+
     fn process(self: *Options, arena: Allocator, op: plan.Command, args: []const [:0]const u8, selection: *@import("profiles.zig").Selection, diagnostic: ?*@import("../compat/Diagnostic.zig")) !void {
         selection.mode = if (op == .run) .startup else .lifecycle;
         var scanner = @import("../compat/parser.zig").Compose.init(if (op == .run) .run else .exec, args).reportTo(diagnostic);
@@ -195,30 +273,24 @@ pub const Options = struct {
             };
             switch (flag) {
                 .index => try self.setIndex(value),
-                .rm => self.remove = true,
+                .rm => self.remove = eq(value, "true"),
                 .@"remove-orphans" => self.remove_orphans = eq(value, "true"),
-                .build => self.build = true,
+                .build => self.build = eq(value, "true"),
                 .pull => self.pull_policy = try @import("startup_pull.zig").Policy.parse(value),
-                .name => {
-                    if (value.len != 0) try wire.validateContainerName(value);
-                    self.name = if (value.len == 0) null else value;
-                },
+                .name => try self.setRunName(value),
                 .label => {
                     // Compose v5.8.1 cmd/compose/run.go runRun requires KEY=VALUE.
                     const split = std.mem.findScalar(u8, value, '=') orelse return error.InvalidLabel;
                     try self.labels.put(arena, value[0..split], .{ .string = value[split + 1 ..] });
                 },
-                .@"service-ports" => self.service_ports = true,
+                .@"service-ports" => self.service_ports = eq(value, "true"),
                 .@"use-aliases" => self.use_aliases = eq(value, "true"),
                 .publish => try self.appendPublishedPort(arena, value),
                 .volume => try self.appendVolume(arena, value),
                 .@"cap-add" => try self.cap_add.add(value),
-                .@"cap-drop" => {
-                    if (!std.ascii.eqlIgnoreCase(value, "ALL")) return error.UnsupportedCapabilityDrop;
-                    self.cap_drop_all = true;
-                },
-                .@"no-deps" => selection.dependencies = false,
-                .@"no-recreate" => self.preserve_dependencies = true,
+                .@"cap-drop" => try self.cap_drop.add(value),
+                .@"no-deps" => selection.dependencies = !eq(value, "true"),
+                .@"no-recreate" => self.preserve_dependencies = eq(value, "true"),
                 .detach => self.detach = eq(value, "true"),
                 // Compose v5.8.1 cmd/compose/exec.go: ExecOptions.Privileged.
                 .privileged => self.privileged = eq(value, "true"),
@@ -266,7 +338,6 @@ pub const Options = struct {
     ) !void {
         if (op == .run and self.no_tty_set and self.tty_override != null)
             return error.ConflictingTerminalFlags;
-        if (op == .run and !self.dry and !self.remove and !self.detach) return error.Usage;
         if (op == .exec and args.len == 0) return error.Usage;
         if (self.labels.count() != 0) try @import("../container/labels.zig").validate(self.labels);
         try self.normalizePublishedPorts(arena);
@@ -305,8 +376,8 @@ pub const Options = struct {
         const ports = self.published_ports orelse return;
         if (self.service_ports) return error.ConflictingPublishOptions;
         // Compose v5.8.1 cmd/compose/run.go: --publish and --service-ports
-        // are exclusive. Use the same fixed-port specifications as services.
-        try @import("resources.zig").ports(arena, .{ .array = ports });
+        // are exclusive. Use the same port specifications as services.
+        self.published_ports = try @import("resources.zig").ports(arena, .{ .array = ports }, .launch);
     }
 
     fn decimal(comptime T: type, raw: Str) !T {
@@ -330,25 +401,36 @@ pub const Options = struct {
         try self.env.appendSlice(vars.arena, pairs);
     }
 
-    // Compose v5.8.1 pkg/compose/run.go applyRunOptions merges CLI additions
-    // and drops into the target service. Wick accepts only ALL as a drop and
-    // explicit reviewed additions, so the two supported sets cannot overlap.
+    // Compose v5.8.1 pkg/compose/run.go applyRunOptions applies CLI
+    // additions first, then named drops. ALL only removes the default set.
     fn overrideCapabilities(self: Options, arena: Allocator, service: *Map) !void {
-        if (self.cap_add.mask != 0) {
-            var merged = self.cap_add;
-            if (service.get("cap_add")) |caps| {
-                for (caps.array.items) |item| try merged.add(item.string);
-            }
-            var buffer: [Capabilities.supported_count]Str = undefined;
-            var additions = std.json.Array.init(arena);
-            for (merged.values(&buffer)) |name| try additions.append(.{ .string = name });
-            try service.put(arena, "cap_add", .{ .array = additions });
+        if (self.cap_add.mask == 0 and self.cap_drop.empty()) return;
+        var added = self.cap_add;
+        var dropped: Capabilities.Drops = .{};
+        if (service.get("cap_add")) |caps| {
+            for (caps.array.items) |item| try added.add(item.string);
         }
-        if (self.cap_drop_all) {
-            var drops = std.json.Array.init(arena);
-            try drops.append(.{ .string = "ALL" });
-            try service.put(arena, "cap_drop", .{ .array = drops });
+        if (service.get("cap_drop")) |caps| {
+            for (caps.array.items) |item| try dropped.add(item.string);
         }
+        dropped.named &= ~@as(u64, self.cap_add.mask);
+        dropped.named |= self.cap_drop.named;
+        dropped.all = dropped.all or self.cap_drop.all;
+        added.mask &= ~self.cap_drop.low();
+        var additions: [Capabilities.supported_count]Str = undefined;
+        var drops: Capabilities.Drops.Buffer = @splat("");
+        try setCapabilities(arena, service, "cap_add", added.values(&additions));
+        try setCapabilities(arena, service, "cap_drop", dropped.values(&drops));
+    }
+
+    fn setCapabilities(arena: Allocator, service: *Map, key: Str, names: []const Str) !void {
+        if (names.len == 0) {
+            _ = service.orderedRemove(key);
+            return;
+        }
+        var list = std.json.Array.init(arena);
+        for (names) |name| try list.append(.{ .string = name });
+        try service.put(arena, key, .{ .array = list });
     }
 
     // Compose v5.8.1 cmd/compose/{run,exec}.go. Run has a stdin fallback
@@ -379,7 +461,8 @@ pub const Options = struct {
         if (self.labels.count() != 0) {
             try @import("labels.zig").mergeOverrides(arena, service, self.labels);
         }
-        _ = service.orderedRemove("healthcheck");
+        // Compose v5.8.1 pkg/compose/run.go doPrepareRun retains the
+        // service probe and clears automatic restarts for every one-off.
         _ = service.orderedRemove("restart");
         try service.put(arena, "scale", .{ .integer = 1 });
         if (self.directory.len != 0) try service.put(arena, "working_dir", .{ .string = self.directory });
@@ -402,57 +485,38 @@ pub const Options = struct {
         }
     }
 
+    fn inspectionOwner(self: Options, op: plan.Command, name: Str, services: Map, record: wire.Container) ?wire.Owner {
+        const allow_external = op == .top or op == .ps or op == .port or op == .images;
+        const owner = record.owner orelse (if (allow_external) record.external else null) orelse return null;
+        if ((op == .port or op == .images or op == .commit) and owner.one_off_service != null) return null;
+        if (!eq(owner.project, name)) return null;
+        const key = if (op == .ps) owner.one_off_service orelse owner.service else owner.service;
+        if ((op != .ps or !self.include_orphans) and !services.contains(key)) return null;
+        if (self.log_index > 0 and owner.number != self.log_index) return null;
+        if (self.index) |index| if (owner.number != index) return null;
+        if (op == .exec and owner.number != (self.index orelse 1)) return null;
+        return owner;
+    }
+
     pub fn inspect(self: Options, arena: Allocator, op: plan.Command, project: Map, snapshot: wire.Snapshot, path: Str, response: *@import("../client.zig").Response, out: *std.Io.Writer) !u8 {
         const services = project.get("services").?.object;
         const name = project.get("name").?.string;
-        var seen: Map = .empty;
         var matches: std.ArrayList(wire.Container) = .empty;
-        if (op == .ps and self.format == .table) try out.writeAll("NAME\tSERVICE\tSTATE\tPORTS\n");
         for (snapshot.containers) |record| {
-            const owner = record.owner orelse (if (op == .ps) record.external else null) orelse continue;
-            if (!eq(owner.project, name)) continue;
-            if (op != .ps or !self.include_orphans) {
-                if (!services.contains(owner.service)) continue;
-            }
-            if (self.index) |index| if (owner.number != index) continue;
-            if (op == .exec and owner.number != (self.index orelse 1)) continue;
-            if (op != .ps) {
-                try matches.append(arena, record);
+            if (op == .cp or op == .@"export") {
+                if (self.copy.matches(name, record)) try matches.append(arena, record);
                 continue;
             }
-            const state = if (record.restarting) "restarting" else @tagName(record.state);
-            if (!self.matchesStatus(record, state)) continue;
-            switch (self.format) {
-                .quiet => try out.print("{s}\n", .{record.id}),
-                .services => {
-                    const slot = try seen.getOrPut(arena, owner.service);
-                    if (slot.found_existing) continue;
-                    slot.value_ptr.* = .null;
-                    try out.print("{s}\n", .{owner.service});
-                },
-                .json => {
-                    // Compose v5.8.1 cmd/formatter/container.go ID:
-                    // JSON uses the formatter's truncation setting; quiet always uses full IDs.
-                    const id = if (self.no_trunc) record.id else record.id[0..@min(12, record.id.len)];
-                    try std.json.Stringify.value(.{
-                        .ID = id,
-                        .Name = record.name,
-                        .Project = name,
-                        .Service = owner.service,
-                        .State = state,
-                    }, .{}, out);
-                    try out.writeByte('\n');
-                },
-                .table => {
-                    try out.print("{s}\t{s}\t{s}\t", .{ record.name, owner.service, state });
-                    if (record.state == .running) for (record.bindings, 0..) |b, i| {
-                        if (i != 0) try out.writeAll(", ");
-                        try out.print("{s}:{d}->{d}/{s}", .{ b.address.text(), b.host, b.guest, @tagName(b.protocol) });
-                    };
-                    try out.writeByte('\n');
-                },
-            }
+            _ = self.inspectionOwner(op, name, services, record) orelse continue;
+            if (op == .ps and !self.matchesStatus(record, @import("ps.zig").state(record))) continue;
+            try matches.append(arena, record);
         }
+        if (op == .ps) return @import("ps.zig").show(arena, matches.items, snapshot.container_list, path, response, self, out);
+        if (op == .cp or op == .@"export") return self.copy.run(arena, matches.items, path, response, self.dry);
+        if (op == .commit) return self.commit.run(arena, matches.items, path, response, self.dry);
+        if (op == .top) return @import("top.zig").show(arena, matches.items, path, response, out);
+        if (op == .port) return self.port.write(matches.items, out);
+        if (op == .images) return @import("inspection.zig").images(arena, matches.items, path, response, self.format, out);
         if (op == .attach) return self.attachService(arena, path, response, matches.items);
         if (op == .exec) {
             if (matches.items.len != 1 or matches.items[0].state != .running or matches.items[0].restarting) return error.ServiceNotRunning;
@@ -501,7 +565,6 @@ test "compose command validation stops at the guest command" {
     for ([_]struct { plan.Command, []const [:0]const u8 }{
         .{ .exec, &.{ "--index=0", "api", "sh" } },
         .{ .exec, &.{"api"} },
-        .{ .run, &.{ "app", "--rm" } },
         .{ .logs, &.{"--tail=1&follow=true"} },
         .{ .logs, &.{"--since=1&follow=true"} },
         .{ .logs, &.{"--since="} },
@@ -509,7 +572,6 @@ test "compose command validation stops at the guest command" {
         .{ .logs, &.{"--until="} },
         .{ .logs, &.{"--until"} },
         .{ .logs, &.{"--until=1.1234567890"} },
-        .{ .ps, &.{"--status=bad"} },
     }) |case| {
         var invalid: Options = .{};
         try std.testing.expectError(error.Usage, invalid.parse(arena, case[0], case[1], &selection, null));
@@ -600,7 +662,7 @@ test "compose ps status filter selects snapshot rows before formatting" {
         },
         .{
             .args = &.{ "-q", "--status=running", "--status=created", "--filter=status=exited" },
-            .expected = "app\ndb\npending\nother\n",
+            .expected = "app\ndb\nother\npending\n",
         },
         .{
             .args = &.{ "-q", "--filter=status=running", "--filter=status=exited" },
@@ -608,12 +670,7 @@ test "compose ps status filter selects snapshot rows before formatting" {
         },
         .{
             .args = &.{"--filter=status=exited"},
-            .expected = "NAME\tSERVICE\tSTATE\tPORTS\ndb\tdb\texited\t\n",
-        },
-        .{
-            .args = &.{ "--format=json", "--filter=status=exited" },
-            .expected = "{\"ID\":\"db\",\"Name\":\"db\",\"Project\":\"trial\"," ++
-                "\"Service\":\"db\",\"State\":\"exited\"}\n",
+            .expected = "NAME\tIMAGE\tCOMMAND\tSERVICE\tCREATED\tSTATUS\tPORTS\ndb\t\t\tdb\t\texited\t\n",
         },
         .{ .args = &.{ "-q", "--filter=" }, .expected = "app\nother\n" },
         .{
@@ -621,6 +678,7 @@ test "compose ps status filter selects snapshot rows before formatting" {
             .expected = "app\n",
         },
         .{ .args = &.{ "-aq", "--filter=status=" }, .expected = "" },
+        .{ .args = &.{ "-aq", "--status=unknown" }, .expected = "" },
         .{ .args = &.{ "-aq", "--filter=status=unknown" }, .expected = "" },
     }) |case| {
         var selection: @import("profiles.zig").Selection = .{};

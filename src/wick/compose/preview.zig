@@ -40,20 +40,51 @@ pub fn emptySnapshot(arena: Arena, project: Map) !wire.Snapshot {
         .export_path = "",
         .writable = true,
         .shared_project = true,
+        .log_config = true,
+        .api_socket = true,
         .multiple_mounts = true,
         .live_paths = true,
         .multiple_ports = true,
         .named_networks = true,
         .multi_bridge = true,
         .ipv4_ipam = true,
+        .ipv4_ranges = true,
+        .multi_ipam = true,
+        .service_gateway = true,
         .service_vip = true,
+        .resolver_settings = true,
         .extra_hosts = true,
         .restart_policies = true,
         .service_pid = true,
+        .container_namespaces = true,
+        .container_volumes = true,
+        .service_network = true,
+        .service_ipc = true,
         .image_users = true,
         .stop_signals = true,
         .capabilities = true,
+        .named_capability_drops = true,
         .container_labels = true,
+        .container_annotations = true,
+        .task_limits = true,
+        .link_local_ips = true,
+        .network_interfaces = true,
+        .network_sysctls = true,
+        .image_mounts = true,
+        .mount_limits = true,
+        .storage_size = true,
+        .process_limits = true,
+        .container_init = true,
+        .supplementary_groups = true,
+        .service_links = true,
+        .service_alias_control = true,
+        .scoped_aliases = true,
+        .internal_networks = true,
+        .attachable_networks = true,
+        .inline_configs = true,
+        .volume_subpath = true,
+        .anonymous_labels = true,
+        .volume_labels = true,
         .runtime_secrets = true,
     };
 }
@@ -116,7 +147,7 @@ pub fn run(
         try selection.describe(all, out);
         return out.writeAll("replan after build\n");
     }
-    return @import("execute.zig").describe(actions, out);
+    return @import("execute.zig").describe(actions, services, out);
 }
 
 const Service = struct {
@@ -128,9 +159,16 @@ const Service = struct {
     ports: []const std.json.Value,
     networks: []const Str,
     mount_targets: []const Str,
+    pre_start: []const struct { image: Str, per_replica: bool },
 
     fn init(arena: Arena, name: Str, service: Map, image: wire.Image) !Service {
         const volumes = if (service.get("volumes")) |v| v.array.items else &.{};
+        const hooks = if (service.get("pre_start")) |v| v.array.items else &.{};
+        const init_list = try arena.alloc(std.meta.Child(@FieldType(Service, "pre_start")), hooks.len);
+        for (hooks, init_list) |hook, *item| item.* = .{
+            .image = if (hook.object.get("image")) |ref| ref.string else image.name,
+            .per_replica = hook.object.contains("per_replica"),
+        };
         const targets = try arena.alloc(Str, volumes.len);
         for (volumes, targets) |volume, *target| target.* = volume.object.get("target").?.string;
         return .{
@@ -142,6 +180,7 @@ const Service = struct {
             .ports = if (service.get("ports")) |v| v.array.items else &.{},
             .networks = if (service.get("networks")) |v| v.object.keys() else &.{},
             .mount_targets = targets,
+            .pre_start = init_list,
         };
     }
 };
@@ -209,7 +248,9 @@ const View = struct {
         }
         if (self.builds.len != 0) return out.writeAll("  Replan after building to check which containers need replacing.\n");
         if (self.steps.len == 0) return out.writeAll("  No actions.\n");
+        var init: @import("init_hooks.zig").Preview = .{};
         for (self.steps) |step| {
+            try init.describe(self.services, step, out);
             const label = switch (step.action) {
                 .healthy => "wait healthy",
                 .wait => "wait exit 0",
@@ -231,8 +272,10 @@ fn details(out: *Writer, step: plan.Step, styled: bool) !void {
     }
     if (step.action == .create) {
         for (step.request.?.bindings) |binding| {
-            try out.print("  {s}:{d} → {d}/{s}", .{
-                binding.address.text(), binding.host, binding.guest, @tagName(binding.protocol),
+            var buf: [11]u8 = undefined;
+            const host = binding.hostText(&buf);
+            try out.print("  {s}:{s} → {d}/{s}", .{
+                binding.address.text(), if (host.len == 0) "auto" else host, binding.guest, @tagName(binding.protocol),
             });
         }
     }
@@ -242,6 +285,8 @@ fn details(out: *Writer, step: plan.Step, styled: bool) !void {
             .image => "image changed",
             .configuration => "configuration changed",
             .pid_peer => "PID namespace changed",
+            .network_peer => "network namespace changed",
+            .ipc_peer => "IPC namespace changed",
             .unavailable_root => "cannot resume",
         };
         try out.print("  (replace: {s})", .{why});

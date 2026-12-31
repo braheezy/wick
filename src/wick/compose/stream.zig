@@ -19,6 +19,7 @@ const Terminal = @import("../runtime/terminal.zig");
 pub const Decoder = struct {
     raw: bool = false,
     visible: bool = true,
+    capture: ?*hooks.Output = null,
     header: [8]u8 = undefined,
     used: usize = 0,
     remaining: u32 = 0,
@@ -54,6 +55,10 @@ pub const Decoder = struct {
     }
 
     fn output(self: *Decoder, fd: u8, data: Str) !void {
+        if (self.capture) |tail| {
+            tail.append(fd, data);
+            if (!tail.forward) return;
+        }
         if (!self.visible) return;
         if (self.source) |src| return progress.log(src.service, src.number, fd, data);
         const prefix = self.prefixes[fd - 1];
@@ -81,13 +86,14 @@ fn drain(fds: []std.c.pollfd, decoders: []Decoder, filter: ?*Filter, watch: ?*Wa
     const event_index = sockets - @as(usize, @intFromBool(events != null));
     var active = decoders.len;
     var buffer: [32768]u8 = undefined;
-    while (active != 0 or events != null) {
+    const controls = sockets + @as(usize, @intFromBool(filter != null));
+    while (active != 0 or events != null or (watch != null and watch.?.controller.prepared != null)) {
         // If all logs have closed, give the independent events stream time
         // to deliver its final exit notification before treating it as lost.
         const exited = if (events) |e| e.code != null else false;
         const finished = if (events) |e| active == 0 and e.allSucceeded() else false;
-        const timeout_ms: i32 = if (exited or finished) 0 else if (active == 0) 5000 else -1;
-        if (watch) |watcher| fds[sockets + 1].fd = watcher.controller.pollFd();
+        const timeout_ms: i32 = if (exited or finished) 0 else if (active == 0 and events != null) 5000 else -1;
+        if (watch) |watcher| fds[controls + 1].fd = watcher.controller.pollFd();
         const ready = std.c.poll(fds.ptr, @intCast(fds.len), timeout_ms);
         if (ready < 0) {
             if (std.c.errno(-1) == .INTR) continue;
@@ -100,7 +106,7 @@ fn drain(fds: []std.c.pollfd, decoders: []Decoder, filter: ?*Filter, watch: ?*Wa
             if (fds[sockets].revents != 0) try input.read(&fds[sockets]);
         }
         if (watch) |watcher| {
-            if (try watcher.input(fds[sockets..][0..2])) {
+            if (try watcher.input(fds[controls..][0..2])) {
                 active += try watcher.refresh(fds[0..decoders.len], decoders, events);
             }
         }
@@ -126,6 +132,7 @@ pub const LogSource = struct {
     id: Str,
     service: Str,
     number: u16,
+    live_only: bool = false,
     abort_selected: bool = true,
     visible: bool = true,
     completed: bool = false,
@@ -142,6 +149,22 @@ pub fn logs(arena: Allocator, path: Str, response: *client.Response, records: []
     std.debug.assert(exit_code == null);
 }
 
+fn pollEntries(arena: Allocator, sockets: usize, filter: bool, menu: bool, watching: bool) ![]std.c.pollfd {
+    const monitor = watching or menu;
+    const controls = sockets + @as(usize, @intFromBool(filter));
+    const fds = try arena.alloc(std.c.pollfd, controls + @as(usize, @intFromBool(monitor)) * 2);
+    if (filter) {
+        fds[sockets] = .{ .fd = 0, .events = std.c.POLL.IN };
+        try Filter.intro();
+    }
+    if (monitor) {
+        fds[controls] = .{ .fd = if (menu) 0 else -1, .events = std.c.POLL.IN };
+        fds[controls + 1] = .{ .fd = -1, .events = std.c.POLL.IN };
+        if (menu) try Menu.intro(watching);
+    }
+    return fds;
+}
+
 // Wick pool v1 extends ContainerLogs for native up. Start from this
 // invocation's timestamp so a resumed root never replays an earlier run.
 pub fn follow(
@@ -154,7 +177,9 @@ pub fn follow(
 ) !?u8 {
     var filter = Filter{ .sources = sources };
     const input = if (opts.log_filter) &filter else null;
-    if (sources.len == 0) return null;
+    const controller = if (live) |session| session.watch else null;
+    const watching = controller != null and controller.?.enabled();
+    if (sources.len == 0 and !watching) return null;
     const mode = if (live) |session| session.events.mode else .none;
     const abort = mode != .none;
     if (abort) {
@@ -163,19 +188,11 @@ pub fn follow(
             if (source.abort_selected) break;
         } else return null;
     }
-    const menu = if (live != null and live.?.watch != null and !opts.log_filter) Menu.open() catch null else null;
+    const menu = if (controller != null and controller.?.config.menu and !opts.log_filter) Menu.open() catch null else null;
     defer if (menu) |terminal| terminal.close();
-    const sockets = sources.len + @as(usize, @intFromBool(live != null)) +
-        @as(usize, @intFromBool(abort));
-    const fds = try arena.alloc(std.c.pollfd, sockets + @as(usize, @intFromBool(opts.log_filter)) + 2 * @as(usize, @intFromBool(menu != null)));
-    if (opts.log_filter) {
-        fds[sockets] = .{ .fd = 0, .events = std.c.POLL.IN };
-        try Filter.intro();
-    } else if (menu != null) {
-        fds[sockets] = .{ .fd = 0, .events = std.c.POLL.IN };
-        fds[sockets + 1] = .{ .fd = -1, .events = std.c.POLL.IN };
-        try Menu.intro(false);
-    }
+    const monitor = watching or menu != null;
+    const sockets = sources.len + @as(usize, @intFromBool(live != null)) + @as(usize, @intFromBool(abort));
+    const fds = try pollEntries(arena, sockets, opts.log_filter, menu != null, watching);
     const decoders = try arena.alloc(Decoder, sources.len);
     var opened: usize = 0;
     defer for (fds[0..opened]) |entry| {
@@ -201,8 +218,8 @@ pub fn follow(
     for (sources, fds[0..sources.len], decoders) |source, *entry, *decoder| {
         const route = try std.fmt.allocPrint(
             arena,
-            "/containers/{s}/logs?stdout=1&stderr=1&follow={}&timestamps={}&tail={s}{s}{s}",
-            .{ source.id, opts.follow, opts.timestamps, opts.tail, since_query, until_query },
+            "/containers/{s}/logs?stdout=1&stderr=1&follow={}&timestamps={}&tail={s}{s}{s}{s}",
+            .{ source.id, opts.follow, opts.timestamps, opts.tail, since_query, until_query, if (source.live_only) "&wick_live=1" else "" },
         );
         entry.* = .{ .fd = try response.open(path, "GET", route, "", 200), .events = std.c.POLL.IN };
         opened += 1;
@@ -215,7 +232,7 @@ pub fn follow(
             const stderr = if (styles[0] == styles[1]) stdout else try progress.prefix(arena, source.service, source.number, width, styles[1]);
             decoder.prefixes = .{ stdout, stderr };
         }
-        if (menu != null) @memcpy(&decoder.followed_id, source.id);
+        if (monitor) @memcpy(&decoder.followed_id, source.id);
         try decoder.feed(response.data[0..response.len]);
     }
     const events = if (abort) live.?.events else null;
@@ -223,7 +240,7 @@ pub fn follow(
         subscription.fd = try subscription.open(path, response, live.?.since);
         fds[sockets - 1] = .{ .fd = subscription.fd, .events = std.c.POLL.IN };
     }
-    var watcher = if (menu != null) WatchFollow{
+    var watcher = if (monitor) WatchFollow{
         .controller = live.?.watch.?,
         .sources = sources,
         .path = path,
@@ -262,10 +279,10 @@ const WatchFollow = struct {
             switch (try Menu.read(&fds[0])) {
                 .none => {},
                 .detach => return error.MenuDetached,
-                .redraw => try Menu.intro(self.controller.active != null),
+                .redraw => try Menu.intro(self.controller.enabled()),
                 .watch => {
                     try self.controller.toggle();
-                    try Menu.intro(self.controller.active != null);
+                    try Menu.intro(self.controller.enabled());
                     changed = true;
                 },
             }
@@ -283,7 +300,7 @@ const WatchFollow = struct {
                 entry.fd = -1;
             } else reopened += 1;
             var route_buffer: [512]u8 = undefined;
-            const route = try std.fmt.bufPrint(&route_buffer, "/containers/{s}/logs?stdout=1&stderr=1&follow={}&timestamps={}&tail={s}{s}{s}", .{ source.id, self.options.follow, self.options.timestamps, self.options.tail, self.since_query, self.until_query });
+            const route = try std.fmt.bufPrint(&route_buffer, "/containers/{s}/logs?stdout=1&stderr=1&follow={}&timestamps={}&tail={s}{s}{s}{s}", .{ source.id, self.options.follow, self.options.timestamps, self.options.tail, self.since_query, self.until_query, if (source.live_only) "&wick_live=1" else "" });
             entry.* = .{ .fd = try self.response.open(self.path, "GET", route, "", 200), .events = std.c.POLL.IN };
             decoder.used = 0;
             decoder.remaining = 0;
@@ -413,6 +430,22 @@ pub fn exec(arena: Allocator, path: Str, response: *client.Response, id: Str, op
 }
 
 pub fn execute(arena: Allocator, path: Str, response: *client.Response, id: Str, opts: Options, stdin: bool, tty: bool, detached: bool) !u8 {
+    return executeWith(arena, path, response, id, opts, .{ .stdin = stdin, .tty = tty, .detached = detached });
+}
+
+const hooks = @import("hooks.zig");
+const ExecStream = struct {
+    stdin: bool = false,
+    tty: bool = false,
+    detached: bool = false,
+    output: ?*hooks.Output = null,
+    cancel: i32 = -1,
+};
+
+pub fn executeWith(arena: Allocator, path: Str, response: *client.Response, id: Str, opts: Options, stream: ExecStream) !u8 {
+    const stdin = stream.stdin;
+    const tty = stream.tty;
+    const detached = stream.detached;
     if (!detached) try Terminal.validateInput(tty, stdin);
     const config = @import("../transport/protocol.zig").ExecConfig{
         .Cmd = opts.argv,
@@ -443,10 +476,10 @@ pub fn execute(arena: Allocator, path: Str, response: *client.Response, id: Str,
     const payload = if (tty) try std.json.Stringify.valueAlloc(arena, .{ .Tty = true, .ConsoleSize = Terminal.size() }, .{}) else "{}";
     const fd = try response.open(path, "POST", start, payload, 101);
     defer _ = c.close(fd);
-    var decoder = Decoder{ .raw = tty };
+    var decoder = Decoder{ .raw = tty, .capture = stream.output };
     try decoder.feed(response.data[0..response.len]);
     const keys = if (tty and stdin) opts.detach_keys else "";
-    try duplexWithDetach(fd, &decoder, term, stdin, response, keys);
+    try duplexPoll(fd, &decoder, term, stdin, response, keys, stream.cancel);
     const route = try std.fmt.allocPrint(arena, "/exec/{s}/json", .{&key});
     const status = try response.request(path, "GET", route, 200);
     const result = try std.json.parseFromSliceLeaky(struct { Running: bool, ExitCode: u8 }, arena, status, .{ .ignore_unknown_fields = true });
@@ -466,7 +499,35 @@ fn interrupt(signal: std.posix.SIG) callconv(.c) void {
     _ = c.write(fd, "x", 1);
 }
 
-const AttachedOptions = struct { stdin: bool, tty: bool };
+const AttachedOptions = struct {
+    stdin: bool,
+    tty: bool,
+    remove: bool,
+    started: *bool,
+    hooks: ?hooks.Phase,
+};
+
+// Compose v5.8.1 pkg/compose/run.go runs post_start concurrently with
+// the attachment. A hook can depend on stdin or a full output pipe draining.
+// The parent joins before releasing the borrowed project, ID and cancel pipe.
+const RunHooks = struct {
+    phase: ?hooks.Phase,
+    id: Str,
+    cancel: i32,
+    failure: ?anyerror = null,
+
+    fn worker(self: *RunHooks) void {
+        const response = std.heap.page_allocator.create(client.Response) catch |err| {
+            self.failure = err;
+            return;
+        };
+        defer std.heap.page_allocator.destroy(response);
+        response.* = .{};
+        self.phase.?.apply(response, self.id, self.cancel) catch |err| {
+            self.failure = err;
+        };
+    }
+};
 
 pub fn run(
     arena: Allocator,
@@ -497,11 +558,21 @@ pub fn run(
     const id = try client.createLocal(path, req.route, req.body, response);
     return attached(arena, path, response, &id, pipe[0], options) catch |err| {
         var buf: [128]u8 = undefined;
+        const code = interrupted.load(.acquire);
+        // Retained jobs survive broken output streams. Forward a terminal
+        // signal to the exact started container without deleting its logs.
+        if (options.started.* and !options.remove) {
+            if (code == 0) return err;
+            const signal = try std.fmt.bufPrint(&buf, "/containers/{s}/kill?signal={d}", .{ &id, code - 128 });
+            _ = response.request(path, "POST", signal, 204) catch |failure| {
+                std.log.warn("one-off signal {s} failed with {t}", .{ &id, failure });
+            };
+            return code;
+        }
         const route = try std.fmt.bufPrint(&buf, "/containers/{s}?force=1", .{&id});
         _ = response.request(path, "DELETE", route, 204) catch |failure| {
             std.log.warn("one-off cleanup {s} failed with {t}", .{ &id, failure });
         };
-        const code = interrupted.load(.acquire);
         if (code != 0) return code;
         return err;
     };
@@ -527,16 +598,28 @@ fn attached(
     if (response.len != 0) return error.EarlyOutput;
     const wait = try arena.create(client.Response);
     wait.* = .{};
-    const waiter = try wait.post(path, id, "/wait?condition=removed", "", 200);
+    // Engine API v1.52 ContainerWait. Register before start so even a
+    // short-lived retained process reports its actual exit code.
+    const condition = if (options.remove) "/wait?condition=removed" else "/wait?condition=next-exit";
+    const waiter = try wait.post(path, id, condition, "", 200);
     defer _ = c.close(waiter);
     if (interrupted.load(.acquire) != 0) return error.Cancelled;
     const start = try response.post(path, id, "/start", "", 204);
     _ = c.close(start);
+    options.started.* = true;
     if (term) |terminal| terminal.resize(response) catch |err| {
         if (err != error.RequestRejected) return err;
     };
     var decoder: Decoder = .{ .raw = options.tty };
-    try duplexPoll(fd, &decoder, term, options.stdin, response, "", cancel);
+    var job = RunHooks{ .phase = options.hooks, .id = id, .cancel = cancel };
+    {
+        const thread = if (options.hooks != null) try std.Thread.spawn(.{}, RunHooks.worker, .{&job}) else null;
+        defer if (thread) |worker| worker.join();
+        errdefer if (thread != null) {
+            _ = c.write(wake_fd.load(.acquire), "x", 1);
+        };
+        try duplexPoll(fd, &decoder, term, options.stdin, response, "", cancel);
+    }
     try wait.finish(waiter);
     const result = try std.json.parseFromSliceLeaky(
         struct { StatusCode: u8 },
@@ -544,6 +627,9 @@ fn attached(
         wait.data[0..wait.len],
         .{},
     );
+    if (result.StatusCode == 0) {
+        if (job.failure) |err| return err;
+    }
     return result.StatusCode;
 }
 

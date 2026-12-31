@@ -282,6 +282,8 @@ const Transfer = struct {
         const path = std.mem.sliceTo(req.path, '?');
         const result = if (std.mem.eql(u8, path, "/images/create"))
             server.pullImage(self.fd, req, &self.registry, &self.cancelled)
+        else if (@import("../images/push.zig").matches(req))
+            @import("../images/push.zig").handle(server.image_store.?, self.fd, req, &self.cancelled)
         else
             @import("../images/archive.zig").handle(server.image_store.?, self.fd, req, &server.import_cache);
         result catch |err| {
@@ -367,7 +369,7 @@ const Client = struct {
                 const pull = std.mem.eql(u8, req.method, "POST") and
                     std.mem.eql(u8, path, "/images/create");
                 const save = get and std.mem.eql(u8, path, "/images/get");
-                if (pull or req.upload) {
+                if (pull or req.upload or @import("../images/push.zig").matches(req)) {
                     const slot = host.availableTransfer(pull);
                     if (slot == null or host.firstQueued() != null) {
                         self.queued_pull = pull;
