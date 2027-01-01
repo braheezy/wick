@@ -1,7 +1,7 @@
 // Docker Engine v1.52 ImageLoad/ImageGetAll, Moby v28.5.1
 // image/tarexport/{load,save}.go manifest.json. OCI Image Spec v1.1.1
 // config.md and layer.md. BuildKit v0.26.2
-// exporter/oci/export.go Docker variant. One ARM64 image with up to 32 tags.
+// exporter/oci/export.go Docker variant. ARM64 images with up to 32 total tags.
 const std = @import("std");
 const c = @import("c");
 const pages = @import("pages.zig");
@@ -11,6 +11,8 @@ const launch = @import("../container/launch.zig");
 const catalog = @import("catalog.zig");
 const Str = []const u8;
 const Allocator = std.mem.Allocator;
+pub const tags_max = 32;
+const files_max = 255;
 const Record = struct { Config: Str, RepoTags: []const Str, Layers: []const Str };
 // Only Docker save still uses a fixed output buffer.
 const payload_max = 128 * 1024 * 1024;
@@ -54,7 +56,7 @@ pub fn indexTar(arena: Allocator, bytes: Str) !Files {
         .link_name_buffer = &link,
     });
     var files: Files = .empty;
-    for (0..256) |_| {
+    for (0..files_max + 1) |_| {
         const entry = try it.next() orelse {
             if (!std.mem.allEqual(u8, reader.buffered(), 0)) return error.InvalidArchive;
             return files;
@@ -151,19 +153,37 @@ fn loadCached(store: Store, arena: Allocator, bytes: Str, cache: *DiffCache) ![]
     const records = try std.json.parseFromSliceLeaky([]const Record, arena, manifest_bytes, .{
         .ignore_unknown_fields = true,
     });
-    if (records.len != 1) return error.ExpectedSingleImage;
-    const record = records[0];
-    if (record.RepoTags.len == 0 or record.RepoTags.len > 32) return error.InvalidTagCount;
-    const refs = try arena.alloc(image.Ref, record.RepoTags.len);
-    for (record.RepoTags, 0..) |label, i| {
-        const ref = try image.Ref.parseName(label);
-        if (ref.pinned()) return error.InvalidReference;
-        for (refs[0..i]) |prior| {
-            if (std.mem.eql(u8, prior.name, ref.name) and
-                std.mem.eql(u8, prior.tag, ref.tag)) return error.DuplicateTag;
+    if (records.len == 0 or records.len > tags_max) return error.InvalidTagCount;
+    var bindings: std.ArrayList(Store.Binding) = .empty;
+    var names: std.ArrayList(Str) = .empty;
+    for (records) |record| {
+        if (record.RepoTags.len == 0 or record.RepoTags.len > tags_max - bindings.items.len)
+            return error.InvalidTagCount;
+        const digest = try importRecord(store, arena, files, record, cache, records.len == 1);
+        for (record.RepoTags) |label| {
+            const ref = try image.Ref.parseName(label);
+            if (ref.pinned()) return error.InvalidReference;
+            for (bindings.items) |prior| {
+                if (std.mem.eql(u8, prior.ref.name, ref.name) and
+                    std.mem.eql(u8, prior.ref.tag, ref.tag)) return error.DuplicateTag;
+            }
+            try bindings.append(arena, .{ .ref = ref, .digest = digest });
+            try names.append(arena, label);
         }
-        refs[i] = ref;
     }
+    // All records and layers must pass verification before changing any tag.
+    try store.bindTags(arena, bindings.items);
+    return names.items;
+}
+
+fn importRecord(
+    store: Store,
+    arena: Allocator,
+    files: Files,
+    record: Record,
+    cache: *DiffCache,
+    single: bool,
+) !image.Digest {
     const config = try lookup(files, record.Config, image.metadata_max);
     const config_key = try blobKey(record.Config, config);
     const cfg = try std.json.parseFromSliceLeaky(image.Config, arena, config, .{
@@ -197,44 +217,107 @@ fn loadCached(store: Store, arena: Allocator, bytes: Str, cache: *DiffCache) ![]
         .layers = layers,
     };
     try store.putVerified(config_key, config);
-    const manifest = try originalManifest(files, arena, m) orelse
+    const original = if (single) try originalManifest(files, arena, m) else null;
+    const manifest = original orelse
         try std.json.Stringify.valueAlloc(arena, m, .{ .emit_null_optional_fields = false });
     const digest = image.hash(manifest);
     try store.putVerified(digest, manifest);
-    try store.bindTags(arena, refs, digest);
-    return record.RepoTags;
+    return digest;
 }
 
-pub fn save(store: Store, arena: Allocator, name: Str, out: *std.Io.Writer) !void {
-    const digest = try store.resolve(name);
-    const m = try catalog.manifest(store, arena, digest);
-    const config = try catalog.metadata(store, arena, try image.key(m.config.digest));
-    var tar = std.tar.Writer{ .underlying_writer = out };
-    const path = try std.fmt.allocPrint(arena, blob_prefix ++ "{s}", .{m.config.digest[7..]});
-    try tar.writeFileBytes(path, config, .{});
-    const layers = try arena.alloc(Str, m.layers.len);
-    for (m.layers, 0..) |layer, i| {
-        const key = try image.key(layer.digest);
-        layers[i] = try std.fmt.allocPrint(arena, blob_prefix ++ "{s}", .{&key});
-        for (layers[0..i]) |prev| {
-            if (std.mem.eql(u8, prev, layers[i])) break;
-        } else {
-            var map = try store.mapLayer(layer);
-            defer map.destroy(store.io);
-            try tar.writeFileBytes(layers[i], map.memory, .{});
-        }
-    }
-    var label: [210]u8 = undefined;
-    const ref = try image.Ref.parseName(name);
+fn selectTag(
+    arena: Allocator,
+    selected: *std.ArrayList(Store.Binding),
+    ref: image.Ref,
+    digest: image.Digest,
+) !void {
     if (ref.pinned()) return error.ExpectedSingleTag;
-    const record = Record{
-        .Config = path,
-        .Layers = layers,
-        .RepoTags = &.{try ref.label(&label)},
-    };
-    const manifest = try std.json.Stringify.valueAlloc(arena, &[_]Record{record}, .{});
+    for (selected.items) |prior| {
+        if (std.mem.eql(u8, prior.ref.name, ref.name) and
+            std.mem.eql(u8, prior.ref.tag, ref.tag)) return;
+    }
+    if (selected.items.len == tags_max) return error.InvalidTagCount;
+    try selected.append(arena, .{ .ref = ref, .digest = digest });
+}
+
+fn selectTags(store: Store, arena: Allocator, names: []const Str) ![]Store.Binding {
+    if (names.len == 0 or names.len > tags_max) return error.InvalidTagCount;
+    var selected: std.ArrayList(Store.Binding) = .empty;
+    var entries: ?[]catalog.Entry = null;
+    for (names) |name| {
+        const ref = try image.Ref.parseName(name);
+        if (std.mem.indexOfScalar(u8, name, ':') != null) {
+            try selectTag(arena, &selected, ref, try store.resolve(name));
+            continue;
+        }
+        if (entries == null) entries = try catalog.entries(store, arena);
+        var matched = false;
+        for (entries.?) |entry| {
+            const candidate = try image.Ref.parseName(entry.label);
+            if (candidate.pinned() or !std.mem.eql(u8, candidate.name, ref.name)) continue;
+            try selectTag(arena, &selected, candidate, entry.digest);
+            matched = true;
+        }
+        if (!matched) return error.FileNotFound;
+    }
+    return selected.items;
+}
+
+pub fn save(store: Store, arena: Allocator, names: []const Str, out: *std.Io.Writer) !void {
+    const selected = try selectTags(store, arena, names);
+    var tar = std.tar.Writer{ .underlying_writer = out };
+    var written: std.StringHashMapUnmanaged(void) = .empty;
+    var records: std.ArrayList(Record) = .empty;
+    var grouped: std.AutoHashMapUnmanaged(image.Digest, void) = .empty;
+    for (selected) |binding| {
+        const group = try grouped.getOrPut(arena, binding.digest);
+        if (group.found_existing) continue;
+        var tags: std.ArrayList(Str) = .empty;
+        for (selected) |candidate| {
+            if (!std.mem.eql(u8, &candidate.digest, &binding.digest)) continue;
+            var label: [210]u8 = undefined;
+            try tags.append(arena, try arena.dupe(u8, try candidate.ref.label(&label)));
+        }
+        try records.append(arena, try saveRecord(store, arena, binding.digest, tags.items, &tar, &written));
+    }
+    const manifest = try std.json.Stringify.valueAlloc(arena, records.items, .{});
     try tar.writeFileBytes("manifest.json", manifest, .{});
     try tar.finishPedantically();
+}
+
+fn newBlob(arena: Allocator, written: *std.StringHashMapUnmanaged(void), path: Str) !bool {
+    if (written.contains(path)) return false;
+    // Reserve one tar entry for manifest.json so the loader accepts the result.
+    if (written.count() >= files_max - 1) return error.TooManyFiles;
+    try written.put(arena, path, {});
+    return true;
+}
+
+fn saveRecord(
+    store: Store,
+    arena: Allocator,
+    digest: image.Digest,
+    tags: []const Str,
+    tar: *std.tar.Writer,
+    written: *std.StringHashMapUnmanaged(void),
+) !Record {
+    const m = try catalog.manifest(store, arena, digest);
+    const path = try std.fmt.allocPrint(arena, blob_prefix ++ "{s}", .{m.config.digest[7..]});
+    if (try newBlob(arena, written, path)) {
+        const config = try catalog.metadata(store, arena, try image.key(m.config.digest));
+        try tar.writeFileBytes(path, config, .{});
+    }
+    const layers = try arena.alloc(Str, m.layers.len);
+    for (m.layers, layers) |layer, *layer_path| {
+        const key = try image.key(layer.digest);
+        layer_path.* = try std.fmt.allocPrint(arena, blob_prefix ++ "{s}", .{&key});
+        if (try newBlob(arena, written, layer_path.*)) {
+            var map = try store.mapLayer(layer);
+            defer map.destroy(store.io);
+            try tar.writeFileBytes(layer_path.*, map.memory, .{});
+        }
+    }
+    return .{ .Config = path, .Layers = layers, .RepoTags = tags };
 }
 
 // RFC 9112 §§6–7. A single absolute deadline covers all socket progress.
@@ -363,6 +446,22 @@ fn importTar(store: Store, arena: Allocator, stream: *Transfer, length: ?usize, 
     return result;
 }
 
+fn saveNames(arena: Allocator, path: Str) ![]const Str {
+    const prefix = "/images/get?";
+    if (!std.mem.startsWith(u8, path, prefix)) return error.InvalidReference;
+    var params = std.mem.splitScalar(u8, path[prefix.len..], '&');
+    var names: std.ArrayList(Str) = .empty;
+    while (params.next()) |param| {
+        const encoded = std.mem.cutPrefix(u8, param, "names=") orelse
+            return error.InvalidReference;
+        if (names.items.len == tags_max) return error.InvalidTagCount;
+        var decoded: [512]u8 = undefined;
+        const name = try @import("../pull.zig").decode(encoded, &decoded);
+        try names.append(arena, try arena.dupe(u8, name));
+    }
+    return names.items;
+}
+
 pub fn handle(store: Store, fd: i32, req: Server.Request, cache: *DiffCache) !void {
     const scratch = try store.allocator.alloc(u8, 8 * 1024 * 1024);
     defer store.allocator.free(scratch);
@@ -385,12 +484,9 @@ pub fn handle(store: Store, fd: i32, req: Server.Request, cache: *DiffCache) !vo
     // One virtual allocation per active transfer. Only written pages are touched.
     const bytes = try pages.allocPages(max_bytes);
     defer pages.freePages(bytes);
-    const prefix = "/images/get?names=";
-    if (!std.mem.startsWith(u8, req.path, prefix)) return error.InvalidReference;
-    var decoded: [512]u8 = undefined;
-    const name = try @import("../pull.zig").decode(req.path[prefix.len..], &decoded);
+    const names = try saveNames(arena, req.path);
     var out = std.Io.Writer.fixed(bytes);
-    try save(store, arena, name, &out);
+    try save(store, arena, names, &out);
     const response = "HTTP/1.1 200 OK\r\nContent-Type: application/x-tar\r\n" ++
         "Content-Length: {d}\r\nConnection: close\r\n\r\n";
     const header = try std.fmt.allocPrint(arena, response, .{out.buffered().len});

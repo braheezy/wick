@@ -51,7 +51,7 @@ native Wick have verified the intended behavior.
 | Container startup and shutdown | [Stop timeout policy](#container-startup-and-shutdown) covers creation, inspection and lifecycle deadlines. Remaining work includes indefinite/extended grace, restart during attachment or exec, and broader start failure recovery. |
 | Health monitoring | [Health configuration](#container-health-monitoring) covers run/create, image inheritance, inspect and bounded probe execution. Remaining work includes Docker-compatible probe result history, output, elapsed timestamps and custom image shells. |
 | Container networking | [Port exposure and automatic publishing](#container-port-exposure-and-publishing) covers declarations, image defaults and dynamic listeners. [DNS configuration](#container-dns-configuration) covers resolver flags and inspection. Remaining work includes private bridge custom DNS forwarding, network connect/disconnect, aliases and address allocation. Verify discovery, isolation and reconnect. |
-| Image transfer and distribution | Implement push, platform-aware pull/save/load/inspect/remove, multi-image archives, import and commit. Verify tags, digests, platform mismatch and round trips. |
+| Image transfer and distribution | Multi-image save/load and repository-wide tag selection are implemented. Remaining work includes broader platform-aware save/load/inspect/remove and image import. Verify tags, digests, platform mismatch and round trips. |
 | Resource configuration | Extend CPU, memory, PID and I/O budgets and container update. Verify effective guest limits and inspection before and after update. |
 | Process and mount configuration | Cover supplementary groups, init, shared memory, tmpfs options, ulimits, security and namespace options within the managed isolation policy. Verify effective process and filesystem behavior. |
 | Container inspection and observability | Extend logs configuration, streaming stats, list and inspect rendering, event coverage and template parity. Verify output in scripts and live streams. |
@@ -213,6 +213,32 @@ python3 -B src/wick/harness/docker_dns_options_test.py zig-out/bin/wick
 
 An optional second argument supplies a Docker archive tagged
 `python:3-alpine` instead of pulling from Docker Hub.
+
+### Multi-image archives
+
+Docker CLI 29.10.2 `cli/command/image/save.go` and Engine API v1.52
+ImageGetAll accept repeated image names. Moby v28.5.1
+`image/tarexport/save.go` selects every tag of a bare repository.
+Wick now supports both forms with native `save` and `image save`.
+Aliases for the same manifest share a record, and config and layer blobs
+are written once across the archive. Both load aliases validate each
+record and its layers before staging the full set of tag replacements.
+The existing bounded archive format and local ARM64 policy apply.
+
+Verified with Docker CLI 29.10.2 and native Wick on a disposable signed
+ReleaseSafe engine using the pinned stream kernel. Both passed repository
+selection, multiple explicit names, repeated aliases, missing names,
+shared layers, malformed-record rollback, repeated load, config ID
+preservation and execution of both reloaded images in ARM64 containers.
+The test uses two local fixture images, two vCPUs and 2 GiB.
+
+```sh
+zig build-exe src/wick/command_test.zig -target aarch64-linux -O ReleaseSmall -femit-bin=/tmp/wick-command
+python3 -B src/wick/harness/image_multi_archive_test.py zig-out/bin/wick /tmp/wick-command
+```
+
+Remaining archive work includes ID-only and untagged images, explicit
+platform selection, multi-platform archives and streaming large exports.
 
 ### Multi-container lifecycle targeting
 

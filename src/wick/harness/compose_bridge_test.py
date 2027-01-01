@@ -63,7 +63,7 @@ def exercise(binary, home, listener):
         image = archive({"manifest.json": b'[{"Layers":["base","update"]}]',
                          "base": archive({"./templates/nested/item": b"old", "other": b"skip"}),
                          "update": archive({path: b"new"}, "w:gz")})
-        return [("get?names=demo%2Ftransform", "200 OK", image)]
+        return [("get?names=demo%2Ftransform%3Alatest", "200 OK", image)]
 
     ok = saved("templates/nested/item")
     assert invoke("create", "--dry-run=false", "-f", "demo/transform", "project", responses=ok) == (

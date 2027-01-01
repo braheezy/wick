@@ -74,8 +74,13 @@ pub fn run(a: A, env: std.process.Environ, path: Str, argv: []const Str, r: *cli
         _ = try o.call("POST", try fmt(a, "/images/{s}/tag?repo={s}&tag={s}", .{ names[0], try u.encode(a, dest.name), dest.tag }), "");
         return;
     }
-    if (u.is(o.cmd, "save", "export")) {
-        const route = if (eq(u8, o.cmd, "save")) try fmt(a, "/images/get?names={s}", .{try u.encode(a, names[0])}) else try fmt(a, "/containers/{s}/export", .{names[0]});
+    if (eq(u8, o.cmd, "save")) {
+        const route = try archive.saveRoute(a, names);
+        return archive.stream(io, path, route, o.file, r);
+    }
+    if (eq(u8, o.cmd, "export")) {
+        if (names.len != 1) return error.InvalidArguments;
+        const route = try fmt(a, "/containers/{s}/export", .{names[0]});
         return archive.stream(io, path, route, o.file, r);
     }
     if (eq(u8, o.cmd, "create")) {

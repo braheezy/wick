@@ -509,30 +509,33 @@ pub const Store = struct {
         try self.publish(name, &("sha256:".* ++ digest));
     }
 
+    pub const Binding = struct { ref: Ref, digest: Digest };
+
     // Stage all names before the first rename. Only one writer holds the
     // store. A failed rename restores already changed names in reverse order.
-    pub fn bindTags(self: Store, arena: Allocator, refs: []const Ref, digest: Digest) !void {
-        if (refs.len == 0 or refs.len > 32) return error.InvalidTagCount;
-        if (refs.len == 1) return self.bind(refs[0], digest);
+    pub fn bindTags(self: Store, arena: Allocator, bindings: []const Binding) !void {
+        if (bindings.len == 0 or bindings.len > 32) return error.InvalidTagCount;
+        if (bindings.len == 1) return self.bind(bindings[0].ref, bindings[0].digest);
         const Change = struct {
             path: Str,
             old: ?Digest,
+            digest: Digest,
             file: Io.File.Atomic = undefined,
         };
-        const changes = try arena.alloc(Change, refs.len);
+        const changes = try arena.alloc(Change, bindings.len);
         var count: usize = 0;
         var added: usize = 0;
-        for (refs) |ref| {
+        for (bindings) |binding| {
             var buf: [224]u8 = undefined;
-            const path = try self.refPath(ref, &buf);
+            const path = try self.refPath(binding.ref, &buf);
             const old = self.readRef(path) catch |err| switch (err) {
                 error.FileNotFound => null,
                 else => return err,
             };
             if (old) |previous| {
-                if (eq(&previous, &digest)) continue;
+                if (eq(&previous, &binding.digest)) continue;
             } else added += 1;
-            changes[count] = .{ .path = try arena.dupe(u8, path), .old = old };
+            changes[count] = .{ .path = try arena.dupe(u8, path), .old = old, .digest = binding.digest };
             count += 1;
         }
         try @import("catalog.zig").checkCapacity(self, added);
@@ -544,7 +547,7 @@ pub const Store = struct {
                 .permissions = .fromMode(0o600),
             });
             staged += 1;
-            try change.file.file.writeStreamingAll(self.io, &("sha256:".* ++ digest));
+            try change.file.file.writeStreamingAll(self.io, &("sha256:".* ++ change.digest));
         }
         var committed: usize = 0;
         errdefer while (committed > 0) {
@@ -939,7 +942,7 @@ test "load verifies a saved archive before replacing an existing tag" {
     var bytes: [16384]u8 = undefined;
     var writer = Io.Writer.fixed(&bytes);
     const archive = @import("archive.zig");
-    try archive.save(from, a, "team/demo:latest", &writer);
+    try archive.save(from, a, &.{"team/demo:latest"}, &writer);
     const data = writer.buffered();
     try t.expectEqualStrings("team/demo:latest", (try archive.load(to, a, data))[0]);
     try to.stage(dst.dir, "team/demo", &.{"true"});
@@ -949,6 +952,56 @@ test "load verifies a saved archive before replacing an existing tag" {
     try t.expectError(error.DigestMismatch, archive.load(to, a, data));
     try t.expectError(error.InvalidArchive, archive.load(to, a, data[0 .. data.len - 1]));
     try t.expectEqual(before, try to.resolve("team/demo"));
+}
+
+test "multi-image save deduplicates blobs and load validates every record before binding" {
+    const t = std.testing;
+    var src = t.tmpDir(.{});
+    defer src.cleanup();
+    var dst = t.tmpDir(.{});
+    defer dst.cleanup();
+    const from = Store{ .io = t.io, .allocator = t.allocator, .dir = src.dir };
+    const to = Store{ .io = t.io, .allocator = t.allocator, .dir = dst.dir };
+    var sample = Sample{};
+    const first = try from.pull(try Ref.parseName("base:latest"), &sample);
+    try from.bind(try Ref.parseName("demo:one"), first);
+    try from.bind(try Ref.parseName("demo:alias"), first);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const archive = @import("archive.zig");
+    const catalog = @import("catalog.zig");
+    const other_config = Sample.config[0 .. Sample.config.len - 1] ++
+        ",\"config\":{\"Cmd\":[\"other\"]}}";
+    try from.put(other_config);
+    var manifest = try catalog.manifest(from, a, first);
+    manifest.config = try archive.descriptor(
+        a,
+        other_config,
+        hash(other_config),
+        manifest.config.mediaType,
+    );
+    const raw = try std.json.Stringify.valueAlloc(a, manifest, .{ .emit_null_optional_fields = false });
+    const second = hash(raw);
+    try from.put(raw);
+    try from.bind(try Ref.parseName("demo:two"), second);
+    var bytes: [16384]u8 = undefined;
+    var writer = Io.Writer.fixed(&bytes);
+    try archive.save(from, a, &.{ "demo", "demo:one" }, &writer);
+    const data = writer.buffered();
+    const files = try archive.indexTar(a, data);
+    try t.expectEqual(@as(usize, 4), files.count());
+    const offset = std.mem.find(u8, data, other_config).?;
+    bytes[offset] ^= 1;
+    try to.bind(try Ref.parseName("demo:alias"), second);
+    try t.expectError(error.DigestMismatch, archive.load(to, a, data));
+    try t.expectEqual(second, try to.resolve("demo:alias"));
+    try t.expectError(error.FileNotFound, to.resolve("demo:one"));
+    bytes[offset] ^= 1;
+    try t.expectEqual(@as(usize, 3), (try archive.load(to, a, data)).len);
+    try t.expectEqual(first, try to.resolve("demo:one"));
+    try t.expectEqual(first, try to.resolve("demo:alias"));
+    try t.expectEqual(second, try to.resolve("demo:two"));
 }
 
 test "Docker Hub canonical names have distinct flat references" {

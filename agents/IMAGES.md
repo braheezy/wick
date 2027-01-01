@@ -305,8 +305,12 @@ entries. Prune before reaching the scan limit. List and inspect size
 describes config and layer bytes. Docker's optional manifest-level usage
 fields are unavailable.
 
-The archive endpoint accepts an uncompressed Docker save tar with one
-manifest.json entry, 1–32 distinct tags and up to 32 raw or gzip layers.
+The archive endpoint accepts an uncompressed Docker save tar with up to 32
+manifest.json records, 32 distinct tags total, 255 tar entries and up to
+32 raw or gzip layers per image. All records must pass validation before
+any tag is published. Multiple names and bare repositories select tags for
+export, grouped by manifest digest. Shared config and layer blobs are
+written once.
 Expanded layers use the same
 [session budget](DETACHED.md#image-base-lifetime) as launch. Wick streams BuildKit exports and
 image loads in 64 KiB chunks. The engine stages uploads in an unlinked
@@ -316,8 +320,9 @@ deadline is 30 seconds. Image save still buffers up to 132 MiB in memory.
 The loader checks hashes and platform, then
 preserves the original manifest when a single indexed manifest agrees
 with every verified descriptor. Plain Docker save input gets a local OCI
-manifest. Config IDs survive a round trip. Wick save exports one tag and
-can change manifest digests and annotations. Layer filesystem semantics
+manifest. Config IDs survive a round trip. Wick save can change manifest
+digests and annotations. Untagged images and ID-only export are outside
+the current archive representation. Layer filesystem semantics
 are checked at launch. Guest hard links require regular-file targets
 already present under the root, with no symlink traversal.
 

@@ -11,7 +11,9 @@ const io = std.Io.Threaded.global_single_threaded.io();
 const dockerfile = "FROM docker/compose-bridge-transformer\nLABEL com.docker.compose.bridge=transformation\nCOPY templates /templates\n";
 
 pub fn create(a: A, engine: *Engine, source: Str, dest: Str, out: *std.Io.Writer) !void {
-    const route = try std.fmt.allocPrint(a, "/images/get?names={s}", .{try @import("../runtime/util.zig").encode(a, source)});
+    const ref = try @import("../images/reference.zig").Ref.parseName(source);
+    var label: [210]u8 = undefined;
+    const route = try @import("../runtime/archive.zig").saveRoute(a, &.{try ref.label(&label)});
     const bytes = try pages.allocPages(archive.max_bytes + 1);
     defer pages.freePages(bytes);
     const files = try collect(a, try download(engine, route, bytes));

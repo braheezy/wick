@@ -55,6 +55,17 @@ pub fn load(io: std.Io, path: Str, source: Str, options: struct { quiet: bool, s
         _ = arena.reset(.retain_capacity);
     }
 }
+pub fn saveRoute(a: A, names: []const Str) !Str {
+    if (names.len == 0 or names.len > 32) return error.InvalidArguments;
+    var out: std.Io.Writer.Allocating = .init(a);
+    try out.writer.writeAll("/images/get?");
+    for (names, 0..) |name, i| {
+        if (i != 0) try out.writer.writeByte('&');
+        try out.writer.print("names={s}", .{try u.encode(a, name)});
+    }
+    return out.written();
+}
+
 pub fn stream(io: std.Io, path: Str, route: Str, output: Str, r: *client.Response) !void {
     r.receive_timeout_s = 300;
     const fd = try r.open(path, "GET", route, "", 200);
