@@ -8,9 +8,10 @@ from unittest.mock import patch
 from handlers import registrations
 from generate import tree
 from diff import changes
-from discover import latest
+from discover import latest, propose
 from engine_snapshot import project
-from refresh import fetch
+from refresh import fetch, url
+from pins import PINS, version
 
 from catalog import classify, fields, inventory
 from report import START, END, cli_scores, field_score, replace_summary, score, summary
@@ -156,6 +157,20 @@ class Reports(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch("refresh.download", return_value="bad"):
             with self.assertRaisesRegex(ValueError, "SHA-256"):
                 fetch("docker", Path(tmp))
+
+    def test_buildx_reference_pin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            with patch("refresh.download", return_value=PINS["buildx"]["darwin_arm64"]) as download:
+                self.assertEqual(fetch("buildx-reference", directory), directory / "buildx-reference")
+                download.assert_called_once_with(url("buildx-reference", version("buildx")),
+                                                 directory / "buildx-reference")
+            with patch("discover.latest", return_value="999.0.0"), \
+                    patch("discover.download", side_effect=["source", "binary"]) as download:
+                self.assertEqual(propose("buildx", directory),
+                                 dict(version="999.0.0", sha256="source", darwin_arm64="binary"))
+                download.assert_called_with(url("buildx-reference", "999.0.0"),
+                                            directory / "buildx-reference")
 
     def test_engine_openapi(self):
         body = {"content": {"application/json": {"schema": {"type": "string"}}}}

@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import tempfile
 
-from refresh import REPOS, download, url
+from refresh import REFERENCES, REPOS, download, url
 from pins import HERE, PINS, version
 
 
@@ -45,8 +45,9 @@ def propose(key, directory):
     if key == "schema" and digest == PINS[key]["sha256"]:
         return None
     pin = dict(version=tag, sha256=digest)
-    if key == "compose":
-        pin["darwin_arm64"] = download(url("reference", tag), directory / "reference")
+    for reference, source in REFERENCES.items():
+        if key == source:
+            pin["darwin_arm64"] = download(url(reference, tag), directory / reference)
     return pin
 
 

@@ -44,10 +44,12 @@ python3 -B src/wick/harness/docker_attach_sig_proxy_test.py zig-out/bin/wick
 python3 -B src/wick/harness/docker_exec_detach_keys_test.py zig-out/bin/wick
 python3 -B src/wick/harness/docker_exec_privileged_test.py zig-out/bin/wick
 
-echo "Comparing configuration with pinned Docker Compose"
+echo "Comparing configuration with pinned Docker Compose and Buildx"
 export WICK_COMPOSE_REFERENCE="$scratch/docker-compose"
-python3 -B src/wick/compat/refresh.py --reference "$WICK_COMPOSE_REFERENCE"
-python3 -B src/wick/compat/verify.py zig-out/bin/wick
+mkdir -p "$scratch/docker-config/cli-plugins"
+python3 -B src/wick/compat/refresh.py --reference "$WICK_COMPOSE_REFERENCE" \
+  --buildx-reference "$scratch/docker-config/cli-plugins/docker-buildx"
+DOCKER_CONFIG="$scratch/docker-config" python3 -B src/wick/compat/verify.py zig-out/bin/wick
 
 echo "Building and checking the documentation site"
 python3 -B site/build.py

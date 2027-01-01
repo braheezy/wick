@@ -15,6 +15,7 @@ from pins import HERE, PINS, version
 
 ROOT = HERE.parents[2]
 REPOS = {"docker": "docker/cli", "compose": "docker/compose", "buildx": "docker/buildx"}
+REFERENCES = {"reference": "compose", "buildx-reference": "buildx"}
 OUTPUTS = {"docker": HERE / "commands.json", "compose": HERE / "compose/commands.json",
            "buildx": HERE / "buildx.json", "engine": HERE / "engine.json",
            "schema": HERE.parent / "compose/compose-spec.json"}
@@ -27,6 +28,8 @@ def url(key, tag):
         return f"https://docs.docker.com/reference/api/engine/version/v{tag}.yaml"
     if key == "reference":
         return f"https://github.com/docker/compose/releases/download/v{tag}/docker-compose-darwin-aarch64"
+    if key == "buildx-reference":
+        return f"https://github.com/docker/buildx/releases/download/v{tag}/buildx-v{tag}.darwin-arm64"
     return f"https://codeload.github.com/{REPOS[key]}/tar.gz/refs/tags/v{tag}"
 
 
@@ -37,8 +40,9 @@ def download(address, path):
 
 
 def fetch(key, directory, cache=None):
-    if key == "reference":
-        tag, digest = version("compose"), PINS["compose"]["darwin_arm64"]
+    if key in REFERENCES:
+        source = REFERENCES[key]
+        tag, digest = version(source), PINS[source]["darwin_arm64"]
     else:
         tag, digest = version(key), PINS[key]["sha256"]
     path = directory / key
@@ -79,12 +83,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache", type=Path)
     parser.add_argument("--reference", type=Path)
+    parser.add_argument("--buildx-reference", type=Path)
     parser.add_argument("--candidate", action="store_true", help="prepare a review-only snapshot PR")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
-        if args.reference:
-            shutil.copyfile(fetch("reference", Path(tmp), args.cache), args.reference)
-            args.reference.chmod(0o755)
+        references = {"reference": args.reference, "buildx-reference": args.buildx_reference}
+        if any(references.values()):
+            for key, destination in references.items():
+                if destination:
+                    shutil.copyfile(fetch(key, Path(tmp), args.cache), destination)
+                    destination.chmod(0o755)
             return
         result = snapshots(Path(tmp), args.cache, args.candidate)
     for key, raw in result.items():

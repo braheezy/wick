@@ -323,8 +323,9 @@ context selection.
 ## Refresh upstream inventories
 
 [The lock file](../src/wick/compat/pins.json) records the reviewed Docker CLI,
-Compose CLI and reference binary, Compose schema commit, Buildx (including
-Bake), and Engine API sources. It also protects generated snapshots from drift.
+Compose CLI and reference binary, Compose schema commit, Buildx source
+and reference binary (including Bake), and Engine API sources. It also
+protects generated snapshots from drift.
 Normal builds and reports read local files. On Apple Silicon macOS, use Python
 3.9+, Go (tested with 1.27.5), Ruby, curl and Task for a full refresh.
 
@@ -902,13 +903,17 @@ hidden commands just as for Docker and Compose. Reproduce via `task compat:updat
 Update [field policy](../src/wick/compat/policy.py) alongside the implementation.
 Add a fixture to [compare.py](../src/wick/compose/compare.py). Run against
 the pinned Docker Compose on PATH or set `WICK_COMPOSE_REFERENCE` to its standalone
-executable. CI verifies the ARM64 release checksum before running it.
+executable. Standalone Compose requires Buildx for the build preview
+comparisons. CI verifies both ARM64 releases and installs Buildx in a
+temporary Docker configuration directory.
 
 ```sh
 zig build wick-client
 export WICK_COMPOSE_REFERENCE="$PWD/zig-out/docker-compose"
-python3 -B src/wick/compat/refresh.py --reference "$WICK_COMPOSE_REFERENCE"
-python3 -B src/wick/compat/verify.py zig-out/bin/wick --record
+mkdir -p zig-out/compat-docker/cli-plugins
+python3 -B src/wick/compat/refresh.py --reference "$WICK_COMPOSE_REFERENCE" \
+  --buildx-reference zig-out/compat-docker/cli-plugins/docker-buildx
+DOCKER_CONFIG="$PWD/zig-out/compat-docker" python3 -B src/wick/compat/verify.py zig-out/bin/wick --record
 python3 -B src/wick/compat/report.py --write
 zig build wick-compat-test
 ```
