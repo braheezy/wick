@@ -155,13 +155,8 @@ const Page = struct {
             try self.option("    --use", "Select this builder for future builds");
             try self.option("    --bootstrap", "Start BuildKit and check the worker");
         }
-        if (path.len > 0 and eq(u8, path[0], "compose")) {
-            if (eq(u8, item.name, "run")) {
-                try self.option("-d, --detach", "Start in the background and print the container ID");
-                try self.option("    --rm", "Remove the container on exit (required for attached runs)");
-            }
-            try self.composeOptions(item);
-        }
+        if (path.len > 0 and eq(u8, path[0], "compose")) try self.composeOptions(item);
+        if (path.len == 1 and eq(u8, path[0], "run")) try createOptions(self.out, .run);
         try self.heading("Global options");
         try self.option("    --color WHEN", "Color terminal output (auto, always, never)");
     }
@@ -290,6 +285,14 @@ const Page = struct {
     }
 
     fn composeOptions(self: Page, item: Row) !void {
+        if (eq(u8, item.name, "run")) {
+            try self.option("-d, --detach", "Start in the background and print the container ID");
+            try self.option("    --rm", "Remove the container on exit (required for attached runs)");
+        }
+        try self.composeCommandOptions(item);
+    }
+
+    fn composeCommandOptions(self: Page, item: Row) !void {
         try self.composeContainerOptions(item.name);
         if (eq(u8, item.name, "cat")) return self.catOptions();
         if (eq(u8, item.name, "exec"))
@@ -498,12 +501,31 @@ fn genericHelp(a: std.mem.Allocator, args: Args) !?Str {
         break :blk @tagName(match.command);
     } else blk: {
         const match = parser.Docker.resolve(.global, rest, null) catch return error.UnknownCommand;
+        const target = @import("../compat/flags.zig").tables[@backingInt(match.command)].target;
+        if (target == .run or target == .create) {
+            var output: std.Io.Writer.Allocating = .init(a);
+            try output.writer.print("Usage:\n  wick {s} [OPTIONS] IMAGE [COMMAND...]\n\nOptions:\n      --help\n", .{@tagName(match.command)});
+            try createOptions(&output.writer, target);
+            return output.written();
+        }
         break :blk @tagName(match.command);
     };
     if (eq(u8, path, "global")) return error.UnknownCommand;
     return try std.fmt.allocPrint(a, "Usage:\n  wick {s}{s} [OPTIONS] [ARG...]\n", .{
         if (compose) @as(Str, "compose ") else "", path,
     });
+}
+
+// Use the parser's generated registrations for all create/run paths.
+fn createOptions(writer: *std.Io.Writer, command: @import("../compat/flags.zig").Command) !void {
+    const schema = @import("../compat/flags.zig");
+    for (schema.tables[@backingInt(command)].flags) |spec| {
+        if (!spec.handled) continue;
+        if (spec.short != 0) try writer.print("  -{c}, ", .{spec.short}) else try writer.writeAll("      ");
+        try writer.print("--{s}", .{@tagName(spec.id)});
+        if (spec.kind != .boolean) try writer.writeAll(" VALUE");
+        try writer.writeByte('\n');
+    }
 }
 
 pub fn show(mode: Color, a: std.mem.Allocator, env: std.process.Environ, args: Args) !?Str {

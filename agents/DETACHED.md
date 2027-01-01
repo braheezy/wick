@@ -654,7 +654,7 @@ Verify create, run and Compose routing and placement with
 `python3 -B src/wick/harness/cgroup_parent_test.py zig-out/bin/wick` and
 repeat with `--live` on a signed runtime.
 
-Container create accepts `--blkio-weight` (unsigned 16-bit value).
+Container create and run accept `--blkio-weight` (unsigned 16-bit value).
 The pinned Linux 7.4 kernel profile lacks BFQ and I/O cost scheduling.
 A nonzero weight produces a create warning and inspect reports zero,
 matching [Moby v25.0.0-rc.2 `daemon/daemon_unix.go`](https://fuchsia.googlesource.com/third_party/github.com/moby/moby/+/refs/tags/v25.0.0-rc.2/daemon/daemon_unix.go) (controller availability

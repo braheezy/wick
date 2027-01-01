@@ -453,9 +453,7 @@ test "Docker container create forwards block IO weight before the image" {
     const expected: Args = &.{ "create", "--blkio-weight", "500", "alpine", "--blkio-weight=guest" };
     try t.expectEqual(expected.len, result.args.len);
     for (expected, result.args) |left, right| try t.expectEqualStrings(left, right);
-    try t.expectError(error.NotYetSupported, parse(arena.allocator(), &.{
-        "container", "run", "--blkio-weight=500", "alpine",
-    }));
+    _ = try parse(arena.allocator(), &.{ "container", "run", "--blkio-weight=500", "alpine" });
     for ([_]Text{ "-1", "65536", "bad" }) |bad| {
         try t.expectError(error.Usage, parse(arena.allocator(), &.{
             "container", "create", "--blkio-weight", bad, "alpine",
@@ -733,9 +731,8 @@ test "Docker run collects only the last host cidfile flag" {
     for (expected, result.args) |left, right| try t.expectEqualStrings(left, right);
     const empty = try parse(arena.allocator(), &.{ "run", "--cidfile=", "alpine" });
     try t.expectEqualStrings("", empty.cidfile);
-    try t.expectError(error.NotYetSupported, parse(arena.allocator(), &.{
-        "create", "--cidfile=other", "alpine",
-    }));
+    const create = try parse(arena.allocator(), &.{ "create", "--cidfile=other", "alpine" });
+    try t.expectEqualStrings("other", create.cidfile);
 }
 
 test "Docker container exec normalizes detach and preserves guest flags" {

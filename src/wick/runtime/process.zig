@@ -34,12 +34,12 @@ exposed: @import("../network/Exposed.zig") = .{},
 labels: std.json.ObjectMap = .empty,
 pid: Str = "",
 privileged: bool = false,
-private_tmp: bool = false,
 resources: @import("../container/mount.zig").HostConfig = .{ .NetworkMode = "default" },
 hostname: Str = "",
 stop_signal: Str = "",
 added: @import("../container/capabilities.zig") = .{},
-drops: std.ArrayList(Str) = .empty,
+drops: @import("../container/capabilities.zig").Drops = .{},
+extra: @import("create_options.zig") = .{},
 
 fn publish(o: *Options, a: A, value: Str) !void {
     var parts = std.mem.splitBackwardsScalar(u8, value, ':');
@@ -56,6 +56,10 @@ fn publish(o: *Options, a: A, value: Str) !void {
 }
 
 fn flag(o: *Options, key: Str, exec: bool) bool {
+    if (!exec and (eq(u8, key, "--init") or eq(u8, key, "--init=false"))) {
+        o.resources.Init = eq(u8, key, "--init");
+        return true;
+    }
     if (eq(u8, key, "--tty")) {
         o.tty = true;
     } else if (eq(u8, key, "--tty=false")) {
@@ -153,16 +157,12 @@ fn createOption(o: *Options, a: A, key: Str, value: Str) !void {
     } else if (eq(u8, key, "--cap-add")) {
         try o.added.add(value);
     } else if (eq(u8, key, "--cap-drop")) {
-        if (!std.ascii.eqlIgnoreCase(value, "ALL")) return error.UnsupportedCapabilityDrop;
-        if (o.drops.items.len == 0) try o.drops.append(a, "ALL");
+        try o.drops.add(value);
     } else if (eq(u8, key, "--stop-signal")) {
         _ = try @import("../transport/protocol.zig").Lifecycle.parseSignal(value);
         o.stop_signal = value;
     } else if (eq(u8, key, "--entrypoint")) {
         o.entry = try a.dupe(Str, &.{value});
-    } else if (eq(u8, key, "--tmpfs")) {
-        if (o.private_tmp or !eq(u8, value, "/tmp")) return error.UnsupportedTmpfs;
-        o.private_tmp = true;
     } else if (eq(u8, key, "--mount")) {
         try o.mounts.append(a, try parseMount(a, value));
     } else if (eq(u8, key, "-v") or eq(u8, key, "--volume")) {
@@ -171,7 +171,9 @@ fn createOption(o: *Options, a: A, key: Str, value: Str) !void {
         try o.publish(a, value);
     } else if (eq(u8, key, "--pid")) {
         o.pid = value;
-    } else if (!eq(u8, key, "--platform") or !eq(u8, value, "linux/arm64")) return error.InvalidRunOption;
+    } else if (eq(u8, key, "--platform")) {
+        if (!eq(u8, value, "linux/arm64")) return error.InvalidRunOption;
+    } else try o.extra.option(a, &o.resources, key, value);
 }
 
 // docker/cli v29.10.2 opts/mount.go, bind and named volume options.
@@ -302,7 +304,7 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
         };
     }
     if (o.name.len != 0) try @import("docker.zig").validateName(o.name);
-    _ = try Limits.parse(o.resources);
+    try o.extra.finish(&o.resources);
     const route = if (o.name.len == 0) "/create" else try fmt(a, "/create?name={s}", .{o.name});
     var selected: CreateStreams = metadata.create_streams orelse .{
         .stdout = !o.detach,
@@ -310,6 +312,31 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
     };
     selected.stdin = selected.stdin or (o.stdin and !o.detach);
     if (!create and !o.detach) try Terminal.validateInput(o.tty, selected.stdin);
+    const caps = @import("../container/capabilities.zig");
+    var adds: [caps.supported_count]Str = @splat("");
+    var drops: caps.Drops.Buffer = @splat("");
+    var host = o.resources;
+    host.NetworkMode = o.network;
+    host.ExtraHosts = metadata.extra_hosts;
+    host.Dns = metadata.dns.nameservers;
+    host.DnsSearch = metadata.dns.search;
+    host.DnsOptions = metadata.dns.options;
+    host.RestartPolicy = metadata.restart_policy.wire();
+    host.CapAdd = o.added.values(&adds);
+    host.CapDrop = o.drops.values(&drops);
+    // Docker CLI v29.10.2 opts/capabilities.go normalizes named capabilities.
+    for (adds[0..host.CapAdd.?.len]) |*name| name.* = try fmt(a, "CAP_{s}", .{name.*});
+    for (drops[0..host.CapDrop.?.len]) |*name| {
+        if (!eq(u8, name.*, "ALL")) name.* = try fmt(a, "CAP_{s}", .{name.*});
+    }
+    host.Annotations = .{ .object = metadata.annotations };
+    host.AutoRemove = o.remove;
+    host.Binds = o.binds.items;
+    host.Mounts = o.mounts.items;
+    host.PortBindings = .{ .object = o.ports };
+    host.PublishAllPorts = metadata.publish_all;
+    host.PidMode = o.pid;
+    host.Privileged = o.privileged;
     const body = try std.json.Stringify.valueAlloc(a, .{
         .NetworkingConfig = try o.networking(a),
         .Image = target,
@@ -330,31 +357,8 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
         .AttachStdout = selected.stdout,
         .AttachStderr = selected.stderr,
         .StdinOnce = o.stdin and selected.stdin,
-        .HostConfig = .{
-            .BlkioWeight = o.resources.BlkioWeight,
-            .CgroupParent = o.resources.CgroupParent,
-            .Memory = o.resources.Memory,
-            .NanoCpus = o.resources.NanoCpus,
-            .PidsLimit = o.resources.PidsLimit,
-            .NetworkMode = o.network,
-            .ExtraHosts = metadata.extra_hosts,
-            .Dns = metadata.dns.nameservers,
-            .DnsSearch = metadata.dns.search,
-            .DnsOptions = metadata.dns.options,
-            .RestartPolicy = metadata.restart_policy.wire(),
-            .CapAdd = o.added,
-            .CapDrop = o.drops.items,
-            .Annotations = std.json.Value{ .object = metadata.annotations },
-            .AutoRemove = o.remove,
-            .Binds = o.binds.items,
-            .Mounts = o.mounts.items,
-            .PortBindings = std.json.Value{ .object = o.ports },
-            .PublishAllPorts = metadata.publish_all,
-            .PidMode = o.pid,
-            .ReadonlyRootfs = o.resources.ReadonlyRootfs,
-            .Tmpfs = if (o.private_tmp) .{ .@"/tmp" = "" } else null,
-            .Privileged = o.privileged,
-        },
+        .Domainname = o.extra.domain,
+        .HostConfig = host,
     }, .{});
     const id = try client.createWithPull(path, .{
         .route = route,

@@ -12,6 +12,59 @@ import threading
 CONTAINER_ID = "a" * 64
 
 
+def create_options(wick, env, requests):
+    """Compare Docker v29.10.2 cli/command/container/opts.go over the same socket."""
+    flags = [
+        "--cpu-period=100000", "--cpu-quota=50000", "-c", "512", "--cpuset-cpus=0",
+        "--memory=32m", "--memory-swap=64m", "--memory-reservation=8m",
+        "--memory-swappiness=0", "--oom-score-adj=123", "--shm-size=16m",
+        "--group-add=100", "--group-add", "staff", "--init", "--domainname=example.org",
+        "--cgroupns=private", "--userns=host", "--ipc=private",
+        "--security-opt=no-new-privileges", "--device=/dev/null:/dev/null:rwm",
+        "--device-cgroup-rule=c 1:3 rwm", "--sysctl=net.ipv4.ip_unprivileged_port_start=80",
+        "--log-driver=json-file", "--log-opt=max-size=8m", "--log-opt=max-file=2",
+        "--storage-opt=size=16m", "--ulimit=nofile=512", "--ulimit=nofile=1024:2048",
+        "--tmpfs=/tmp:size=4m,mode=1777", "--tmpfs=/cache:size=2m",
+        "--link=db:database", "--cap-add=SYS_NICE", "--cap-drop=NET_RAW", "--blkio-weight=200",
+    ]
+    fields = """CpuPeriod CpuQuota CpuShares CpusetCpus Memory MemorySwap MemoryReservation
+        MemorySwappiness OomScoreAdj ShmSize GroupAdd Init CgroupnsMode UsernsMode IpcMode
+        SecurityOpt Devices DeviceCgroupRules Sysctls LogConfig StorageOpt Ulimits
+        Tmpfs Links CapAdd CapDrop BlkioWeight""".split()
+
+    def capture(client, command, options):
+        before = len(requests)
+        result = subprocess.run([client, *command, "--pull=never", *options, "alpine",
+                                 "echo", "--init=false"], env=env, capture_output=True,
+                                text=True, timeout=15)
+        assert result.returncode == 0 and len(requests) == before + 1, result
+        assert requests[-1]["Cmd"] == ["echo", "--init=false"]
+        return requests[-1]
+
+    for command in (("create",), ("container", "create"), ("run", "-d"), ("container", "run", "-d")):
+        topic = [arg for arg in command if arg != "-d"]
+        help_text = subprocess.check_output([wick, *topic, "--help"], env=env, text=True)
+        assert "-c, --cpu-shares" in help_text and "--umask" in help_text, help_text
+        assert "--uts " not in help_text
+        reference = capture("docker", command, flags)
+        actual = capture(wick, command, flags)
+        assert actual["Domainname"] == reference["Domainname"] == "example.org"
+        for key in fields:
+            left, right = reference["HostConfig"][key], actual["HostConfig"][key]
+            assert left == right, (command, key, left, right)
+        host = capture(wick, command, ["--init=false", "--umask=0027", "--memory-swap=-1"])["HostConfig"]
+        assert host["Init"] is False and host["Umask"] == 0o27 and host["MemorySwap"] == -1
+        for invalid in (["--cpus=0.5", "--cpu-period=100000"], ["--umask=888"],
+                        ["--device=/dev/mem"], ["--security-opt=seccomp=unconfined"],
+                        ["--tmpfs=/proc"], ["--tmpfs=/tmp:size=1g"], ["--ipc=host"], ["--shm-size=1g"], ["--sysctl=kernel.hostname=bad"],
+                        ["--storage-opt=size=1g"], ["--memory=32m", "--memory-swap=8m"],
+                        ["--ulimit=nofile=80:40"], ["--init", "--pids-limit=1"]):
+            before = len(requests)
+            result = subprocess.run([wick, *command, *invalid, "alpine"], env=env,
+                                    capture_output=True, timeout=15)
+            assert result.returncode != 0 and len(requests) == before, invalid
+
+
 def socket_fixture(wick, home):
     requests = []
 
@@ -53,6 +106,7 @@ def socket_fixture(wick, home):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
+            create_options(wick, env, requests)
             for client in (wick, "docker"):
                 for command in (("container", "create"), ("create",),
                                 ("container", "run", "-d"), ("run", "-d")):
@@ -86,7 +140,7 @@ def socket_fixture(wick, home):
         finally:
             server.shutdown()
             thread.join()
-    print("Verified native and pinned Docker create/run cgroup-parent wire parity")
+    print("Verified Docker create/run resources, isolation, logging and cgroup parent requests")
 
 
 def live_engine(wick, home):

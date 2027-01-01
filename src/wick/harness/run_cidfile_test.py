@@ -1,4 +1,4 @@
-"""Verify run --cidfile through the native CLI and a disposable engine socket."""
+"""Verify create/run --cidfile through the native CLI and a disposable engine socket."""
 import json
 from pathlib import Path
 import select
@@ -60,7 +60,7 @@ def exercise(wick, home, listener):
                 config = json.loads(body)
                 assert config["Cmd"] == ["echo", "--cidfile=guest"]
                 assert b"container.cid" not in body and b"ContainerIDFile" not in body
-                if not reject:
+                if not reject and "create" not in args:
                     prefix = b"/containers/" + CONTAINER_ID
                     if not detached:
                         assert select.select([listener], [], [], 5)[0]
@@ -91,6 +91,9 @@ def exercise(wick, home, listener):
                     child.wait()
 
     guest = ("alpine", "echo", "--cidfile=guest")
+    for topic in (("create",), ("container", "create")):
+        run_case((*topic, "--cidfile=container.cid", *guest), detached=True)
+        run_case((*topic, "--pull=never", "--cidfile=container.cid", *guest), reject=True)
     run_case(("container", "run", "-d", "--cidfile=old.cid", "--cidfile", "container.cid", *guest),
              detached=True)
     run_case(("run", "--rm", "--cidfile=container.cid", *guest), exit_code=7)

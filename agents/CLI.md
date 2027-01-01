@@ -557,9 +557,46 @@ Run `python3 -B src/wick/harness/run_pull_policy_test.py zig-out/bin/wick`
 with a signed runtime. The fixture temporarily retags Alpine as BusyBox in a
 disposable home to verify cache reuse and forced refresh.
 
+## Shared Docker create and run options
+
+`wick create`, `wick run` and both `wick container` forms use the same
+Engine API v1.52 container configuration. The client takes options before
+the image. Use `--help` on any of these commands for the registered flags.
+The reference is Docker CLI v29.10.2, `cli/command/container/opts.go` and
+`opts/opts.go`. Wick applies its guest limits before sending resource requests.
+
+- CPU bandwidth uses either `--cpus` or `--cpu-period` and `--cpu-quota`.
+  `--cpu-shares` also accepts `-c`. The single-vCPU guest permits CPU 0
+  in `--cpuset-cpus`. Real-time scheduling and NUMA placement remain unavailable.
+- `--memory-reservation`, `--memory-swap`, `--memory-swappiness` and
+  `--oom-score-adj` use the shared container limits. The guest has no swap.
+  Swappiness accepts 0 or the default -1. A positive combined limit requires
+  `--memory` and must be at least as large. The OOM killer stays enabled.
+- `--init` and repeatable `--group-add` require a private managed container.
+  `--ulimit NAME=SOFT[:HARD]` replaces a previous value for the same name.
+  `--umask` takes octal permission bits and uses Wick's HostConfig extension.
+- Use `--ipc=private`, `--userns=host` (guest), or `--cgroupns=private|host`.
+  `--security-opt` accepts no-new-privileges. Named `--cap-drop` values
+  and ALL use the same capability policy as Compose.
+- `--device` and `--device-cgroup-rule` only describe existing guest nodes
+  with rwm access at the same path under /dev (null, zero, random, urandom,
+  tty). Host devices are never passed through.
+- `--domainname` sets the DNS domain. Use `--link NAME:ALIAS` on private
+  networks. `--sysctl` accepts reviewed network settings in a private namespace.
+- `--shm-size` and `--storage-opt size=SIZE` allow up to 64 MiB each.
+  Repeated `--tmpfs PATH[:OPTIONS]` mounts share a 16 MiB budget.
+- `--log-driver` supports json-file, local and none. Use repeated
+  `--log-opt KEY=VALUE` for bounded retention settings. Wick keeps logs in
+  a session ring. Block I/O weight is accepted with a warning and discarded.
+
+The offline comparison in `src/wick/harness/cgroup_parent_test.py` checks
+create requests against Docker CLI 29.10.2 across all four command paths.
+The remaining CLI gaps include Compose-specific mount inheritance, custom
+MAC and link-local addressing, API socket delegation, and host UTS sharing.
+
 ## Run container ID files
 
-`wick run` and `wick container run` accept `--cidfile PATH`. The client
+Both create and run, including their container aliases, accept `--cidfile PATH`. The client
 reserves the file exclusively before container creation, writes the full
 container ID without a newline before attachment or start, and removes an
 unwritten file if creation fails. The file persists after start failure,
@@ -567,7 +604,7 @@ container exit and automatic container removal. An empty path disables the
 file, and the last flag wins. Existing files and symlinks are rejected.
 
 Run `python3 -B src/wick/harness/run_cidfile_test.py zig-out/bin/wick`
-to check both foreground launch paths and detached runs through a disposable
+to check create, both foreground launch paths and detached runs through a disposable
 Unix-socket fixture.
 
 ## Docker environment files
