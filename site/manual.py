@@ -47,23 +47,56 @@ ENGINE = {
 # Shared commands point to upstream semantics; the options table reflects the
 # current Wick parser and pinned Compose inventory. Usage follows Wick help.
 COMPOSE = {
+    "alpha generate": ("Generate a Compose file from selected containers", "[OPTIONS] CONTAINER..."),
+    "alpha viz": ("Render a Graphviz dependency graph", "[OPTIONS] [SERVICE...]"),
+    "alpha": ("Experimental commands", "COMMAND [OPTIONS]"),
+    "attach": ("Attach to a running service replica", "[OPTIONS] SERVICE"),
+    "bridge convert": ("Transform a Compose project in an isolated container", "[OPTIONS]"),
+    "bridge transformations create": ("Create a transformation from image templates", "[-f IMAGE] PATH"),
+    "bridge transformations list": ("List transformation images", "[--format table|json] [-q]"),
+    "bridge transformations": ("Manage transformation images", "COMMAND [OPTIONS]"),
+    "bridge": ("Compose model transformations", "COMMAND [OPTIONS]"),
     "build": ("Build service images", "[OPTIONS] [SERVICE...]"),
     "cat": ("Display Compose source", "[-p | --no-page] [FILE]"),
+    "commit": ("Save a service container as a local image", "[OPTIONS] SERVICE [REPOSITORY[:TAG]]"),
     "config": ("Validate or render a project", "[OPTIONS]"),
+    "cp": ("Copy files between a service and the host", "[OPTIONS] SERVICE:PATH LOCAL | LOCAL SERVICE:PATH"),
+    "create": ("Create service containers without starting them", "[OPTIONS] [SERVICE...]"),
+    "docker-cli-plugin-hooks": ("Handle Docker CLI plugin hook notifications", ""),
     "down": ("Stop and remove services", "[OPTIONS] [SERVICE...]"),
+    "events": ("Stream project container events", "[OPTIONS] [SERVICE...]"),
     "exec": ("Run a command in a service", "[OPTIONS] SERVICE COMMAND..."),
+    "export": ("Export a service container filesystem as tar", "[OPTIONS] SERVICE"),
+    "images": ("List images used by service containers", "[OPTIONS] [SERVICE...]"),
+    "kill": ("Send a signal to running services", "[OPTIONS] [SERVICE...]"),
     "logs": ("Read service output", "[OPTIONS] [SERVICE...]"),
+    "ls": ("List Compose projects", "[OPTIONS]"),
+    "pause": ("Pause running services", "[OPTIONS] [SERVICE...]"),
     "plan": ("Preview startup", "[OPTIONS] [SERVICE...]"),
+    "port": ("Show published service ports", "[OPTIONS] SERVICE [PRIVATE_PORT]"),
     "ps": ("List service containers", "[OPTIONS] [SERVICE...]"),
+    "publish": ("Publish Compose files as an OCI artifact", "[OPTIONS] REPOSITORY[:TAG]"),
     "pull": ("Pull service images", "[OPTIONS] [SERVICE...]"),
+    "push": ("Push built service images", "[OPTIONS] [SERVICE...]"),
     "restart": ("Restart services", "[OPTIONS] [SERVICE...]"),
+    "rm": ("Remove stopped service containers", "[OPTIONS] [SERVICE...]"),
     "run": ("Run a one-off container", "(--rm | -d [--rm]) [OPTIONS] SERVICE [COMMAND...]"),
+    "scale": ("Set service replica counts", "[OPTIONS] SERVICE=REPLICAS..."),
     "start": ("Start existing containers", "[SERVICE...]"),
+    "stats": ("Show service resource usage", "[OPTIONS] [SERVICE...]"),
     "stop": ("Stop services", "[OPTIONS] [SERVICE...]"),
+    "top": ("Display running service processes", "[OPTIONS] [SERVICE...]"),
+    "unpause": ("Resume paused services", "[OPTIONS] [SERVICE...]"),
     "up": ("Create and start services", "[OPTIONS] [SERVICE...]"),
     "version": ("Show the Compose version", "[OPTIONS]"),
+    "volumes": ("List project volumes", "[OPTIONS] [SERVICE...]"),
+    "wait": ("Wait for service containers to exit", "[OPTIONS] [SERVICE...]"),
     "watch": ("Watch files and update services", "[OPTIONS] [SERVICE...]"),
 }
+
+
+def compose_slug(command):
+    return "cli-compose" if command == "global" else "cli-compose-" + command.replace(" ", "-")
 
 
 def pages(data):
@@ -84,9 +117,9 @@ def pages(data):
             raise ValueError(f"Add usage for new Compose command: {command}")
         description, arguments = COMPOSE[command]
         title = "wick compose " + command
-        upstream = CLI + command + "/" if command in commands else ""
-        topics["cli-compose-" + command] = Topic(title, "Compose", command, description,
-                                                  title + " " + arguments, upstream, command)
+        upstream = CLI + command.replace(" ", "/") + "/" if command in commands else ""
+        topics[compose_slug(command)] = Topic(title, "Compose", command, description,
+                                                  (title + " " + arguments).strip(), upstream, command)
     topics.update({
         "cli-run": Topic("wick run", "Other commands", "run", "Runtime secrets",
                          "wick run [OPTIONS] IMAGE [COMMAND...]",

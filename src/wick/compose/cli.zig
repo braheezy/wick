@@ -1060,7 +1060,8 @@ fn renderConfig(
     result: *std.json.Value,
     out: *std.Io.Writer,
 ) !void {
-    if (options.config_quiet) return;
+    // Compose v5.8.1 cmd/compose/config.go prints selectors in quiet mode.
+    if (options.config_quiet and options.output == .environment) return;
     const selection = &options.selection;
     switch (options.output) {
         .profiles => for (selection.declared.keys()) |key| try out.print("{s}\n", .{key}),

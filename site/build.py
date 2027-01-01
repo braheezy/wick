@@ -147,7 +147,7 @@ def compose_flags(rows, extra):
         lines = "".join(f'<div><dt>{code("--" + f)}</dt><dd>{flags[f]}</dd></div>'
                         for f in items)
         opened = " open" if key == "up" else ""
-        slug = "cli-compose" + ("-" + key if key != "global" else "")
+        slug = manual.compose_slug(key)
         yield (f'<details{opened}><summary>{code(name)}</summary><p>{count}</p>'
                f'<dl>{lines}</dl><a class="command-page" href="{slug}.html">Command reference</a></details>')
 

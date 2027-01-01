@@ -278,9 +278,11 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as directory, socket.socket
     invalid = subprocess.run([wick, "compose", "run", "--rm", "--quiet=invalid", "app"],
                              cwd=root, env=env, capture_output=True, timeout=5)
     assert invalid.returncode == 1 and not invalid.stdout
+    # Rejection of interactive TTY flags requires non-terminal stdin.
     for flags in (["-t", "-T"], ["--no-TTY=false", "--tty=false"], ["--tty=invalid"], ["-it"], ["-dit"]):
         invalid = subprocess.run([wick, "compose", "run", "--rm", *flags, "app"],
-                                 cwd=root, env=env, capture_output=True, timeout=5)
+                                 cwd=root, env=env, stdin=subprocess.DEVNULL,
+                                 capture_output=True, timeout=5)
         assert invalid.returncode == 1 and not invalid.stdout, invalid
     assert not select.select([listener], [], [], 0)[0]
     print("Verified Compose run quiet progress, stdin options, output, exit status and cancellation")

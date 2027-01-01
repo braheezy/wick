@@ -76,6 +76,9 @@ with tempfile.TemporaryDirectory() as home:
     assert run(*config, "-q", "--quiet=false") == run(*config)
     assert run(*config, "-q", "--format=json") == ""
     assert run(*config, "-q", "--services") == "app\n"
+    assert run(*config, "--images", "-q") == "nginx:alpine\n"
+    assert run(*config, "-q", "--networks") == "default\n"
+    assert run(*config, "-q", "--environment") == ""
     plan = ("compose", "-f", str(preview), "plan", "--offline")
     assert run(*plan) == "pull app\ncreate app\nstart app\n"
     rich = run("--color=always", *plan)
