@@ -230,7 +230,10 @@ the full question against private links and shared bridge names first.
 Unknown single labels and retired private links stay local. PID 1 relays
 unmatched qualified names through a connected UDP socket, checking
 both the transaction and question before replying. Standalone containers
-use the virtual DNS endpoint 10.73.0.3 directly.
+use the virtual DNS endpoint 10.73.0.3 directly. Container DNS flags can
+override the standalone resolver and configure search domains and options
+on private bridges. See [container DNS configuration](CLI.md#container-dns-configuration)
+for verified behavior and the private bridge upstream restriction.
 
 On the Mac, the NAT thread resolves ordinary UDP A, AAAA, TXT and SRV
 queries via the system DNSServiceQueryRecord API. Wick keeps no separate

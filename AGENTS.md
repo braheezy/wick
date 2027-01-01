@@ -1,6 +1,7 @@
 Read [NOTES.md](agents/NOTES.md) for the architecture and [PLAN.md](agents/PLAN.md) for implementation order and acceptance criteria. See [HISTORY.md](agents/HISTORY.md) for archived experiments and measurements.
 Read [SECURITY.md](agents/SECURITY.md) when changing trust boundaries, resource access, or isolation.
 
+For open-ended Docker CLI compatibility work, start with [the next Docker CLI feature](agents/PLAN.md#choosing-the-next-docker-cli-feature).
 For open-ended Compose compatibility work, start with [the next Compose feature](agents/PLAN.md#choosing-the-next-compose-feature).
 
 Keep agent documentation in `agents/` except for this root `AGENTS.md`.

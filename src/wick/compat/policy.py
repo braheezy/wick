@@ -101,7 +101,7 @@ LIMITS = {
 
 # An endpoint here has a handler, not necessarily all Docker options or responses.
 # Paths point at dispatch or the responsible implementation.
-# SystemEvents streams container events only, including filtered replay.
+# SystemEvents streams container events, including filtered, time-bounded replay.
 HANDLERS = {
     "server.zig": """ContainerCreate ContainerList ContainerStart ContainerDelete
         ContainerWait ContainerAttach ContainerExec ContainerRename ImageCreate
@@ -139,7 +139,7 @@ CREATE = {
     },
     "HostConfig": {
         "partial": """NetworkMode RestartPolicy LogConfig Dns DnsOptions DnsSearch ExtraHosts Links Binds Mounts VolumesFrom CapAdd CapDrop SecurityOpt GroupAdd Sysctls Ulimits Init
-            ReadonlyRootfs AutoRemove PortBindings PidMode Devices DeviceCgroupRules UsernsMode CgroupnsMode ShmSize StorageOpt Tmpfs Memory MemoryReservation CpusetCpus MemorySwap MemorySwappiness OomScoreAdj OomKillDisable CpuShares NanoCpus CpuPeriod CpuQuota PidsLimit Annotations BlkioWeight CgroupParent""",
+            ReadonlyRootfs AutoRemove PortBindings PublishAllPorts PidMode Devices DeviceCgroupRules UsernsMode CgroupnsMode ShmSize StorageOpt Tmpfs Memory MemoryReservation CpusetCpus MemorySwap MemorySwappiness OomScoreAdj OomKillDisable CpuShares NanoCpus CpuPeriod CpuQuota PidsLimit Annotations BlkioWeight CgroupParent""",
         "excluded": """CpuCount CpuPercent IOMaximumBandwidth IOMaximumIOps Runtime
             BlkioWeightDevice BlkioDeviceReadBps BlkioDeviceReadIOps BlkioDeviceWriteBps BlkioDeviceWriteIOps""",
         "unsupported": "Privileged DeviceRequests",

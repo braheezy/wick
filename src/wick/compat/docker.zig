@@ -9,6 +9,11 @@ const hosts = @import("../network/extra_hosts.zig");
 const kv = @import("../runtime/kv_file.zig");
 const RestartPolicy = @import("../container/restart.zig");
 const Annotations = @import("../container/Annotations.zig");
+const HealthOptions = @import("health_options.zig");
+const DNSOptions = @import("dns_options.zig");
+const DNSConfig = @import("../network/dns_config.zig").Config;
+const HealthConfig = @import("../container/health.zig").Config;
+const Exposed = @import("../network/Exposed.zig");
 const Args = []const Text;
 const Invocation = @This();
 
@@ -21,6 +26,11 @@ annotations: std.json.ObjectMap = .empty,
 create_streams: ?CreateStreams = null,
 extra_hosts: []const Str = &.{},
 restart_policy: RestartPolicy = .{},
+stop_timeout_s: ?u8 = null,
+healthcheck: ?HealthConfig = null,
+exposed: Exposed = .{},
+publish_all: bool = false,
+dns: DNSConfig = .{},
 start_attachment: ?StartAttachment = null,
 attachment: ?Attachment = null,
 cidfile: Str = "",
@@ -67,6 +77,11 @@ pub const ProcessMetadata = struct {
     create_streams: ?CreateStreams,
     extra_hosts: []const Str,
     restart_policy: RestartPolicy,
+    stop_timeout_s: ?u8 = null,
+    healthcheck: ?HealthConfig = null,
+    exposed: Exposed = .{},
+    publish_all: bool = false,
+    dns: DNSConfig = .{},
     cidfile: Str,
     quiet_pull: bool = false,
     detach_keys: Str,
@@ -81,6 +96,11 @@ pub fn resolveMetadata(self: Invocation, arena: std.mem.Allocator, env: std.proc
         .create_streams = self.create_streams,
         .extra_hosts = self.extra_hosts,
         .restart_policy = self.restart_policy,
+        .stop_timeout_s = self.stop_timeout_s,
+        .healthcheck = self.healthcheck,
+        .exposed = self.exposed,
+        .publish_all = self.publish_all,
+        .dns = self.dns,
         .cidfile = self.cidfile,
         .quiet_pull = self.quiet_pull,
         .detach_keys = self.detach_keys,
@@ -91,6 +111,15 @@ pub fn resolveMetadata(self: Invocation, arena: std.mem.Allocator, env: std.proc
 pub fn parse(arena: std.mem.Allocator, args: Args) !Invocation {
     return parseReporting(arena, args, null);
 }
+
+const MetadataOptions = struct {
+    environment: kv.Input = .{},
+    labels: kv.Input = .{},
+    health: HealthOptions = .{},
+    dns: DNSOptions = .{},
+    exposed: Exposed = .{},
+    publish_all: bool = false,
+};
 
 pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@import("Diagnostic.zig")) !Invocation {
     const matched = try Scanner.resolve(.global, args, diagnostic);
@@ -107,18 +136,18 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
     var quiet_pull = false;
     var process_keys: Str = "";
     var run_sig_proxy = true;
-    var environment: kv.Input = .{};
-    var labels: kv.Input = .{};
+    var metadata = MetadataOptions{};
     var annotations: std.json.ObjectMap = .empty;
     var create_streams: ?CreateStreams = null;
     var extra_hosts: std.ArrayList(Str) = .empty;
     var restart_text: Str = "no";
+    var stop_timeout_s: ?i64 = null;
     var auto_remove = false;
     var tty = false;
     var detached = false;
     while (try scanner.next()) |token| {
         if (token.id) |id| {
-            if (try collectKeyValue(arena, target, id, token.value, &environment, &labels)) continue;
+            if (try collectMetadata(arena, target, id, token.value, &metadata)) continue;
             if (id == .annotation) {
                 try Annotations.append(arena, &annotations, token.value);
                 continue;
@@ -145,24 +174,22 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
                 cidfile = token.value;
                 continue;
             }
+            if (id == .@"stop-timeout") {
+                stop_timeout_s = try @import("../container/stop_timeout.zig").decimal(token.value);
+                continue;
+            }
             if (id == .restart) {
                 restart_text = token.value;
                 continue;
             }
             if (id == .rm) auto_remove = true;
             if (id == .tty) tty = std.mem.eql(u8, token.value, "true");
-            if (id == .pull and (target == .run or target == .create)) {
-                if (pull_index) |index| {
-                    argv.items[index] = token.value;
-                    continue;
-                }
-                pull_index = argv.items.len + 1;
-            }
-            if (id == .@"blkio-weight") {
-                _ = @import("../container/Limits.zig").blkioWeight(token.value) catch
-                    return error.Usage;
-            }
-            try appendFlag(arena, &argv, id, token.boolean, token.value);
+            try appendFlag(arena, &argv, &pull_index, .{
+                .target = target,
+                .id = id,
+                .boolean = token.boolean,
+                .value = token.value,
+            });
         } else {
             // Never reinterpret a literal after -- as a handler flag.
             if (token.value.len > 1 and token.value[0] == '-') return error.Usage;
@@ -187,12 +214,20 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
         .handler = matched.handler,
         .target = target,
         .args = argv.items,
-        .environment = environment,
-        .labels = labels,
+        .environment = metadata.environment,
+        .labels = metadata.labels,
         .annotations = annotations,
         .create_streams = create_streams,
         .extra_hosts = extra_hosts.items,
         .restart_policy = restart_policy,
+        .stop_timeout_s = if (stop_timeout_s) |seconds|
+            try @import("../container/stop_timeout.zig").validate(seconds)
+        else
+            null,
+        .healthcheck = try metadata.health.config(arena),
+        .exposed = metadata.exposed,
+        .publish_all = metadata.publish_all,
+        .dns = try metadata.dns.config(),
         .cidfile = cidfile,
         .quiet_pull = quiet_pull,
         .run_sig_proxy = run_sig_proxy,
@@ -205,8 +240,25 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
     };
 }
 
-fn appendFlag(arena: std.mem.Allocator, argv: *std.ArrayList(Text), id: schema.Flag, boolean: bool, value: Text) !void {
-    if (boolean and std.mem.eql(u8, value, "false")) {
+fn appendFlag(
+    arena: std.mem.Allocator,
+    argv: *std.ArrayList(Text),
+    pull_index: *?usize,
+    option: struct { target: schema.Command, id: schema.Flag, boolean: bool, value: Text },
+) !void {
+    const id = option.id;
+    const value = option.value;
+    if (id == .pull and (option.target == .run or option.target == .create)) {
+        if (pull_index.*) |index| {
+            argv.items[index] = value;
+            return;
+        }
+        pull_index.* = argv.items.len + 1;
+    }
+    if (id == .@"blkio-weight") {
+        _ = @import("../container/Limits.zig").blkioWeight(value) catch return error.Usage;
+    }
+    if (option.boolean and std.mem.eql(u8, value, "false")) {
         try argv.append(arena, try std.fmt.allocPrintSentinel(
             arena,
             "--{s}=false",
@@ -216,7 +268,7 @@ fn appendFlag(arena: std.mem.Allocator, argv: *std.ArrayList(Text), id: schema.F
         return;
     }
     try argv.append(arena, try std.fmt.allocPrintSentinel(arena, "--{s}", .{@tagName(id)}, 0));
-    if (!boolean) try argv.append(arena, value);
+    if (!option.boolean) try argv.append(arena, value);
 }
 
 fn parseRestartPolicy(text: Str, options: struct { auto_remove: bool, tty: bool }) !RestartPolicy {
@@ -299,14 +351,15 @@ fn startAttachment(arena: std.mem.Allocator, target: schema.Command, args: Args)
     };
 }
 
-fn collectKeyValue(
+fn collectMetadata(
     arena: std.mem.Allocator,
     target: schema.Command,
     id: schema.Flag,
     value: Str,
-    environment: *kv.Input,
-    labels: *kv.Input,
+    options: *MetadataOptions,
 ) !bool {
+    const environment = &options.environment;
+    const labels = &options.labels;
     if (id == .env or id == .@"env-file") {
         if (id == .env) {
             try environment.flags.append(arena, value);
@@ -323,7 +376,16 @@ fn collectKeyValue(
         }
         return true;
     }
-    return false;
+    if (id == .expose) {
+        try options.exposed.addSpec(value);
+        return true;
+    }
+    if (id == .@"publish-all") {
+        options.publish_all = std.mem.eql(u8, value, "true");
+        return true;
+    }
+    if (try options.dns.collect(arena, id, value)) return true;
+    return options.health.collect(id, value);
 }
 
 // Docker CLI v29.10.2 opts/hosts.go ValidateExtraHost: normalize the
@@ -828,4 +890,113 @@ test "all Docker build paths delegate attestation options to the shared builder"
         try t.expectEqualStrings("--provenance", routed.args[2]);
         try t.expectEqualStrings("mode=max", routed.args[3]);
     }
+}
+
+// Docker CLI v29.10.2 opts.go distinguishes an omitted timeout and explicit zero.
+test "run and create retain stop timeout metadata through alias routing" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const omitted = try parse(a, &.{ "run", "--rm", "alpine", "--stop-timeout=guest" });
+    try t.expectEqual(@as(?u8, null), omitted.stop_timeout_s);
+    try t.expectEqualStrings("--stop-timeout=guest", omitted.args[3]);
+    const explicit = try parse(a, &.{ "container", "run", "--stop-timeout=0", "--rm", "alpine" });
+    try t.expectEqual(@as(?u8, 0), explicit.stop_timeout_s);
+    try t.expectEqualStrings("--rm", explicit.args[1]);
+    const created = try parse(a, &.{ "container", "create", "--stop-timeout", "2", "--stop-timeout=30", "alpine" });
+    try t.expectEqual(@as(?u8, 30), created.stop_timeout_s);
+    const last = try parse(a, &.{ "create", "--stop-timeout=31", "--stop-timeout=2", "alpine" });
+    try t.expectEqual(@as(?u8, 2), last.stop_timeout_s);
+    for ([_]Text{ "-1", "31", "1_0", "garbage", "" }) |value| {
+        try t.expectError(error.UnsupportedTimeout, parse(a, &.{ "create", "--stop-timeout", value, "alpine" }));
+    }
+}
+
+// Docker CLI health options use the create metadata path in both aliases.
+test "health flags retain shell command and nanosecond configuration" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const run = try parse(a, &.{
+        "container",                     "run",              "--rm",             "--health-cmd",       "test -f /tmp/ready",
+        "--health-interval=1s500ms",     "--health-timeout", ".5s",              "--health-retries=2", "--health-start-period=2s",
+        "--health-start-interval=100ms", "alpine",           "--no-healthcheck",
+    });
+    const cfg = run.healthcheck.?;
+    try t.expectEqualStrings("CMD-SHELL", cfg.Test.?[0]);
+    try t.expectEqualStrings("test -f /tmp/ready", cfg.Test.?[1]);
+    try t.expectEqual(1500 * std.time.ns_per_ms, cfg.Interval);
+    try t.expectEqual(500 * std.time.ns_per_ms, cfg.Timeout);
+    try t.expectEqual(2 * std.time.ns_per_s, cfg.StartPeriod);
+    try t.expectEqual(100 * std.time.ns_per_ms, cfg.StartInterval);
+    try t.expectEqual(2, cfg.Retries);
+    try t.expectEqualStrings("--no-healthcheck", run.args[3]);
+
+    const disabled = try parse(a, &.{ "container", "create", "--no-healthcheck", "alpine" });
+    try t.expectEqualStrings("NONE", disabled.healthcheck.?.Test.?[0]);
+    const enabled = try parse(a, &.{
+        "create",              "--no-healthcheck=true", "--no-healthcheck=false",
+        "--health-cmd=exit 0", "--health-interval=2s",  "--health-interval=3s",
+        "alpine",
+    });
+    try t.expectEqual(3 * std.time.ns_per_s, enabled.healthcheck.?.Interval);
+    try t.expect((try parse(a, &.{ "run", "--no-healthcheck=false", "alpine" })).healthcheck == null);
+    try t.expectError(error.ConflictingHealthcheck, parse(a, &.{
+        "create", "--no-healthcheck", "--health-cmd=exit 0", "alpine",
+    }));
+    for ([_]Text{ "-1s", "1ns", "25h", "garbage" }) |raw| {
+        try t.expectError(error.InvalidHealthDuration, parse(a, &.{
+            "create", "--health-timeout", raw, "alpine",
+        }));
+    }
+    try t.expectError(error.InvalidHealthNumber, parse(a, &.{
+        "create", "--health-retries=65536", "alpine",
+    }));
+}
+
+test "Docker exposure and publish-all aliases preserve guest arguments" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const result = try parse(a, &.{
+        "container", "run",    "-P",            "--expose=80-82", "--expose", "53/udp",
+        "--rm",      "alpine", "--publish-all",
+    });
+    try t.expect(result.publish_all);
+    try t.expectEqual(4, result.exposed.len);
+    try t.expectEqualStrings("--publish-all", result.args[3]);
+    const create = try parse(a, &.{
+        "container", "create", "-P", "--publish-all=false", "--expose=123/sctp", "alpine",
+    });
+    try t.expect(!create.publish_all);
+    try t.expectEqual(1, create.exposed.len);
+    try t.expectError(error.TooManyExposedPorts, parse(a, &.{ "run", "--expose=1-65535", "alpine" }));
+}
+
+test "Docker DNS flags preserve order and route both option spellings" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const invocation = try parse(a, &.{
+        "container",             "run",          "--rm", "--dns",             " 127.0.0.1 ",  "--dns=192.0.2.1",
+        "--dns-search=lab.test", "--dns-search", ".",    "--dns-opt=ndots:1", "--dns-option", "timeout:2",
+        "alpine",                "--dns=guest",
+    });
+    try t.expectEqual(2, invocation.dns.nameservers.len);
+    try t.expectEqualStrings("127.0.0.1", invocation.dns.nameservers[0]);
+    try t.expectEqualStrings("192.0.2.1", invocation.dns.nameservers[1]);
+    try t.expectEqualStrings(".", invocation.dns.search[1]);
+    try t.expectEqualStrings("ndots:1", invocation.dns.options[0]);
+    try t.expectEqualStrings("timeout:2", invocation.dns.options[1]);
+    try t.expectEqualStrings("--dns=guest", invocation.args[3]);
+    const created = try parse(a, &.{ "container", "create", "--dns-option=rotate", "alpine" });
+    try t.expectEqualStrings("rotate", created.dns.options[0]);
+    try t.expectError(error.InvalidDNSOption, parse(a, &.{
+        "create", "--dns-opt", "rotate\nnameserver 192.0.2.1", "alpine",
+    }));
+    try t.expectError(error.InvalidDNSServer, parse(a, &.{ "create", "--dns=::1", "alpine" }));
 }

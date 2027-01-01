@@ -280,7 +280,7 @@ const Project = struct {
         var private = std.json.Array.init(a);
         for (exposed.slice()) |entry| {
             if (entry.published(bindings)) continue;
-            var buf: [9]u8 = undefined;
+            var buf: [10]u8 = undefined;
             try private.append(.{ .string = try a.dupe(u8, try entry.key(&buf)) });
         }
         if (private.items.len != 0) try service.put(a, "expose", .{ .array = private });

@@ -1,5 +1,6 @@
 // Docker Engine v1.52 ContainerCreate, HostConfig.PortBindings.
 const std = @import("std");
+const Exposed = @import("Exposed.zig");
 const HostConfig = @import("../container/mount.zig").HostConfig;
 pub const Protocol = enum { tcp, udp };
 pub const Defaults = [8]?Address;
@@ -74,6 +75,16 @@ pub const Binding = struct {
         }
         if (self.host == 0) return "";
         return buffer[0..std.fmt.printInt(buffer, self.host, 10, .lower, .{})];
+    }
+
+    pub fn target(self: Binding) Exposed.Port {
+        return .{
+            .number = self.guest,
+            .protocol = switch (self.protocol) {
+                .tcp => .tcp,
+                .udp => .udp,
+            },
+        };
     }
 
     pub fn key(self: Binding) usize {
@@ -169,6 +180,31 @@ pub const Set = struct {
         self.len += 1;
     }
 
+    pub fn hasTarget(self: *const Set, target: Exposed.Port) bool {
+        for (self.slice()) |binding| if (std.meta.eql(binding.target(), target)) return true;
+        return false;
+    }
+
+    // -P is explicit authorization for all declared targets without an
+    // explicit host binding. Reserve each listener in the existing budget.
+    pub fn publishAll(self: *Set, targets: *const Exposed, allowed: bool) !void {
+        if (!allowed) return error.UnsupportedPublish;
+        for (targets.slice()) |target| {
+            if (self.hasTarget(target)) continue;
+            const protocol: Protocol = switch (target.protocol) {
+                .tcp => .tcp,
+                .udp => .udp,
+                .sctp => return error.UnsupportedProtocol,
+            };
+            try self.request(.{
+                .address = .wildcard,
+                .host = 0,
+                .guest = target.number,
+                .protocol = protocol,
+            });
+        }
+    }
+
     pub fn containsBinding(self: *const Set, binding: Binding) bool {
         for (self.slice()) |b| if (b.key() == binding.key()) return true;
         return false;
@@ -209,7 +245,7 @@ pub fn parse(host: HostConfig, allowed: bool) !Set {
 }
 
 pub fn parseWithDefault(host: HostConfig, allowed: bool, fallback: ?Address) !Set {
-    if (host.PublishAllPorts) return error.UnsupportedPublish;
+    if (host.PublishAllPorts and !allowed) return error.UnsupportedPublish;
     const ports = host.PortBindings orelse return .{};
     if (ports != .object) return error.InvalidBindings;
     if (ports.object.count() == 0) return .{};
@@ -248,19 +284,13 @@ pub const Ports = struct {
 
     pub fn jsonStringify(self: Ports, writer: *std.json.Stringify) !void {
         try writer.beginObject();
-        for (self.exposed) |entry| {
-            if (entry.published(self.bindings)) continue;
-            var buf: [9]u8 = undefined;
-            try writer.objectField(try entry.key(&buf));
-            try writer.write(null);
-        }
         for (self.bindings, 0..) |b, i| {
             for (self.bindings[0..i]) |prev| {
                 if (prev.guest == b.guest and prev.protocol == b.protocol) break;
             } else {
-                var key: [9]u8 = undefined;
+                var key: [10]u8 = undefined;
                 var port_text: [11]u8 = undefined;
-                const entry = @import("Exposed.zig").Port{ .number = b.guest, .protocol = b.protocol };
+                const entry = b.target();
                 try writer.objectField(try entry.key(&key));
                 try writer.beginArray();
                 for (self.bindings[i..]) |other| {
@@ -269,6 +299,15 @@ pub const Ports = struct {
                     try writer.write(.{ .HostIp = other.address.text(), .HostPort = number });
                 }
                 try writer.endArray();
+            }
+        }
+        for (self.exposed) |target| {
+            for (self.bindings) |binding| {
+                if (std.meta.eql(binding.target(), target)) break;
+            } else {
+                var buffer: [10]u8 = undefined;
+                try writer.objectField(try target.key(&buffer));
+                try writer.write(null);
             }
         }
         try writer.endObject();
@@ -426,4 +465,36 @@ test "Compose port hints follow grouped Engine bindings and cannot widen a reque
         try t.expectError(error.InvalidPortHint, set.prefer(invalid));
     }
     try t.expectEqual(hints, set.preferred);
+}
+
+// Explicit binding(s) win over automatic allocation for the same target.
+// Exposure by itself serializes as a null network port mapping.
+test "publish all respects explicit targets, limits and protocol" {
+    const t = std.testing;
+    var targets = Exposed{};
+    try targets.addSpec("80-81");
+    try targets.addSpec("53/udp");
+    var bindings = Set{};
+    try bindings.append(.{ .host = 8080, .guest = 80 });
+    try t.expectError(error.UnsupportedPublish, bindings.publishAll(&targets, false));
+    try bindings.publishAll(&targets, true);
+    try t.expectEqual(3, bindings.len);
+    try t.expectEqual(Binding{ .host = 8080, .guest = 80 }, bindings.entries[0]);
+    try t.expectEqual(Binding{ .address = .wildcard, .host = 0, .guest = 81 }, bindings.entries[1]);
+    try t.expectEqual(Binding{ .address = .wildcard, .host = 0, .guest = 53, .protocol = .udp }, bindings.entries[2]);
+    try targets.addSpec("82/sctp");
+    try t.expectError(error.UnsupportedProtocol, bindings.publishAll(&targets, true));
+    const json = try std.json.Stringify.valueAlloc(t.allocator, Ports{
+        .bindings = bindings.slice()[0..1],
+        .exposed = targets.slice(),
+    }, .{});
+    defer t.allocator.free(json);
+    try t.expectEqualStrings(
+        "{\"80/tcp\":[{\"HostIp\":\"127.0.0.1\",\"HostPort\":\"8080\"}],\"81/tcp\":null,\"53/udp\":null,\"82/sctp\":null}",
+        json,
+    );
+    var many = Exposed{};
+    try many.addSpec("1000-1008");
+    var fresh = Set{};
+    try t.expectError(error.TooManyPorts, fresh.publishAll(&many, true));
 }

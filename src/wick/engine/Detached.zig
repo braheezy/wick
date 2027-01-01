@@ -49,6 +49,8 @@ control_fd: i32 = -1,
 control: u8 = 0,
 pending_control: bool = false,
 stop_timeout: ?u8 = null,
+publish_all: bool = false,
+explicit_binding_count: usize = 0,
 stop_signal: Lifecycle.StoredSignal = .{},
 stop_override: ?u8 = null,
 restart_override: ?u8 = null,
@@ -767,6 +769,16 @@ const StorageMounts = struct {
     }
 };
 
+fn configuredBindings(
+    self: *const Detached,
+    server: *const Server,
+) []const @import("../network/publish.zig").Binding {
+    const bindings = server.requested_bindings.slice();
+    if (!self.publish_all) return bindings;
+    std.debug.assert(self.explicit_binding_count <= bindings.len);
+    return bindings[0..self.explicit_binding_count];
+}
+
 const InspectMount = struct {
     Type: []const u8 = "volume",
     Driver: []const u8 = "local",
@@ -866,7 +878,8 @@ pub fn inspect(
             .LogConfig = self.logs.config,
             .RestartPolicy = self.policy.wire(),
             .AutoRemove = server.automatic,
-            .PortBindings = @import("../network/publish.zig").Ports{ .bindings = server.requested_bindings.slice() },
+            .PublishAllPorts = self.publish_all,
+            .PortBindings = @import("../network/publish.zig").Ports{ .bindings = self.configuredBindings(server) },
             .Links = self.links,
             .Dns = self.dns_servers,
             .DnsSearch = self.dns_search,
@@ -1536,4 +1549,23 @@ test "inspect keeps volume and image options separate from binds" {
     try t.expect(std.mem.indexOf(u8, data, "\"ImageOptions\":{\"Subpath\":\"static\"}") != null);
     try t.expect(std.mem.indexOf(u8, data, "\"VolumeOptions\":{\"Subpath\":\"rows\",\"NoCopy\":true}") != null);
     try t.expect(std.mem.indexOf(u8, data, "/local") == null);
+}
+
+// Stop and restart overrides share the stored default without mutating it.
+test "stored timeout supplies omitted stop and restart deadlines" {
+    const t = std.testing;
+    var detached: Detached = .{ .stop_timeout = 2 };
+    try detached.queueStop(42, "/stop", false);
+    try t.expectEqual(@as(?u8, 2), detached.grace);
+    try detached.queueStop(42, "/stop?t=0", false);
+    try t.expectEqual(@as(?u8, 0), detached.grace);
+    try detached.queueStop(42, "/stop?signal=SIGUSR1", false);
+    try t.expectEqual(@as(?u8, 2), detached.grace);
+    try t.expectEqual(@as(?u8, 10), detached.stop_override);
+    try detached.queueStop(42, "/kill", true);
+    try t.expectEqual(@as(?u8, 0), detached.grace);
+    try t.expectEqual(@as(?u8, 2), detached.stop_timeout);
+    try t.expectEqual(2, (try StopOptions.parseDefault("/restart", 2)).seconds);
+    try t.expectEqual(0, (try StopOptions.parseDefault("/restart?t=0", 2)).seconds);
+    try t.expectError(error.UnsupportedTimeout, StopOptions.parseDefault("/restart?t=31", 2));
 }

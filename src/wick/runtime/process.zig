@@ -30,6 +30,7 @@ entry: ?[]const Str = null,
 binds: std.ArrayList(Str) = .empty,
 mounts: std.ArrayList(@import("../container/mount.zig").Mount) = .empty,
 ports: std.json.ObjectMap = .empty,
+exposed: @import("../network/Exposed.zig") = .{},
 labels: std.json.ObjectMap = .empty,
 pid: Str = "",
 privileged: bool = false,
@@ -47,8 +48,11 @@ fn publish(o: *Options, a: A, value: Str) !void {
     const ip = parts.next() orelse "";
     if (parts.next() != null) return error.InvalidPort;
     const key = if (std.mem.findScalar(u8, port, '/') == null) try fmt(a, "{s}/tcp", .{port}) else port;
-    const bytes = try std.json.Stringify.valueAlloc(a, .{.{ .HostIp = ip, .HostPort = host }}, .{});
-    try o.ports.put(a, key, try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}));
+    try o.exposed.addSpec(key);
+    const entry = try u.parse(a, try u.json(a, .{ .HostIp = ip, .HostPort = host }));
+    const slot = try o.ports.getOrPut(a, key);
+    if (!slot.found_existing) slot.value_ptr.* = .{ .array = std.json.Array.init(a) };
+    try slot.value_ptr.array.append(entry);
 }
 
 fn flag(o: *Options, key: Str, exec: bool) bool {
@@ -261,7 +265,7 @@ fn attachContainer(
 }
 
 pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *client.Response, metadata: @import("../compat/docker.zig").ProcessMetadata) !u8 {
-    var o = Options{};
+    var o = Options{ .exposed = metadata.exposed };
     o.opts.env = metadata.environment;
     o.opts.detach_keys = metadata.detach_keys;
     o.detach_keys = metadata.detach_keys;
@@ -313,6 +317,9 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
         .User = o.opts.user,
         .Hostname = o.hostname,
         .StopSignal = o.stop_signal,
+        .StopTimeout = metadata.stop_timeout_s,
+        .Healthcheck = metadata.healthcheck,
+        .ExposedPorts = o.exposed,
         .WorkingDir = o.opts.directory,
         .Env = o.opts.env.items,
         .Entrypoint = o.entry,
@@ -331,6 +338,9 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
             .PidsLimit = o.resources.PidsLimit,
             .NetworkMode = o.network,
             .ExtraHosts = metadata.extra_hosts,
+            .Dns = metadata.dns.nameservers,
+            .DnsSearch = metadata.dns.search,
+            .DnsOptions = metadata.dns.options,
             .RestartPolicy = metadata.restart_policy.wire(),
             .CapAdd = o.added,
             .CapDrop = o.drops.items,
@@ -339,6 +349,7 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
             .Binds = o.binds.items,
             .Mounts = o.mounts.items,
             .PortBindings = std.json.Value{ .object = o.ports },
+            .PublishAllPorts = metadata.publish_all,
             .PidMode = o.pid,
             .ReadonlyRootfs = o.resources.ReadonlyRootfs,
             .Tmpfs = if (o.private_tmp) .{ .@"/tmp" = "" } else null,

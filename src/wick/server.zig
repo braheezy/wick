@@ -1229,9 +1229,11 @@ fn handleContainer(self: *Server, fd: i32, request: Request, action: []const u8,
     const resume_root = self.state == .exited and (starting or restarting);
     if (resume_root and !self.root_saved)
         return respond(fd, "409 Conflict", "{\"message\":\"no retained container root\"}");
-    if (resume_root and restarting) _ = try Detached.graceSeconds(request.path);
+    const launch_created = self.state == .created and (starting or restarting);
+    if (restarting and (resume_root or launch_created)) _ = try Detached.graceSeconds(request.path);
     if (starting and self.state == .running) return respond(fd, "304 Not Modified", "");
-    const lifecycle = !resume_root and (self.detached.enabled or (self.serving() and self.state != .running));
+    const lifecycle = !resume_root and !launch_created and
+        (self.detached.enabled or (self.serving() and self.state != .running));
     if (lifecycle and try self.detached.handle(self, fd, request, &self.identity, action)) {
         return;
     }
@@ -1239,7 +1241,7 @@ fn handleContainer(self: *Server, fd: i32, request: Request, action: []const u8,
         return self.attachClient(fd, request);
     }
     if (post and std.mem.eql(u8, action, "/wait")) return self.registerWait(fd, request.path);
-    if ((starting and self.state == .created) or resume_root)
+    if (launch_created or resume_root)
         return self.startContainer(fd, resume_root, request.extract, if (starting) request.body else "");
     return unknownEndpoint(fd);
 }
@@ -1372,7 +1374,11 @@ fn registerWait(self: *Server, fd: i32, path: []const u8) !void {
     if (!next_exit and !removal and query.len != 0 and !std.mem.eql(u8, query, "condition=not-running"))
         return respond(fd, "400 Bad Request", "{\"message\":\"invalid wait condition\"}");
     var buffer: [128]u8 = undefined;
-    if (self.detached.enabled and self.state == .exited and !next_exit and !removal) {
+    // Moby v28.5.1 container/state.go conditionAlreadyMet: a created
+    // container already satisfies the default not-running condition.
+    const not_running = query.len == 0 or std.mem.eql(u8, query, "condition=not-running");
+    const created_ready = self.serving() and self.state == .created and not_running;
+    if (created_ready or (self.detached.enabled and self.state == .exited and not_running)) {
         const body = try std.fmt.bufPrint(&buffer, "{{\"StatusCode\":{d}}}\n", .{self.exit_code});
         return respond(fd, "200 OK", body);
     }

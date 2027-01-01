@@ -580,7 +580,7 @@ fn logExpired(ctx: ?*anyopaque, _: *xev.Loop, _: *xev.Completion, _: xev.Result)
 // deadline admitted while the timer is armed is served within 50 ms.
 fn logDeadlines(self: *HostLoop, pool: *Server.Pool) void {
     if (self.log_armed) return;
-    var delay: i32 = -1;
+    var delay: i32 = pool.events.timeout();
     var it = pool.log_slots.iterator(.{});
     while (it.next()) |i| {
         const logs = &pool.records[i].detached.logs;

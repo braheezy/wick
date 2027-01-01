@@ -24,6 +24,8 @@ subnet: ?Str = null,
 gateway: ?Str = null,
 file: Str = "-",
 template: ?Str = null,
+since: ?Str = null,
+until: ?Str = null,
 all: bool = false,
 force: bool = false,
 quiet: bool = false,
@@ -55,7 +57,7 @@ pub fn run(a: A, env: std.process.Environ, path: Str, argv: []const Str, r: *cli
     }
     if (eq(u8, o.cmd, "events")) {
         if (names.len != 0) return error.InvalidArguments;
-        return archive.stream(io, path, try o.query("/events", o.filters), "-", r);
+        return o.events();
     }
     if (eq(u8, o.cmd, "load")) return archive.load(io, path, o.file, .{ .quiet = o.quiet, .show_result = true });
     if (eq(u8, o.cmd, "stats")) return o.stats(names);
@@ -133,6 +135,9 @@ fn parse(o: *Options, args: *u.Args) !void {
             try o.names.append(a, arg);
         } else if (eq(u8, k, "--format")) {
             o.template = try args.value(arg);
+        } else if (u.is(k, "--since", "--until")) {
+            const target = if (eq(u8, k, "--since")) &o.since else &o.until;
+            target.* = try @import("docker.zig").instant(a, try args.value(arg));
         } else if (u.is(k, "-d", "--driver")) {
             o.driver = try args.value(arg);
         } else if (u.is(k, "--subnet", "--gateway")) {
@@ -188,6 +193,20 @@ fn query(o: Options, route: Str, filters: V) !Str {
     if (filters.object.count() == 0) return route;
     return fmt(o.a, "{s}?filters={s}", .{ route, try u.encode(o.a, try u.json(o.a, filters)) });
 }
+// Docker CLI v29.10.2 cli/command/system/events.go.
+fn events(o: Options) !void {
+    var route = try o.query("/events", o.filters);
+    for ([_]?Str{ o.since, o.until }, [_]Str{ "since", "until" }) |value, key| {
+        if (value) |instant| {
+            route = try fmt(o.a, "{s}{s}{s}={s}", .{
+                route, if (std.mem.indexOfScalar(u8, route, '?') == null) "?" else "&",
+                key,   try u.encode(o.a, instant),
+            });
+        }
+    }
+    return @import("events.zig").stream(o.path, route, o.r, o.template);
+}
+
 fn list(o: Options, base: Str) !void {
     const data = try o.call("GET", try o.query(if (eq(u8, o.group, "image")) "/images/json" else base, o.filters), "");
     const rows = u.get(data, "Volumes") orelse data;
@@ -300,7 +319,7 @@ fn statsOne(o: Options, name: Str) !void {
 }
 
 fn container(o: Options, names: []const Str) !void {
-    const cmd = std.meta.stringToEnum(enum { top, wait, diff, port, rename }, o.cmd) orelse return error.UnsupportedOperation;
+    const cmd = std.meta.stringToEnum(enum { top, diff, port, rename }, o.cmd) orelse return error.UnsupportedOperation;
     const action: Str = switch (cmd) {
         .diff => "changes",
         .port => "json",
@@ -308,17 +327,28 @@ fn container(o: Options, names: []const Str) !void {
         else => o.cmd,
     };
     const route = try fmt(o.a, "/containers/{s}/{s}", .{ names[0], action });
-    const value = try o.call(if (cmd == .wait or cmd == .rename) "POST" else "GET", route, "");
-    if (cmd == .wait) return o.render(u.get(value, "StatusCode") orelse return error.InvalidStatus);
+    const value = try o.call(if (cmd == .rename) "POST" else "GET", route, "");
     if (cmd != .port) return o.render(value);
+    // Docker CLI v29.10.2 cli/command/container/port.go defaults to TCP.
+    if (names.len > 2) return error.InvalidArguments;
     const net = u.get(value, "NetworkSettings") orelse return error.MissingNetwork;
     const ports = try u.map(u.get(net, "Ports") orelse return error.MissingPorts);
+    const selected: ?Str = if (names.len == 2)
+        if (std.mem.findScalar(u8, names[1], '/') != null)
+            names[1]
+        else
+            try fmt(o.a, "{s}/tcp", .{names[1]})
+    else
+        null;
+    var found = false;
     for (ports.keys(), ports.values()) |port, bindings| {
-        if (names.len > 1 and !u.is(names[1], port, std.mem.sliceTo(port, '/'))) continue;
+        if (selected) |target| if (!eq(u8, target, port)) continue;
         if (bindings == .null) continue;
         for (try u.items(bindings)) |b| {
-            const prefix = if (names.len == 1) try fmt(o.a, "{s} -> ", .{port}) else "";
+            const prefix = if (selected == null) try fmt(o.a, "{s} -> ", .{port}) else "";
             try u.line(o.a, try fmt(o.a, "{s}{s}:{s}", .{ prefix, try u.field(b, "HostIp"), try u.field(b, "HostPort") }));
+            found = true;
         }
     }
+    if (selected != null and !found) return error.NoPublishedPort;
 }

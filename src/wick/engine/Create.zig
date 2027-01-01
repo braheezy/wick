@@ -25,6 +25,7 @@ joined: ?@import("../network/ComposeNetwork.zig") = null,
 private: bool = false,
 online: bool = false,
 bindings: publish.Set = .{},
+expected_manifest: ?@import("../images/image.zig").Digest = null,
 selected: mounts.List = .{},
 mount_tags: [mounts.limit][10]u8 = @splat(@splat(0)),
 monitored: bool = false,
@@ -160,6 +161,7 @@ fn authorize(ctx: *Create) !Progress {
     const self = ctx.slot;
     const value = ctx.value;
     const image_run = ctx.image_run;
+    _ = try @import("../container/health.zig").Config.effective(null, value.Healthcheck);
     if (value.StopTimeout) |seconds| {
         if (seconds < 0 or seconds > @import("../transport/protocol.zig").grace_max_s)
             return reject(ctx.fd, "400 Bad Request", "{\"message\":\"unsupported stop timeout\"}");
@@ -327,24 +329,63 @@ fn network(ctx: *Create) !Progress {
     const publishable = if (self.pool != null) (private and !internal_only) or default_network else !std.mem.eql(u8, net, "none");
     const can_publish = self.nat != null and image_run and publishable;
     if (try ctx.resourceLimits()) |reply| return reply;
-    const fallback = if (ctx.joined) |bridge| bridge.binding_default else null;
-    const bindings = publish.parseWithDefault(value.HostConfig, can_publish, fallback) catch
-        return reject(ctx.fd, "400 Bad Request", "{\"message\":\"unsupported port mapping\"}");
+    if (try ctx.resolvePorts(can_publish) != .proceed) return .replied;
     const online = can_publish or ctx.detached.host_network;
-    if (value.WickVIP != 0) {
-        if (!private or value.WickCompose == null or bindings.contains(0)) return error.InvalidServiceVIP;
-        if (bindings.len > 1 or (bindings.len == 1 and (bindings.entries[0].protocol != .tcp or bindings.entries[0].guest != value.WickVIP))) return error.InvalidServiceVIP;
-    }
+    try ctx.validateVIP(private);
     ctx.external = external;
     ctx.private = private;
     ctx.online = online;
-    ctx.bindings = bindings;
-    ctx.detached.exposed = @import("../network/Exposed.zig").parse(value.ExposedPorts, bindings.slice()) catch
-        return reject(ctx.fd, "400 Bad Request", "{\"message\":\"invalid exposed ports\"}");
     ctx.preferPorts() catch return reject(ctx.fd, "400 Bad Request", "{\"message\":\"invalid port preference\"}");
     // Moby v25.0.0-rc.2 daemon/daemon_unix.go checks controller availability
     // before the weight range. The pinned guest lacks BFQ and IOCOST.
     ctx.detached.blkio_weight_discarded = value.HostConfig.BlkioWeight != 0;
+    return .proceed;
+}
+
+fn validateVIP(ctx: *const Create, private: bool) !void {
+    const value = ctx.value;
+    const bindings = ctx.bindings;
+    if (value.WickVIP == 0) return;
+    if (!private or value.WickCompose == null or bindings.contains(0)) return error.InvalidServiceVIP;
+    if (bindings.len > 1 or (bindings.len == 1 and
+        (bindings.entries[0].protocol != .tcp or bindings.entries[0].guest != value.WickVIP)))
+        return error.InvalidServiceVIP;
+}
+
+fn resolvePorts(ctx: *Create, allowed: bool) !Progress {
+    const host = ctx.value.HostConfig;
+    const detached = &ctx.detached;
+    const fallback = if (ctx.joined) |bridge| bridge.binding_default else null;
+    ctx.bindings = publish.parseWithDefault(host, allowed, fallback) catch
+        return reject(ctx.fd, "400 Bad Request", "{\"message\":\"unsupported port mapping\"}");
+    detached.exposed = @import("../network/Exposed.zig").parse(ctx.value.ExposedPorts, ctx.bindings.slice()) catch
+        return reject(ctx.fd, "400 Bad Request", "{\"message\":\"invalid exposed ports\"}");
+    detached.publish_all = host.PublishAllPorts;
+    detached.explicit_binding_count = ctx.bindings.len;
+    if (host.PublishAllPorts) {
+        // Read only verified image metadata before reserving listeners.
+        // Bind the later launch to this manifest so a tag change cannot
+        // alter the port grants between admission and image preparation.
+        const store = ctx.slot.image_store orelse return error.MissingStore;
+        const digest = store.resolve(ctx.value.Image) catch |err| {
+            if (err == error.FileNotFound)
+                return reject(ctx.fd, "404 Not Found", "{\"message\":\"No such image\"}");
+            return err;
+        };
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const image = @import("../images/image.zig");
+        const catalog = @import("../images/catalog.zig");
+        const manifest = try catalog.manifest(store, a, digest);
+        const bytes = try catalog.metadata(store, a, try image.key(manifest.config.digest));
+        const config = try std.json.parseFromSliceLeaky(image.Config, a, bytes, .{
+            .ignore_unknown_fields = true,
+        });
+        if (config.config) |defaults| try detached.exposed.inherit(defaults.ExposedPorts);
+        try ctx.bindings.publishAll(&detached.exposed, allowed);
+        ctx.expected_manifest = digest;
+    }
     return .proceed;
 }
 
@@ -363,9 +404,15 @@ fn saveLinks(ctx: *Create, links: []const []const u8) !void {
     ctx.detached.links.bytes = try std.mem.join(std.heap.smp_allocator, "\x00", links);
 }
 
+fn resolverConfig(value: *const Config) @import("../network/resolv.zig").Config {
+    var resolver = value.HostConfig.resolver();
+    resolver.docker = value.WickCompose == null;
+    return resolver;
+}
+
 fn saveNames(ctx: *Create) !void {
     const value = ctx.value;
-    const resolver = value.HostConfig.resolver();
+    const resolver = resolverConfig(value);
     const domain = value.Domainname;
     if (value.HostConfig.Links) |links| try ctx.saveLinks(links);
     if (!ctx.image_run) {
@@ -379,7 +426,7 @@ fn saveNames(ctx: *Create) !void {
     @memcpy(d.domainname[0..domain.len], domain);
     d.domain_len = domain.len;
     var file: @import("../network/resolv.zig").File = @splat(0);
-    _ = try resolver.render(true, true, &file);
+    _ = try resolver.render(ctx.private, ctx.online, &file);
     try d.dns_servers.save(resolver.servers);
     try d.dns_search.save(resolver.search);
     try d.dns_options.save(resolver.options);
@@ -811,6 +858,9 @@ fn prepareImage(ctx: *Create) !Progress {
                 return reject(ctx.fd, "404 Not Found", "{\"message\":\"No such image\"}");
             return err;
         };
+        if (ctx.expected_manifest) |expected| {
+            if (!std.mem.eql(u8, &digest, &expected)) return error.ImageChanged;
+        }
         if (self.pool) |pool| {
             if (self.preparation != null) {
                 if (!self.imageBase().matches(digest)) return error.ImageChanged;
@@ -879,7 +929,7 @@ fn stage(ctx: *Create, a: std.mem.Allocator) !Progress {
             .retain_root = self.pool != null and !host.AutoRemove and detached.namespacePeer() == null and
                 (!detached.project or self.project.?.shared()),
             .user = value.User,
-            .resolver = host.resolver(),
+            .resolver = resolverConfig(value),
             .domainname = value.Domainname,
             .hostname = detached.hostname[0..detached.hostname_len],
             .endpoints = detached.endpoints,
@@ -905,6 +955,7 @@ fn stage(ctx: *Create, a: std.mem.Allocator) !Progress {
             .shared_pid = detached.host_pid or detached.pid_peer != null,
             .stored_command = &detached.command,
             .stored_environment = &detached.environment,
+            .expected_manifest = ctx.expected_manifest,
             .stored_exposed = &detached.exposed,
             .stored_labels = ctx.labelSet(),
             .extra_hosts = host.ExtraHosts orelse &.{},

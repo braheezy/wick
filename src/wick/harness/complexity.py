@@ -14,7 +14,7 @@ WICK_DIR = "src/wick"
 LIMIT = (50, 120)
 EXCEPTIONS = {
     "agent.zig:serve": (83, 120),
-    "command_test.zig:main": (123, 198),
+    "command_test.zig:main": (121, 190),
     "engine/Session.zig:process": (55, 120),
     "fixture.zig:main": (66, 120),
     "guest/service.zig:receive": (67, 120),

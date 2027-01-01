@@ -154,6 +154,7 @@ pub const Overrides = struct {
     probe: ?health.Config = null,
     stored_command: ?*Command = null,
     stored_labels: ?@import("labels.zig").Create = null,
+    expected_manifest: ?[64]u8 = null,
     stored_exposed: ?*@import("../network/Exposed.zig") = null,
     stored_environment: ?*Environment = null,
     shared_pid: bool = false,

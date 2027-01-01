@@ -186,6 +186,9 @@ fn createRun(host: Str, argv: []const [:0]const u8, environ: std.process.Environ
         .Image = image,
         .WickSecrets = if (packet.len == 0) null else try packet.encode(&encoded),
         .Cmd = args,
+        .StopTimeout = metadata.stop_timeout_s,
+        .Healthcheck = metadata.healthcheck,
+        .ExposedPorts = metadata.exposed,
         .Env = metadata.environment.items,
         .Labels = std.json.Value{ .object = metadata.labels },
         .AttachStdout = true,
@@ -193,7 +196,11 @@ fn createRun(host: Str, argv: []const [:0]const u8, environ: std.process.Environ
         .HostConfig = .{
             .NetworkMode = if (isolated) @as(Str, "none") else "default",
             .AutoRemove = true,
+            .PublishAllPorts = metadata.publish_all,
             .ExtraHosts = metadata.extra_hosts,
+            .Dns = metadata.dns.nameservers,
+            .DnsSearch = metadata.dns.search,
+            .DnsOptions = metadata.dns.options,
             .RestartPolicy = metadata.restart_policy.wire(),
         },
     }, .{}, &body);

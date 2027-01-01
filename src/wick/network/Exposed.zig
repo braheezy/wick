@@ -4,16 +4,17 @@ const std = @import("std");
 const publish = @import("publish.zig");
 const Self = @This();
 pub const limit = 128;
+pub const Protocol = enum { tcp, udp, sctp };
 pub const Port = struct {
     number: u16,
-    protocol: publish.Protocol,
+    protocol: Protocol,
 
-    pub fn key(self: Port, buf: *[9]u8) ![]const u8 {
+    pub fn key(self: Port, buf: *[10]u8) ![]const u8 {
         return std.fmt.bufPrint(buf, "{d}/{s}", .{ self.number, @tagName(self.protocol) }) catch return error.WriteFailed;
     }
 
     pub fn published(self: Port, bindings: []const publish.Binding) bool {
-        for (bindings) |b| if (b.guest == self.number and b.protocol == self.protocol) return true;
+        for (bindings) |b| if (b.guest == self.number and b.target().protocol == self.protocol) return true;
         return false;
     }
 
@@ -31,7 +32,31 @@ pub fn slice(self: *const Self) []const Port {
     return self.entries[0..self.len];
 }
 
-fn add(self: *Self, number: u16, protocol: publish.Protocol) !void {
+pub fn contains(self: *const Self, target: Port) bool {
+    for (self.slice()) |entry| if (std.meta.eql(entry, target)) return true;
+    return false;
+}
+
+// Docker CLI v29.10.2 opts.go. Keep the CLI declaration budget
+// separate from the combined image and Compose exposure limit.
+pub fn addSpec(self: *Self, raw: []const u8) !void {
+    var parts = std.mem.splitScalar(u8, raw, '/');
+    var bounds = std.mem.splitScalar(u8, parts.first(), '-');
+    const first = try publish.port(bounds.first());
+    const last = if (bounds.next()) |end| try publish.port(end) else first;
+    if (last < first or bounds.next() != null) return error.InvalidPort;
+    const protocol = std.meta.stringToEnum(Protocol, parts.next() orelse "tcp") orelse
+        return error.UnsupportedProtocol;
+    if (parts.next() != null) return error.UnsupportedProtocol;
+    const cli_limit = 64;
+    if (@as(usize, last) - first + 1 > cli_limit) return error.TooManyExposedPorts;
+    for (first..@as(usize, last) + 1) |number| {
+        try self.add(@intCast(number), protocol);
+        if (self.len > cli_limit) return error.TooManyExposedPorts;
+    }
+}
+
+fn add(self: *Self, number: u16, protocol: Protocol) !void {
     for (self.slice()) |item| if (item.number == number and item.protocol == protocol) return;
     if (self.len == limit) return error.TooManyExposedPorts;
     self.entries[self.len] = .{ .number = number, .protocol = protocol };
@@ -39,7 +64,7 @@ fn add(self: *Self, number: u16, protocol: publish.Protocol) !void {
 }
 
 fn merge(self: *Self, bindings: []const publish.Binding) !void {
-    for (bindings) |b| try self.add(b.guest, b.protocol);
+    for (bindings) |b| try self.add(b.guest, b.target().protocol);
     std.mem.sort(Port, self.entries[0..self.len], {}, Port.less);
 }
 
@@ -49,7 +74,7 @@ pub fn fromService(service: std.json.ObjectMap, ports: ?publish.Ports) !Self {
         for (items.array.items) |item| {
             var parts = std.mem.splitScalar(u8, item.string, '/');
             const span = try publish.Range.parse(parts.first());
-            const protocol = std.meta.stringToEnum(publish.Protocol, parts.next() orelse "tcp") orelse return error.UnsupportedProtocol;
+            const protocol = std.meta.stringToEnum(Protocol, parts.next() orelse "tcp") orelse return error.UnsupportedProtocol;
             if (span.count() > limit) return error.TooManyExposedPorts;
             for (0..span.count()) |offset| try result.add(span.first + @as(u16, @intCast(offset)), protocol);
         }
@@ -67,11 +92,11 @@ fn parseMap(value: ?std.json.Value, bindings: []const publish.Binding, image: bo
     if (value) |map| {
         if (map != .object or map.object.count() > limit) return error.InvalidExposedPorts;
         for (map.object.keys(), map.object.values()) |name, entry| {
-            if (entry != .object or entry.object.count() != 0) return error.InvalidExposedPorts;
+            if (entry != .null and (entry != .object or entry.object.count() != 0)) return error.InvalidExposedPorts;
             var parts = std.mem.splitScalar(u8, name, '/');
             const number = try publish.port(parts.first());
             const name_protocol = parts.next() orelse if (image) "tcp" else return error.InvalidExposedPorts;
-            const protocol = std.meta.stringToEnum(publish.Protocol, name_protocol) orelse return error.InvalidExposedPorts;
+            const protocol = std.meta.stringToEnum(Protocol, name_protocol) orelse return error.InvalidExposedPorts;
             if (parts.next() != null) return error.InvalidExposedPorts;
             try result.add(number, protocol);
         }
@@ -93,7 +118,7 @@ pub fn inherit(self: *Self, value: ?std.json.Value) !void {
 pub fn jsonStringify(self: Self, writer: *std.json.Stringify) !void {
     try writer.beginObject();
     for (self.slice()) |entry| {
-        var buf: [9]u8 = undefined;
+        var buf: [10]u8 = undefined;
         try writer.objectField(try entry.key(&buf));
         try writer.beginObject();
         try writer.endObject();
@@ -114,6 +139,22 @@ test "image targets respect the combined limit without partial merges" {
     try t.expectEqual(limit - 1, targets.len);
     try targets.add(65535, .tcp);
     try t.expectError(error.TooManyExposedPorts, targets.inherit(image));
-    var buf: [9]u8 = undefined;
+    var buf: [10]u8 = undefined;
     try t.expectEqualStrings("65535/tcp", try targets.entries[limit - 1].key(&buf));
+}
+
+test "bounded exposed ranges and deduplication" {
+    const t = std.testing;
+    var set = Self{};
+    try set.addSpec("80-82");
+    try set.addSpec("81/tcp");
+    try set.addSpec("80/udp");
+    try set.addSpec("65535/sctp");
+    try t.expectEqual(5, set.len);
+    try t.expect(set.contains(.{ .number = 65535, .protocol = .sctp }));
+    try t.expectError(error.TooManyExposedPorts, set.addSpec("1-65535"));
+    for ([_][]const u8{ "0", "65536", "82-80", "80/tcp/udp", "80-" }) |bad| {
+        const result = set.addSpec(bad);
+        if (result) |_| return error.ExpectedRejection else |_| {}
+    }
 }

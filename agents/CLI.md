@@ -14,8 +14,9 @@ paths, including groups with only some subcommands routed.
 
 ## Working on compatibility
 
-Use the same cycle for Docker and Compose command gaps. Start with the
-workflow in [PLAN.md](PLAN.md#choosing-the-next-compose-feature).
+Start Docker CLI work with the [feature workflow](PLAN.md#choosing-the-next-docker-cli-feature).
+Use the separate [Compose workflow](PLAN.md#choosing-the-next-compose-feature)
+for Compose requests.
 
 ```sh
 python3 -B src/wick/compat/inventory.py --command run
@@ -36,6 +37,251 @@ zig build wick-quality
 Run the relevant disposable runtime harness to verify the command reaches
 the container and check cleanup. For Compose file changes, also update the
 configuration parity fixtures and recorded evidence as described below.
+
+## Docker feature work items
+
+Prioritize the following local Docker CLI workflows. The pinned
+[command reference](COMPAT.md#command-reference) and Engine inventory
+supply detailed command, flag and API coverage. A feature can require more
+than one pass. Close it only when the stock Docker CLI against Wick and
+native Wick have verified the intended behavior.
+
+| Feature | Remaining work and acceptance workflow |
+| --- | --- |
+| Container startup and shutdown | [Stop timeout policy](#container-startup-and-shutdown) covers creation, inspection and lifecycle deadlines. Remaining work includes indefinite/extended grace, restart during attachment or exec, and broader start failure recovery. |
+| Health monitoring | [Health configuration](#container-health-monitoring) covers run/create, image inheritance, inspect and bounded probe execution. Remaining work includes Docker-compatible probe result history, output, elapsed timestamps and custom image shells. |
+| Container networking | [Port exposure and automatic publishing](#container-port-exposure-and-publishing) covers declarations, image defaults and dynamic listeners. [DNS configuration](#container-dns-configuration) covers resolver flags and inspection. Remaining work includes private bridge custom DNS forwarding, network connect/disconnect, aliases and address allocation. Verify discovery, isolation and reconnect. |
+| Image transfer and distribution | Implement push, platform-aware pull/save/load/inspect/remove, multi-image archives, import and commit. Verify tags, digests, platform mismatch and round trips. |
+| Resource configuration | Extend CPU, memory, PID and I/O budgets and container update. Verify effective guest limits and inspection before and after update. |
+| Process and mount configuration | Cover supplementary groups, init, shared memory, tmpfs options, ulimits, security and namespace options within the managed isolation policy. Verify effective process and filesystem behavior. |
+| Container inspection and observability | Extend logs configuration, streaming stats, list and inspect rendering, event coverage and template parity. Verify output in scripts and live streams. |
+| Lifecycle targeting and cleanup | [Multi-container lifecycle targeting](#multi-container-lifecycle-targeting) covers ordered results and partial failures. Remaining work includes parallel native mutations, multiple wait subscribers, pruning filters and broader anonymous volume ownership. Verify side effects and partial failures. |
+| Registry discovery and client configuration | Implement search and remaining context operations, test credentials, endpoint selection and global option precedence against disposable configuration. |
+| Build and image publication | Track Buildx and Bake capabilities in [BUILDER.md](BUILDER.md), including registry exports, caches and multi-platform builds. |
+
+Swarm, Windows-only controls and other [excluded features](COMPAT.md#deliberately-unsupported-features)
+remain outside the local scope. Compose has its separate [roadmap](COMPOSE.md).
+
+### Container startup and shutdown
+
+Docker CLI 29.10.2 `cli/command/container/opts.go` sends
+`Config.StopTimeout` for an explicit `--stop-timeout`. Engine API v1.52
+ContainerStop and ContainerRestart select the per-request `t` override
+before the stored timeout, following Moby v28.5.1 `daemon/stop.go` and
+`container/container.go`. Wick defaults to ten seconds when neither is set.
+
+Both `run` and `create`, including their container aliases, accept integer
+decimal timeouts from zero through 30 seconds. Inspect reports the configured
+value (null when omitted). Zero immediately escalates to SIGKILL. For a
+positive timeout, the guest delivers the stored stop signal or an explicit
+signal override before escalating at the deadline. Explicit stop/restart
+options apply to that request and preserve the creation configuration.
+Restart of a created container starts it, and an already-running start or
+already-stopped stop is successful.
+
+The managed protocol bounds timed shutdowns to 30 seconds. Docker's
+indefinite wait and longer grace periods remain unsupported. In-place
+restart still has the existing attachment, exec, mount and network
+restrictions documented in [DETACHED.md](DETACHED.md).
+
+Verified with Docker CLI 29.10.2 and Wick on a signed ReleaseSafe engine
+using the pinned stream kernel, two vCPUs and 2 GiB. The offline ARM64
+fixture accepts USR1 and ignores TERM. Both clients passed inspection,
+override precedence, timing, escalation, signal handling, idempotent
+start/stop and name reuse. Native attached auto-remove also passed.
+A 21-second stop verified the client waits beyond the normal 20-second
+response timeout.
+
+```sh
+zig build-exe src/wick/command_test.zig -target aarch64-linux -O ReleaseSmall -femit-bin=/tmp/wick-command
+python3 -B src/wick/harness/docker_stop_timeout_test.py zig-out/bin/wick /tmp/wick-command
+```
+
+### Container health monitoring
+
+Docker CLI 29.10.2 `cli/command/container/opts.go` maps the health
+flags to Engine API v1.52 `HealthConfig`. Both `run` and `create`, including
+container aliases, accept the shell command, interval, timeout, retries,
+start period, start interval, and explicit disable. The native parser
+accepts decimal and compound Go duration forms within the managed timing
+budget. Configured probe durations must resolve to whole milliseconds and
+be at most 24 hours. Decimal retry counts use an unsigned 16-bit budget.
+
+The engine merges zero or omitted values from image health configuration
+using Moby v28.5.1 `daemon/commit.go`. Explicit `--no-healthcheck` conflicts
+with nonzero health options and disables inherited checks. Inspect retains
+the effective configuration, including `Test: ["NONE"]` and timing-only
+settings. Neither form schedules a probe. Active shell probes use
+`/bin/sh -c` inside the container with the existing identity and namespace
+policy. The guest enforces its timeout independently of container exec
+and lifecycle requests. Health transitions publish container events.
+
+Remaining work includes the Docker health result log and probe output
+history, arbitrary image shell selection, and sub-millisecond timings.
+Verified with Docker CLI 29.10.2 and Wick on a signed ReleaseSafe runtime
+using the pinned stream kernel, two vCPUs, 2 GiB and an ARM64 Alpine image.
+Both clients passed inheritance, grace, healthy/unhealthy transitions,
+event replay, disable, timeout and teardown while a probe was running.
+The native foreground auto-remove path also passed.
+
+```sh
+python3 -B src/wick/harness/docker_health_test.py zig-out/bin/wick
+```
+
+An optional second argument supplies an offline Docker archive tagged
+`alpine:latest` instead of pulling from Docker Hub.
+
+### Container port exposure and publishing
+
+Both Docker CLI and Wick `run` and `create` accept `--expose` and
+`--publish-all` (`-P`), including container aliases and explicit false.
+Exposed ports merge image defaults, explicit declarations and published
+targets, following Moby v28.5.1 `daemon/commit.go`. Exposed declarations
+including ranges are limited to 64 unique ports per container. They
+are metadata and do not request host listeners.
+
+Automatic publishing creates a dynamic IPv4 wildcard binding for each
+exposed TCP or UDP port without an explicit mapping. Explicit mappings
+take precedence according to Moby v28.5.1 `daemon/container_operations.go`.
+The existing eight-listener container and 32-listener pool budgets
+apply to generated and explicit mappings together. Image metadata is
+verified before listener admission, and the launch checks the same
+manifest digest. Isolated networks reject automatic publication.
+SCTP declarations can be inspected, but SCTP host forwarding is unsupported.
+
+Inspect preserves `Config.ExposedPorts`, `HostConfig.PublishAllPorts` and
+explicit port bindings. Running network settings distinguish unpublished
+ports (null mappings) from resolved host listeners. Docker and Wick list
+ports and apply expose/publish filters. Native `port` uses TCP for a bare
+target number and reports missing public bindings. The runtime continues
+to release dynamic listeners when a container stops.
+
+Remaining networking work includes published-port range syntax,
+IPv6, private bridge custom DNS forwarding and network attachment changes.
+
+Verified with Docker CLI 29.10.2 and Wick on a signed ReleaseSafe
+runtime using the pinned stream kernel, two vCPUs, 2 GiB and the Linux
+ARM64 `python:3-alpine` image. Both clients passed image and explicit
+exposure, list filters, port inspection, real TCP and UDP transfer,
+fixed-port conflict rollback, dynamic reallocation after restart, and
+listener release. The native attached auto-remove path also passed.
+
+```sh
+python3 -B src/wick/harness/docker_exposure_test.py zig-out/bin/wick
+```
+
+An optional second argument supplies a Docker archive tagged
+`python:3-alpine` instead of pulling from Docker Hub.
+
+### Container DNS configuration
+
+Docker CLI 29.10.2 `cli/command/container/opts.go` and `opts/opts.go`
+map repeatable `--dns`, `--dns-search`, `--dns-opt` and `--dns-option`
+to Engine API v1.52 `HostConfig.Dns`, `DnsSearch` and `DnsOptions`.
+Wick accepts these options on `run` and `create`, including container
+aliases, and retains the requested lists in inspect across restart.
+Resolver rendering follows the search and option overrides in Moby
+v28.5.1 `libnetwork/internal/resolvconf/resolvconf.go`.
+
+The managed guest writes `/etc/resolv.conf` before the container starts,
+including read-only containers. The budget is three nonzero IPv4
+nameservers, six search domains with 256 aggregate bytes, and 16 options
+of at most 64 bytes each. A single dot suppresses a search suffix.
+Invalid values, resolver directive injection, and mounts covering
+`/etc` or `/etc/resolv.conf` with DNS settings are rejected before
+container admission.
+
+Default networking uses the existing virtual resolver unless custom
+nameservers are specified. Isolated networking can use a loopback resolver
+without gaining an outbound route. Private bridges retain the scoped
+service resolver, support search and option overrides, and add `ndots:0`
+when DNS settings are present and no explicit `ndots` is supplied.
+Custom upstream servers on private bridges require namespace-aware
+forwarding and remain unsupported. IPv6 nameservers and the broader
+managed DNS protocol limitations are tracked in [NETWORK.md](NETWORK.md#managed-dns-and-outbound-traffic).
+
+Verified with Docker CLI 29.10.2 and Wick on a signed ReleaseSafe engine
+using the pinned stream kernel, two vCPUs, 2 GiB and the Linux ARM64
+`python:3-alpine` image. Both clients passed inspection, restart,
+read-only root filesystems, real UDP lookup via libc search suffixes,
+default and isolated networking, scoped service discovery, invalid input
+and mount conflict rollback. Native foreground auto-remove also passed.
+
+```sh
+python3 -B src/wick/harness/docker_dns_options_test.py zig-out/bin/wick
+```
+
+An optional second argument supplies a Docker archive tagged
+`python:3-alpine` instead of pulling from Docker Hub.
+
+### Multi-container lifecycle targeting
+
+Docker CLI 29.10.2 `cli/command/container/start.go`, `stop.go`,
+`restart.go`, `kill.go`, `pause.go`, `unpause.go`, `rm.go` and `wait.go`
+process multiple targets and retain failures for the final command status.
+Wick now continues after a failed target for detached start, stop, restart,
+kill, pause, unpause, remove and wait, including container aliases.
+Successful names or exit codes appear in argument order. Failed targets
+receive individual diagnostics and the command exits nonzero when any
+operation fails. Forced removal ignores missing containers; other removal
+errors remain failures. Removal also accepts surrounding slashes in names.
+
+`wait` visits every target in argument order, keeps the connection open
+until the engine responds, and prints status codes independently of the
+CLI exit status. The default wait on a created container returns zero
+immediately, following Moby v28.5.1 `container/state.go` (the
+`WaitConditionNotRunning` condition). Attached start and checkpoint
+restoration retain their single-target restriction.
+
+The native client submits lifecycle mutations sequentially to the managed
+engine. Docker's parallel mutation dispatch and additional simultaneous
+wait subscribers remain open compatibility work.
+
+```sh
+python3 -B src/wick/harness/docker_lifecycle_targets_test.py zig-out/bin/wick
+zig build-exe src/wick/command_test.zig -target aarch64-linux -O ReleaseSmall -femit-bin=/tmp/wick-command
+python3 -B src/wick/harness/docker_lifecycle_targets_test.py zig-out/bin/wick /tmp/wick-command
+```
+
+The first invocation uses a disposable Unix socket. The second also
+exercises the managed engine with an offline ARM64 image fixture.
+Both passed with Docker CLI 29.10.2 and Wick on a signed ReleaseSafe
+engine using the pinned stream kernel, two vCPUs and 2 GiB. The probes
+covered mixed missing and conflicting targets, malformed wait replies,
+forced removal, argument ordering, actual pause and resume transitions,
+restart, exit status, cancelled wait slot reuse and teardown during a live
+wait. The existing checkpoint and removal routing regressions also passed.
+
+### Event streaming and replay
+
+Both `wick events` and `wick system events` accept filters, since/until
+time bounds, JSON output and field templates. The managed engine retains
+256 recent container events and four live subscribers. A timed subscription
+ends even if containers are silent. Time bounds support Unix seconds
+with optional fractional seconds, whole-second UTC RFC3339 timestamps
+and simple integer hour, minute or second durations. The default output
+uses local timestamps and sorted actor attributes. Use `--format json` for
+newline-delimited JSON.
+
+Remaining event work includes full Docker date/duration syntax,
+general Go templates, HTTP chunked streams from
+external engines, and events for image, volume, network and other container
+operations. Run the offline socket regression:
+
+```sh
+python3 -B src/wick/harness/events_filter_test.py zig-out/bin/wick
+```
+
+The offline fixture compares default output, field templates and time-bound
+requests with Docker CLI 29.10.2. The engine's pure tests exercise replay
+selection and expiration. The signed ReleaseSafe runtime with the pinned
+stream kernel, two vCPUs and 2 GiB also passed create/start/die/destroy
+replay, quiet expiration, cancellation and subsequent subscription
+admission with both clients using the offline ARM64 image fixture.
+
+```sh
+python3 -B src/wick/harness/events_runtime_test.py PATH_TO_WICK PATH_TO_ARM64_FIXTURE
+```
 
 ### Context listing formats
 

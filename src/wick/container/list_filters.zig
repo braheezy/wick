@@ -144,6 +144,12 @@ fn volume(slot: *const Server, value: Str) bool {
 
 fn port(slot: *const Server, rule: *const Rule) bool {
     if (slot.state != .running) return false;
+    if (rule.kind == .expose) {
+        for (slot.detached.exposed.slice()) |target| {
+            if (!eq(rule.value, @tagName(target.protocol))) continue;
+            if (target.number >= rule.low and target.number <= rule.high) return true;
+        }
+    }
     for (slot.bindings.slice()) |binding| {
         if (!eq(rule.value, @tagName(binding.protocol))) continue;
         const number = if (rule.kind == .publish) binding.host else binding.guest;

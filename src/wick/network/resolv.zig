@@ -5,9 +5,11 @@ const std = @import("std");
 const hosts = @import("extra_hosts.zig");
 const Str = []const u8;
 pub const max_items = 32;
-pub const File = [1536]u8;
+const docker_dns = @import("dns_config.zig");
+pub const File = [docker_dns.file_bytes_max]u8;
 
 pub const Config = struct {
+    docker: bool = false,
     servers: []const Str = &.{},
     search: []const Str = &.{},
     options: []const Str = &.{},
@@ -17,8 +19,16 @@ pub const Config = struct {
     }
 
     pub fn render(self: Config, private: bool, connected: bool, buffer: *File) !Str {
+        if (self.docker and self.enabled()) {
+            const mode: docker_dns.Mode = if (private) .private else if (connected) .default else .isolated;
+            return docker_dns.render(.{
+                .nameservers = self.servers,
+                .search = self.search,
+                .options = self.options,
+            }, mode, buffer);
+        }
         if (self.search.len > max_items or self.options.len > max_items) return error.TooManyDnsEntries;
-        var writer = std.Io.Writer.fixed(buffer);
+        var writer = std.Io.Writer.fixed(buffer[0..1536]);
         if (self.servers.len > 3) return error.TooManyDnsServers;
         if (self.servers.len != 0) {
             for (self.servers) |server| {

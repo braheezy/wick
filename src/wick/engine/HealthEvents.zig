@@ -210,11 +210,12 @@ fn subscription(path: Str) !Subscriber {
             if (sub.since != null) return error.InvalidEventFilter;
             sub.since = try @import("Logs.zig").parseInstant(raw);
         } else if (std.mem.cutPrefix(u8, field, "until=")) |raw| {
-            // Historical replay only. Compose polls live deadlines locally.
             if (sub.until != null) return error.InvalidEventFilter;
             sub.until = try @import("Logs.zig").parseInstant(raw);
-            if (sub.until.? > c.clock_gettime_nsec_np(c.CLOCK_REALTIME)) return error.InvalidEventFilter;
         } else return error.InvalidEventFilter;
+    }
+    if (sub.since) |since| {
+        if (sub.until) |until| if (until < since) return error.InvalidEventFilter;
     }
     return sub;
 }
@@ -236,15 +237,34 @@ pub fn subscribe(self: *Events, fd: i32, path: Str) !void {
                 if (selected) try Server.send(fd, event.json);
             }
         }
-        if (sub.until != null) {
-            sub.close();
-            return;
+        if (sub.until) |until| {
+            if (until <= c.clock_gettime_nsec_np(c.CLOCK_REALTIME)) {
+                sub.close();
+                return;
+            }
         }
         sub.fd = fd;
         client.* = sub;
         return;
     }
     return Server.respond(fd, "409 Conflict", "{}");
+}
+
+// The lifecycle worker closes expired subscriptions even when no events arrive.
+pub fn timeout(self: *Events) i32 {
+    const now = c.clock_gettime_nsec_np(c.CLOCK_REALTIME);
+    var delay: i32 = -1;
+    for (&self.clients) |*subscriber| {
+        if (subscriber.fd < 0) continue;
+        const until = subscriber.until orelse continue;
+        if (until <= now or disconnected(subscriber.fd)) {
+            subscriber.close();
+            continue;
+        }
+        const ms: i32 = @intCast(@min(std.math.maxInt(i32), (until - now - 1) / std.time.ns_per_ms + 1));
+        if (delay < 0 or ms < delay) delay = ms;
+    }
+    return delay;
 }
 
 fn emit(self: *Events, server: *const Server, kind: Action, action: Str) void {
@@ -426,4 +446,44 @@ test "events retain large image labels together with native project metadata" {
     var sub = try subscription("/events?filters={\"label\":[\"version\",\"com.docker.compose.service=api\"]}");
     defer sub.close();
     try t.expect(try sub.matches(event));
+}
+
+// An expired replay returns only events in the requested range. A future
+// deadline releases the retained socket even if no additional events arrive.
+test "event time windows bound replay and expire silent subscribers" {
+    const t = std.testing;
+    var events = Events{};
+    defer events.deinit();
+    var server = Server{ .listener = -1 };
+    events.lifecycle(&server, .create);
+    events.lifecycle(&server, .start);
+    events.history[0].?.ns = 1;
+    events.history[1].?.ns = 2;
+    var pair: [2]i32 = undefined;
+    try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    defer Server.close(pair[0]);
+    defer Server.close(pair[1]);
+    try events.subscribe(pair[0], "/events?since=0.000000002&until=0.000000002");
+    try t.expect(!events.retains(pair[0]));
+    // The request handler releases the socket after replay.
+    var bytes: [8192]u8 = undefined;
+    const count = c.recv(pair[1], &bytes, bytes.len, c.MSG_DONTWAIT);
+    try t.expect(count > 0);
+    const body = bytes[0..@intCast(count)];
+    try t.expect(std.mem.indexOf(u8, body, "\"Action\":\"start\"") != null);
+    try t.expect(std.mem.indexOf(u8, body, "\"Action\":\"create\"") == null);
+
+    var live: [2]i32 = undefined;
+    try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &live));
+    defer Server.close(live[1]);
+    var route: [128]u8 = undefined;
+    const future = c.clock_gettime_nsec_np(c.CLOCK_REALTIME) / std.time.ns_per_s + 60;
+    try events.subscribe(live[0], try std.fmt.bufPrint(&route, "/events?until={d}", .{future}));
+    try t.expect(events.retains(live[0]));
+    try t.expect(events.timeout() > 0);
+    events.clients[0].until = 0;
+    try t.expectEqual(-1, events.timeout());
+    try t.expect(!events.retains(live[0]));
+    try t.expectError(error.InvalidEventFilter, subscription("/events?until=1&until=2"));
+    try t.expectError(error.InvalidEventFilter, subscription("/events?since=2&until=1"));
 }

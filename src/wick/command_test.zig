@@ -23,6 +23,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         if (std.os.linux.getpid() != 1) return error.MissingPidNamespace;
         return std.Io.File.stdout().writeStreamingAll(io, "ready\n");
     }
+    // PID 1 ignores default SIGTERM. USR1 exercises the graceful path.
+    if (std.mem.eql(u8, arg, "stop-timeout")) return waitForSignal(io, .USR1);
     if (std.mem.eql(u8, arg, "bind-prime")) return;
     if (std.mem.eql(u8, arg, "bind-pipeline")) {
         return @import("harness/bind_pipeline.zig").run(io, args.next() orelse return error.NoSize);
@@ -172,16 +174,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         try std.Io.File.stdout().writeStreamingAll(io, result);
         return;
     }
-    if (std.mem.eql(u8, arg, "scale")) {
-        if (std.os.linux.sigaction(.TERM, &.{
-            .handler = .{ .handler = terminate },
-            .mask = std.posix.sigemptyset(),
-            .flags = 0,
-        }, null) != 0) return error.SignalHandler;
-        try std.Io.File.stdout().writeStreamingAll(io, "ready\n");
-        try std.Io.sleep(io, .fromSeconds(60), .awake);
-        return error.MissedStop;
-    }
+    if (std.mem.eql(u8, arg, "scale")) return waitForSignal(io, .TERM);
     if (std.mem.eql(u8, arg, "service")) {
         try std.Io.File.stdout().writeStreamingAll(io, "service started\nsecond line\n");
         try std.Io.File.stderr().writeStreamingAll(io, "diagnostic\n");
@@ -204,6 +197,17 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
     try std.Io.File.stdout().writeStreamingAll(io, arg);
     try std.Io.File.stdout().writeStreamingAll(io, "\n");
+}
+
+fn waitForSignal(io: std.Io, signal: std.os.linux.SIG) !void {
+    if (std.os.linux.sigaction(signal, &.{
+        .handler = .{ .handler = terminate },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    }, null) != 0) return error.SignalHandler;
+    try std.Io.File.stdout().writeStreamingAll(io, "ready\n");
+    try std.Io.sleep(io, .fromSeconds(60), .awake);
+    return error.MissedStop;
 }
 
 // Linux v6.12 fs/read_write.c do_sendfile and drivers/char/mem.c
