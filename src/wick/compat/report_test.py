@@ -100,6 +100,21 @@ class Reports(unittest.TestCase):
         self.assertEqual(score(254, 254), "100% (254/254)")
         self.assertNotIn("100", score(2999, 3000).split("%")[0])
 
+    def test_scope_omits_only_explicit_exclusions(self):
+        missing = dict(handler="unsupported", accepted=[], unsupported=["other"], delegated=[])
+        rows = {
+            "swarm": missing,
+            "swarm init": dict(missing, scope="excluded", excluded_flags=["other"]),
+            "run": dict(missing, handler="engine", accepted=["tty"], excluded_flags=["other"]),
+            "push": missing,
+            "build": dict(missing, handler="build", unsupported=[], delegated=["tag", "output"]),
+        }
+        self.assertEqual(cli_scores(rows, ["tag"]), ("50% (2/4)", "33% (2/6)"))
+        self.assertEqual(cli_scores(rows, ["tag"], scoped=True), ("67% (2/3)", "50% (2/4)"))
+        fields = dict(version="ignored", image="partial", deploy="excluded", other="unsupported")
+        self.assertEqual(field_score(fields, scoped=True), "33% (1/3)")
+        self.assertEqual(field_score(dict(deploy="excluded"), scoped=True), "—")
+
     def test_buildx(self):
         buildx = self.data["buildx"]
         self.assertIn("print", buildx["commands"]["bake"]["accepted"])

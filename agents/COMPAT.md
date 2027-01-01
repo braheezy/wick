@@ -16,7 +16,7 @@ See [checkpoint start](CLI.md#docker-checkpoint-start).
 ## Deliberately unsupported features
 
 Wick targets local Linux containers in a managed VM on Apple Silicon Macs.
-Entries marked **excluded** remain in the totals and receive no credit.
+Entries marked **excluded** count only in the full upstream totals and receive no credit.
 Skip them when choosing compatibility work. Other gaps have no implied delivery date.
 
 - Swarm cluster management is outside the local runtime. Local Compose secrets and configs are separate.

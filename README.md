@@ -25,18 +25,31 @@ Median latency on a warm VM, lower is better.
 <!-- wick-compat:start -->
 ## Compatibility
 
-| CLI | Commands | Flags |
+| Coverage | In scope | Full upstream |
 | --- | ---: | ---: |
-| Docker | 55% (89/163) | 49% (555/1138) |
-| Compose | 100% (40/40) | 99.6% (253/254) |
-| Buildx (including Bake) | 32% (10/31) | 17% (47/282) |
+| Docker commands | 71% (89/125) | 55% (89/163) |
+| Docker flags | 69% (555/810) | 49% (555/1138) |
+| Compose commands | 100% (40/40) | 100% (40/40) |
+| Compose flags | 100% (253/253) | 99.6% (253/254) |
+| Buildx (including Bake) commands | 32% (10/31) | 32% (10/31) |
+| Buildx (including Bake) flags | 17% (47/282) | 17% (47/282) |
+| Compose YAML keys | 99.6% (253/254) | 76% (253/333) |
+| Bake HCL/JSON target attributes | 81% (25/31) | 81% (25/31) |
 
-| File format | Fields |
-| --- | ---: |
-| Compose YAML · all declared keys | 76% (253/333) |
-| Bake HCL/JSON · target attributes | 81% (25/31) |
+The **In scope** column excludes the features listed below. **Full upstream** keeps
+them in the totals. Both use pinned versions, count partial support and count flags
+separately for each command.
+Compose ignores the obsolete `version` key, so it receives no credit in either column.
+[See supported workflows and limits](agents/COMPAT.md).
 
-Counts include partial support and retain deliberately unsupported features in the totals. Flags count per command. [See what works and where support stops](agents/COMPAT.md).
+### Out of scope
+
+Wick runs local Linux containers in a managed VM on Apple Silicon Macs.
+
+- Docker Swarm commands (`config`, `node`, `secret`, `service`, `stack`, `swarm`) and Compose `deploy`. Local Compose configs and secrets are supported.
+- Docker Model Runner, including Compose `models` and `config --models`.
+- Windows CPU and I/O controls and credential specifications.
+- Custom container runtimes, GPU passthrough and physical disk I/O controls, including Compose `blkio_config`.
 <!-- wick-compat:end -->
 
 ## Architecture

@@ -28,42 +28,64 @@ def score(count, total):
     return f"{percent} ({count}/{total})"
 
 
-def cli_scores(rows, build_flags=()):
+def cli_scores(rows, build_flags=(), *, scoped=False):
     parents = {path.rpartition(" ")[0] for path in rows}
     leaves = [row for path, row in rows.items() if path != "global" and path not in parents]
+    if scoped:
+        leaves = [row for row in leaves if row.get("scope") != "excluded"]
     handled = sum(row["handler"] != "unsupported" for row in leaves)
     accepted = total = 0
     for row in leaves:
         accepted += len(row["accepted"]) + len(set(row["delegated"]).intersection(build_flags))
         total += len(row["accepted"]) + len(row["unsupported"]) + len(row["delegated"])
+        if scoped:
+            total -= len(row.get("excluded_flags", ()))
     return score(handled, len(leaves)), score(accepted, total)
 
 
-def field_score(*scopes):
+def field_score(*scopes, scoped=False):
     statuses = [status for scope in scopes for status in scope.values()]
+    if scoped:
+        statuses = [status for status in statuses if status != "excluded"]
     return score(sum(status in ("partial", "supported") for status in statuses), len(statuses))
 
 
 def summary(data):
-    build_flags = data["buildx"]["commands"]["build"]["accepted"]
-    docker = cli_scores(data["docker"]["commands"], build_flags)
-    compose = cli_scores(data["compose"]["commands"])
-    buildx = cli_scores(data["buildx"]["commands"])
+    lines = [
+        "## Compatibility", "",
+        "| Coverage | In scope | Full upstream |",
+        "| --- | ---: | ---: |",
+    ]
+    for key, label in (("docker", "Docker"), ("compose", "Compose"), ("buildx", "Buildx (including Bake)")):
+        rows = data[key]["commands"]
+        delegated = data["buildx"]["commands"]["build"]["accepted"] if key == "docker" else ()
+        full = cli_scores(rows, delegated)
+        scoped = cli_scores(rows, delegated, scoped=True)
+        for metric, local, upstream in zip(("commands", "flags"), scoped, full):
+            lines.append(f"| {label} {metric} | {local} | {upstream} |")
+
     model = data["model"]
-    return f"""## Compatibility
+    for label, fields in (
+        ("Compose YAML keys", (model["project"], model["service"], model["nested"])),
+        ("Bake HCL/JSON target attributes", (data["buildx"]["targets"],)),
+    ):
+        lines.append(f"| {label} | {field_score(*fields, scoped=True)} | {field_score(*fields)} |")
 
-| CLI | Commands | Flags |
-| --- | ---: | ---: |
-| Docker | {docker[0]} | {docker[1]} |
-| Compose | {compose[0]} | {compose[1]} |
-| Buildx (including Bake) | {buildx[0]} | {buildx[1]} |
-
-| File format | Fields |
-| --- | ---: |
-| Compose YAML · all declared keys | {field_score(model["project"], model["service"], model["nested"])} |
-| Bake HCL/JSON · target attributes | {field_score(data["buildx"]["targets"])} |
-
-Counts include partial support and retain deliberately unsupported features in the totals. Flags count per command. [See what works and where support stops](agents/COMPAT.md)."""
+    lines.extend([
+        "",
+        "The **In scope** column excludes the features listed below. **Full upstream** keeps",
+        "them in the totals. Both use pinned versions, count partial support and count flags",
+        "separately for each command.",
+        "Compose ignores the obsolete `version` key, so it receives no credit in either column.",
+        "[See supported workflows and limits](agents/COMPAT.md).", "",
+        "### Out of scope", "",
+        "Wick runs local Linux containers in a managed VM on Apple Silicon Macs.", "",
+        "- Docker Swarm commands (`config`, `node`, `secret`, `service`, `stack`, `swarm`) and Compose `deploy`. Local Compose configs and secrets are supported.",
+        "- Docker Model Runner, including Compose `models` and `config --models`.",
+        "- Windows CPU and I/O controls and credential specifications.",
+        "- Custom container runtimes, GPU passthrough and physical disk I/O controls, including Compose `blkio_config`.",
+    ])
+    return "\n".join(lines)
 
 
 def replace_summary(text, block):
@@ -132,7 +154,7 @@ def details(data):
         "See [checkpoint start](CLI.md#docker-checkpoint-start).", "",
         "## Deliberately unsupported features", "",
         "Wick targets local Linux containers in a managed VM on Apple Silicon Macs.",
-        "Entries marked **excluded** remain in the totals and receive no credit.",
+        "Entries marked **excluded** count only in the full upstream totals and receive no credit.",
         "Skip them when choosing compatibility work. Other gaps have no implied delivery date.", "",
         "- Swarm cluster management is outside the local runtime. Local Compose secrets and configs are separate.",
         "- Native Compose rejects `deploy`. Set `scale`, `mem_limit`, `cpus` and `pids_limit` directly on services.",
