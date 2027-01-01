@@ -87,6 +87,36 @@ and gateway across retained-root restarts. Native Compose reserves the
 project's static addresses before allocating dynamic addresses. A named
 Docker bridge stores its IPAM configuration in the existing network record.
 
+For example, reserve a bridge and bind published ports to loopback by default.
+
+```sh
+wick network create --scope local --attachable --ipv4 --ipam-driver default \
+  --subnet 172.27.0.0/24 --gateway 172.27.0.2 --ip-range 172.27.0.64/28 \
+  --aux-address router=172.27.0.64 --aux-address db=172.27.0.72 \
+  -o com.docker.network.bridge.host_binding_ipv4=127.0.0.1 lab
+wick network inspect lab
+```
+
+The first automatic lease is 172.27.0.65. Static addresses can be outside
+the dynamic range but must be usable in the parent subnet. Both static and
+dynamic assignments skip auxiliary reservations. The bridge accepts up to
+128 named addresses in 4096 bytes of encoded JSON. Names reserve addresses
+without creating DNS entries. The range, reservations, attachable flag and
+binding default survive Engine restart. Standalone containers can join the
+local bridge even when `--attachable=false`, as with Docker local bridges.
+
+The supported scope is local, IPAM uses the default driver and IPv4 must
+stay enabled. The only bridge `--opt` (`-o`) is
+`com.docker.network.bridge.host_binding_ipv4`. Use 127.0.0.1 for loopback
+or 0.0.0.0 for all interfaces. This applies to `-P` and `-p` without a host
+address. Explicit host addresses take priority.
+
+The wire reference is Docker CLI v29.10.2 `cli/command/network/create.go`
+and Engine API v1.52 NetworkCreate and NetworkInspect. Run
+`python3 -B src/wick/harness/network_list_test.py zig-out/bin/wick` to
+compare requests over a disposable socket. The managed guest test in
+`src/wick/harness/ipam_test.py` covers lease allocation and restart.
+
 Linux configures the project address on the service veth alongside its
 internal transport address. The project subnet is connected in the service
 namespace. PID 1 holds only the gateway /32 on the bridge, avoiding an

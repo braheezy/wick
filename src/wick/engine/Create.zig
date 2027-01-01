@@ -329,10 +329,10 @@ fn network(ctx: *Create) !Progress {
     const publishable = if (self.pool != null) (private and !internal_only) or default_network else !std.mem.eql(u8, net, "none");
     const can_publish = self.nat != null and image_run and publishable;
     if (try ctx.resourceLimits()) |reply| return reply;
+    ctx.external = external;
     if (try ctx.resolvePorts(can_publish) != .proceed) return .replied;
     const online = can_publish or ctx.detached.host_network;
     try ctx.validateVIP(private);
-    ctx.external = external;
     ctx.private = private;
     ctx.online = online;
     ctx.preferPorts() catch return reject(ctx.fd, "400 Bad Request", "{\"message\":\"invalid port preference\"}");
@@ -355,7 +355,7 @@ fn validateVIP(ctx: *const Create, private: bool) !void {
 fn resolvePorts(ctx: *Create, allowed: bool) !Progress {
     const host = ctx.value.HostConfig;
     const detached = &ctx.detached;
-    const fallback = if (ctx.joined) |bridge| bridge.binding_default else null;
+    const fallback = if (ctx.external) ctx.selectedBridge().binding_default else null;
     ctx.bindings = publish.parseWithDefault(host, allowed, fallback) catch
         return reject(ctx.fd, "400 Bad Request", "{\"message\":\"unsupported port mapping\"}");
     detached.exposed = @import("../network/Exposed.zig").parse(ctx.value.ExposedPorts, ctx.bindings.slice()) catch
@@ -383,7 +383,7 @@ fn resolvePorts(ctx: *Create, allowed: bool) !Progress {
             .ignore_unknown_fields = true,
         });
         if (config.config) |defaults| try detached.exposed.inherit(defaults.ExposedPorts);
-        try ctx.bindings.publishAll(&detached.exposed, allowed);
+        try ctx.bindings.publishAll(&detached.exposed, allowed, fallback);
         ctx.expected_manifest = digest;
     }
     return .proceed;
@@ -628,7 +628,10 @@ fn assignment(ctx: *Create) !?ipv4.Request {
 fn assignAddress(ctx: *Create) !void {
     const single = try ctx.assignment();
     if (single) |req| try ctx.assignLane(if (ctx.external) ctx.selectedBridge().lane else 0, req);
-    if (ctx.joined) |bridge| try ctx.detached.auxiliary.inherit(bridge.lane, bridge.auxiliary);
+    if (ctx.external) {
+        const bridge = ctx.selectedBridge();
+        try ctx.detached.auxiliary.inherit(bridge.lane, bridge.auxiliaryView());
+    }
     if (ctx.value.WickAuxAddresses != null and (ctx.external or ctx.value.WickCompose == null)) return error.InvalidAuxAddresses;
     const owner = ctx.value.WickCompose orelse return;
     for (owner.allocations, 0..) |entry, i| {
@@ -739,7 +742,10 @@ fn endpoints(ctx: *Create) !Progress {
 fn storeBindingDefaults(ctx: *Create) !void {
     const detached = &ctx.detached;
     detached.binding_defaults = @splat(null);
-    if (ctx.joined) |bridge| detached.binding_defaults[bridge.lane] = bridge.binding_default;
+    if (ctx.external) {
+        const bridge = ctx.selectedBridge();
+        detached.binding_defaults[bridge.lane] = bridge.binding_default;
+    }
     const input = ctx.value.WickBindingDefaults orelse return;
     const owner = ctx.value.WickCompose orelse return error.InvalidNetworkName;
     if (ctx.external or !ctx.private) return error.InvalidNetworkName;
@@ -1399,4 +1405,42 @@ test "VolumesFrom pins project mounts, narrows access and excludes private grant
     try t.expectError(error.MissingVolumeProvider, ctx.mountsPlan());
     config.HostConfig.VolumesFrom = &.{id ++ ":xx"};
     try t.expectError(error.UnsupportedMount, ctx.mountsPlan());
+}
+
+test "stored Docker bridge constrains automatic and static addresses and port bindings" {
+    const t = std.testing;
+    var server = Server{ .listener = -1, .number = '1' };
+    // Safety: init populates both records before lookup.
+    var pool: @import("Pool.zig") = undefined;
+    try pool.init(t.allocator, &server, 2);
+    defer pool.deinit(t.allocator);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const subnet = try ipv4.Pool.init("172.28.0.0/24", null);
+    @memcpy(pool.bridge.network[0..3], "lab");
+    pool.bridge.length = 3;
+    pool.bridge.subnet = subnet;
+    pool.bridge.binding_default = .loopback;
+    try pool.bridge.reservations.save(.{
+        .pool = subnet,
+        .dynamic = try ipv4.Range.init(subnet, "172.28.0.64/30"),
+        .reserved = &.{try ipv4.parse("172.28.0.64")},
+    });
+    const json = "{\"router\":\"172.28.0.64\"}";
+    @memcpy(pool.bridge.aux_bytes[0..json.len], json);
+    pool.bridge.aux_len = json.len;
+    var config = Config{ .Image = "alpine", .HostConfig = .{ .NetworkMode = "lab" } };
+    var ctx = Create{ .slot = &server, .fd = -1, .value = &config, .image_run = true, .fixture = null, .connected = false };
+    try t.expectEqual(Progress.proceed, try ctx.network());
+    try ctx.assignAddress();
+    defer ctx.detached.auxiliary.clear();
+    try t.expectEqual(try ipv4.parse("172.28.0.65"), ctx.detached.endpoints[0].?.ip);
+    try t.expectEqualStrings(json, ctx.detached.auxiliary.lanes[0].json);
+    try ctx.storeBindingDefaults();
+    try t.expectEqual(publish.Address.loopback, ctx.detached.binding_defaults[0].?);
+    config.NetworkingConfig = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"EndpointsConfig":{"lab":{"IPAMConfig":{"IPv4Address":"172.28.0.64"}}}}
+    , .{});
+    try t.expectError(error.DuplicateIPAddress, ctx.assignment());
 }

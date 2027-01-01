@@ -72,6 +72,10 @@ const Page = struct {
         if (rows) |commands| try self.list(commands);
         try self.footer(path, item);
         try self.options(path, item);
+        if (path.len == 2 and eq(u8, path[0], "network") and eq(u8, path[1], "create")) {
+            try self.heading("Bridge options");
+            try createOptions(self.out, .@"network create");
+        }
     }
 
     fn imageToolOptions(self: Page, item: Row) !void {
@@ -516,7 +520,7 @@ fn genericHelp(a: std.mem.Allocator, args: Args) !?Str {
     });
 }
 
-// Use the parser's generated registrations for all create/run paths.
+// Use the parser's generated registrations for container and network creation.
 fn createOptions(writer: *std.Io.Writer, command: @import("../compat/flags.zig").Command) !void {
     const schema = @import("../compat/flags.zig");
     for (schema.tables[@backingInt(command)].flags) |spec| {

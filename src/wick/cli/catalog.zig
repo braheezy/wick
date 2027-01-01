@@ -24,7 +24,7 @@ pub const root = [_]Row{
 };
 pub const network = [_]Row{
     .{ .name = "Commands", .summary = "" },
-    .{ .name = "create", .summary = "Reserve the VM's shared bridge", .syntax = "[--label KEY=VALUE] NAME" },
+    .{ .name = "create", .summary = "Reserve the VM's shared bridge", .syntax = "[OPTIONS] NAME" },
     .{ .name = "inspect", .summary = "Show the bridge and running members", .syntax = "[--format TEMPLATE] NETWORK" },
     .{ .name = "ls", .summary = "List reserved networks", .syntax = "[--filter FILTER] [--format TEMPLATE]" },
     .{ .name = "rm", .summary = "Remove an unused network", .syntax = "NETWORK" },

@@ -5,6 +5,17 @@ const HostConfig = @import("../container/mount.zig").HostConfig;
 pub const Protocol = enum { tcp, udp };
 pub const Defaults = [8]?Address;
 pub const binding_key = "com.docker.network.bridge.host_binding_ipv4";
+// Docker CLI v29.10.2 network create -o and Engine v1.52 NetworkCreate.Options.
+pub fn bindingDefault(options: ?std.json.Value) !?Address {
+    const map = options orelse return null;
+    if (map != .object) return error.UnsupportedNetwork;
+    if (map.object.count() == 0) return null;
+    if (map.object.count() != 1) return error.UnsupportedNetwork;
+    const address = map.object.get(binding_key) orelse return error.UnsupportedNetwork;
+    if (address != .string or address.string.len == 0) return error.UnsupportedIP;
+    return try Address.parseIp(address.string);
+}
+
 pub const Address = enum {
     loopback,
     wildcard,
@@ -187,7 +198,7 @@ pub const Set = struct {
 
     // -P is explicit authorization for all declared targets without an
     // explicit host binding. Reserve each listener in the existing budget.
-    pub fn publishAll(self: *Set, targets: *const Exposed, allowed: bool) !void {
+    pub fn publishAll(self: *Set, targets: *const Exposed, allowed: bool, fallback: ?Address) !void {
         if (!allowed) return error.UnsupportedPublish;
         for (targets.slice()) |target| {
             if (self.hasTarget(target)) continue;
@@ -197,7 +208,7 @@ pub const Set = struct {
                 .sctp => return error.UnsupportedProtocol,
             };
             try self.request(.{
-                .address = .wildcard,
+                .address = fallback orelse .wildcard,
                 .host = 0,
                 .guest = target.number,
                 .protocol = protocol,
@@ -476,14 +487,17 @@ test "publish all respects explicit targets, limits and protocol" {
     try targets.addSpec("53/udp");
     var bindings = Set{};
     try bindings.append(.{ .host = 8080, .guest = 80 });
-    try t.expectError(error.UnsupportedPublish, bindings.publishAll(&targets, false));
-    try bindings.publishAll(&targets, true);
+    try t.expectError(error.UnsupportedPublish, bindings.publishAll(&targets, false, null));
+    try bindings.publishAll(&targets, true, null);
     try t.expectEqual(3, bindings.len);
     try t.expectEqual(Binding{ .host = 8080, .guest = 80 }, bindings.entries[0]);
     try t.expectEqual(Binding{ .address = .wildcard, .host = 0, .guest = 81 }, bindings.entries[1]);
     try t.expectEqual(Binding{ .address = .wildcard, .host = 0, .guest = 53, .protocol = .udp }, bindings.entries[2]);
+    var local = Set{};
+    try local.publishAll(&targets, true, .loopback);
+    for (local.slice()) |entry| try t.expectEqual(Address.loopback, entry.address);
     try targets.addSpec("82/sctp");
-    try t.expectError(error.UnsupportedProtocol, bindings.publishAll(&targets, true));
+    try t.expectError(error.UnsupportedProtocol, bindings.publishAll(&targets, true, null));
     const json = try std.json.Stringify.valueAlloc(t.allocator, Ports{
         .bindings = bindings.slice()[0..1],
         .exposed = targets.slice(),
@@ -496,5 +510,5 @@ test "publish all respects explicit targets, limits and protocol" {
     var many = Exposed{};
     try many.addSpec("1000-1008");
     var fresh = Set{};
-    try t.expectError(error.TooManyPorts, fresh.publishAll(&many, true));
+    try t.expectError(error.TooManyPorts, fresh.publishAll(&many, true, null));
 }

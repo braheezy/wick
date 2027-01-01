@@ -10,6 +10,8 @@ const wire = @import("../compose/wire.zig");
 const discovery = @import("discovery.zig");
 const Bridge = @This();
 const ipv4 = @import("ipam.zig");
+const publish = @import("publish.zig");
+const Auxiliary = @import("Auxiliary.zig");
 const Str = []const u8;
 const eql = std.mem.eql;
 const prefix = "com.docker.compose.";
@@ -18,7 +20,11 @@ internal: bool = false,
 attachable: bool = false,
 lane: u3 = 0,
 reservations: ipv4.Reservations = .{},
-auxiliary: @import("Auxiliary.zig").View = .{},
+// Native views borrow endpoint metadata. A stored bridge must survive
+// both the request arena and value copies during restore.
+auxiliary: Auxiliary.View = .{},
+aux_bytes: [4096]u8 = @splat(0),
+aux_len: usize = 0,
 subnet: ?ipv4.Pool = null,
 created_ns: i96 = 0,
 id: [64]u8 = undefined,
@@ -74,19 +80,37 @@ fn emptyOptions(value: ?std.json.Value) bool {
     return options == .object and options.object.count() == 0;
 }
 
+pub fn auxiliaryView(self: *const Bridge) Auxiliary.View {
+    if (self.aux_len == 0) return self.auxiliary;
+    return .{ .json = self.aux_bytes[0..self.aux_len] };
+}
+
+fn configurePool(self: *Bridge, row: std.json.Value) !void {
+    const pool = try ipv4.config(row, false);
+    const aux = row.object.get("AuxiliaryAddresses");
+    const limits = try ipv4.parseConstraints(pool, row.object.get("IPRange"), aux);
+    self.subnet = pool;
+    try self.reservations.save(.{ .pool = pool, .dynamic = limits.dynamic, .reserved = limits.addresses[0..limits.count] });
+    if (aux) |value| {
+        var out = std.Io.Writer.fixed(&self.aux_bytes);
+        try std.json.Stringify.value(value, .{}, &out);
+        self.aux_len = out.buffered().len;
+    }
+}
+
 fn configure(request: Create, nonce: [32]u8) !Bridge {
     if ((request.Driver.len != 0 and !eql(u8, request.Driver, "bridge")) or
         (request.Scope.len != 0 and !eql(u8, request.Scope, "local")) or
         request.Internal or request.Ingress or
-        request.ConfigOnly or request.ConfigFrom != null or !emptyOptions(request.Options) or
+        request.ConfigOnly or request.ConfigFrom != null or
         (request.EnableIPv6 orelse false) or !(request.EnableIPv4 orelse true))
         return error.UnsupportedNetwork;
-    var subnet: ?ipv4.Pool = null;
+    var result = Bridge{ .attachable = request.Attachable, .binding_default = try publish.bindingDefault(request.Options), .id = std.fmt.bytesToHex(nonce, .lower) };
     if (request.IPAM) |ipam| {
         if ((ipam.Driver.len != 0 and !eql(u8, ipam.Driver, "default")) or !emptyOptions(ipam.Options)) return error.UnsupportedNetwork;
         if (ipam.Config) |config| {
             if (config.len > 1) return error.UnsupportedIPAM;
-            if (config.len == 1) subnet = try ipv4.config(config[0], false);
+            if (config.len == 1) try result.configurePool(config[0]);
         }
     }
     try wire.validateNetwork(request.Name);
@@ -109,7 +133,6 @@ fn configure(request: Create, nonce: [32]u8) !Bridge {
         try labels.validate(map);
     } else if (project.len > 63 or (try label(map, prefix ++ "network")).len == 0)
         return error.UnsupportedNetwork;
-    var result = Bridge{ .attachable = request.Attachable, .subnet = subnet, .id = std.fmt.bytesToHex(nonce, .lower) };
     var out = std.Io.Writer.fixed(&result.metadata);
     try std.json.Stringify.value(std.json.Value{ .object = map }, .{}, &out);
     result.metadata_len = out.buffered().len;
@@ -448,7 +471,7 @@ const Members = struct {
 };
 
 fn describe(self: *const Bridge, pool: *const Pool, fd: i32, list: bool) !void {
-    const bytes = try std.heap.smp_allocator.alloc(u8, 8192 + self.auxiliary.json.len + pool.all().len * 256);
+    const bytes = try std.heap.smp_allocator.alloc(u8, 8192 + self.auxiliaryView().json.len + pool.all().len * 256);
     defer std.heap.smp_allocator.free(bytes);
     var out = std.Io.Writer.fixed(bytes);
     if (list) try out.writeByte('[');
@@ -468,7 +491,7 @@ fn writeView(self: *const Bridge, pool: *const Pool, out: *std.Io.Writer) !void 
         .Subnet = range.cidrText(&cidr),
         .Gateway = ipv4.text(&gateway, range.gateway),
         .IPRange = if (self.reservations.dynamic) |r| try r.cidrText(&dynamic) else null,
-        .AuxiliaryAddresses = if (self.auxiliary.json.len == 0) null else self.auxiliary,
+        .AuxiliaryAddresses = if (self.auxiliaryView().json.len == 0) null else self.auxiliaryView(),
     };
     try std.json.Stringify.value(.{
         .Id = &self.id,
@@ -698,4 +721,47 @@ test "native network inspection includes only attached running endpoints on each
     try t.expectEqualStrings("demo_db", nativeViews(&pool)[1].?.bridge().name());
     peer.state = .exited;
     try t.expect(nativeViews(&pool)[1] == null);
+}
+
+test "network create persists IPAM reservations and publishes them after restore" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = Store{ .io = t.io, .allocator = t.allocator, .dir = tmp.dir };
+    const body =
+        \\{"Name":"lab","Attachable":true,"Options":{"com.docker.network.bridge.host_binding_ipv4":"127.0.0.1"},
+        \\"IPAM":{"Config":[{"Subnet":"172.27.0.0/24","IPRange":"172.27.0.64/28",
+        \\"AuxiliaryAddresses":{"router":"172.27.0.64","db":"172.27.0.72"}}]}}
+    ;
+    {
+        const input = try std.json.parseFromSlice(Create, t.allocator, body, .{});
+        defer input.deinit();
+        const b = try configure(input.value, @splat(5));
+        try b.save(store, body);
+    }
+    const b = try restore(store);
+    try t.expect(b.attachable);
+    try t.expectEqual(publish.Address.loopback, b.binding_default.?);
+    try t.expectEqual(2, b.reservations.count);
+    const pool = b.subnet.?;
+    try t.expectEqual(try ipv4.parse("172.27.0.65"), try pool.nextIn(b.reservations.dynamic, b.reservations.addresses[0..2]));
+    try t.expectEqualStrings("{\"router\":\"172.27.0.64\",\"db\":\"172.27.0.72\"}", b.auxiliaryView().json);
+}
+
+test "bridge rejects bad IPAM and unknown network options from Engine clients" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]Str{
+        "{\"Subnet\":\"172.27.0.0/24\",\"IPRange\":\"172.28.0.0/26\"}",
+        "{\"Subnet\":\"172.27.0.0/24\",\"AuxiliaryAddresses\":{\"a\":\"172.27.0.1\"}}",
+        "{\"Subnet\":\"172.27.0.0/24\",\"AuxiliaryAddresses\":{\"a\":\"172.27.0.2\",\"b\":\"172.27.0.2\"}}",
+        "{\"Subnet\":\"172.27.0.0/24\",\"AuxiliaryAddresses\":[]}",
+    }) |raw| {
+        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+        if (configure(.{ .Name = "lab", .IPAM = .{ .Config = &.{row} } }, @splat(0))) |_| return error.AcceptedInvalidIPAM else |_| {}
+    }
+    const bad = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"unsupported\":\"1\"}", .{});
+    try t.expectError(error.UnsupportedNetwork, configure(.{ .Name = "lab", .Options = bad }, @splat(0)));
 }

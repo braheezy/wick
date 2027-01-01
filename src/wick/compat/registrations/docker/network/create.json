@@ -1,1 +1,1 @@
-{"flags": ["driver", "gateway", "label", "subnet"]}
+{"flags": ["attachable", "aux-address", "driver", "gateway", "ip-range", "ipam-driver", "ipv4", "label", "opt", "scope", "subnet"], "allow_false": ["attachable", "ipv4"]}

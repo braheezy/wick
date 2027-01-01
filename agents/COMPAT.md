@@ -1334,15 +1334,15 @@ None
 </details>
 
 <details>
-<summary>network create — 4 of 17 flags accepted</summary>
+<summary>network create — 11 of 17 flags accepted</summary>
 
 **Accepted**
 
-`--driver`, `--gateway`, `--label`, `--subnet`
+`--attachable`, `--aux-address`, `--driver`, `--gateway`, `--ip-range`, `--ipam-driver`, `--ipv4`, `--label`, `--opt`, `--scope`, `--subnet`
 
 **Unsupported**
 
-`--attachable`, `--aux-address`, `--config-from`, `--config-only`, `--ingress`, `--internal`, `--ip-range`, `--ipam-driver`, `--ipam-opt`, `--ipv4`, `--ipv6`, `--opt`, `--scope`
+`--config-from`, `--config-only`, `--ingress`, `--internal`, `--ipam-opt`, `--ipv6`
 
 </details>
 

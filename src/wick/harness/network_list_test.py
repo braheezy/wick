@@ -36,6 +36,11 @@ class Engine(BaseHTTPRequestHandler):
         assert self.path == "/_ping", self.path
         self.reply("OK")
 
+    def do_POST(self):
+        assert self.path in ("/networks/create", "/v1.52/networks/create"), self.path
+        self.server.creates.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        self.reply(dict(Id=NETWORK_ID, Warning=""), 201)
+
     def do_GET(self):
         url = urlsplit(self.path)
         if url.path == "/_ping":
@@ -52,6 +57,7 @@ def exercise(binary, root):
     sock = root / "api.sock"
     env = dict(HOME=str(root), PATH=os.environ["PATH"], DOCKER_HOST=f"unix://{sock}")
     with socketserver.UnixStreamServer(str(sock), Engine) as server:
+        server.creates = []
         worker = threading.Thread(target=server.serve_forever)
         worker.start()
         try:
@@ -59,6 +65,26 @@ def exercise(binary, root):
                 return subprocess.check_output([prefix, "network", *args], env=env,
                                                text=True, timeout=10).strip()
 
+            for prefix in ("docker", binary):
+                assert run(prefix, "create", "--scope=local", "--attachable=false", "--attachable",
+                           "--ipv4=true", "--ipam-driver=default", "--subnet=172.27.0.0/24",
+                           "--ip-range", "172.27.0.64/28", "--gateway", "172.27.0.2",
+                           "--aux-address", "router=172.27.0.64", "--aux-address=db=172.27.0.72",
+                           "-o", "com.docker.network.bridge.host_binding_ipv4=127.0.0.1",
+                           "--label", "team=test", "lab") == NETWORK_ID
+            stock, native = server.creates
+            for key in ("Name", "Scope", "Attachable", "EnableIPv4", "Options", "Labels"):
+                assert stock[key] == native[key], (key, stock, native)
+            for key in ("Driver", "Config"):
+                assert stock["IPAM"][key] == native["IPAM"][key], (stock, native)
+            assert "--ip-range" in run(binary, "create", "--help")
+            for bad in (["--ip-range=172.27.0.0/24"], ["--ipv4=false"], ["--scope=swarm"],
+                        ["--subnet=172.27.0.0/24", "--ip-range=172.28.0.0/24"],
+                        ["--subnet=172.27.0.0/24", "--aux-address=bad=172.27.0.1"],
+                        ["--ipam-driver=custom"], ["-o", "unsupported=1"]):
+                result = subprocess.run([binary, "network", "create", *bad, "bad"], env=env,
+                                        capture_output=True, timeout=10)
+                assert result.returncode and len(server.creates) == 2, bad
             for prefix in ("docker", binary):
                 for flags, expected in (
                     ((), NETWORK_ID[:12]),
@@ -88,4 +114,4 @@ def exercise(binary, root):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir="/private/tmp") as root:
         exercise(Path(sys.argv[1]).resolve(), Path(root))
-    print("Network list ID truncation, aliases, formatting and filters passed")
+    print("Network create IPAM, bridge options, list ID truncation, aliases, formatting and filters passed")

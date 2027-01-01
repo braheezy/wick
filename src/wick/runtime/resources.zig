@@ -20,8 +20,7 @@ group: Str = "",
 cmd: Str,
 names: std.ArrayList(Str) = .empty,
 driver: ?Str = null,
-subnet: ?Str = null,
-gateway: ?Str = null,
+network: Network = .{},
 file: Str = "-",
 template: ?Str = null,
 since: ?Str = null,
@@ -115,14 +114,71 @@ fn history(o: Options, names: []const Str) !void {
     }
 }
 
-fn createBody(o: *Options, name: Str, driver: Str) !Str {
-    if (o.subnet) |subnet| {
-        const ipam = @import("../network/ipam.zig");
-        const range = try ipam.Pool.init(subnet, o.gateway);
-        var buf: [15]u8 = undefined;
-        return u.json(o.a, .{ .Name = name, .Driver = driver, .Labels = o.labels, .IPAM = .{ .Driver = "default", .Config = .{.{ .Subnet = subnet, .Gateway = ipam.text(&buf, range.gateway) }} } });
+// Docker CLI v29.10.2 cli/command/network/create.go createIPAMConfig.
+// Wick has one local IPv4 bridge, so every range must fit the same pool.
+const Network = struct {
+    subnet: ?Str = null,
+    gateway: ?Str = null,
+    dynamic: ?Str = null,
+    aux: V = .{ .object = .empty },
+    options: V = .{ .object = .empty },
+    scope: Str = "",
+    ipam_driver: Str = "default",
+    attachable: bool = false,
+    ipv4: ?bool = null,
+
+    fn option(n: *Network, a: A, args: *u.Args, arg: Str) !void {
+        const key = u.key(arg);
+        if (eq(u8, key, "--attachable")) {
+            n.attachable = !eq(u8, arg, "--attachable=false");
+        } else if (eq(u8, key, "--ipv4")) {
+            n.ipv4 = !eq(u8, arg, "--ipv4=false");
+        } else if (eq(u8, key, "--scope")) {
+            n.scope = try args.value(arg);
+        } else if (eq(u8, key, "--ipam-driver")) {
+            n.ipam_driver = try args.value(arg);
+        } else if (u.is(key, "--aux-address", "--opt")) {
+            const pair = std.mem.cutScalar(u8, try args.value(arg), '=') orelse return error.InvalidOption;
+            const target = if (eq(u8, key, "--opt")) &n.options else &n.aux;
+            try u.put(a, target, pair[0], .{ .string = pair[1] });
+        } else {
+            const dest = if (eq(u8, key, "--subnet")) &n.subnet else if (eq(u8, key, "--gateway")) &n.gateway else if (eq(u8, key, "--ip-range")) &n.dynamic else return error.InvalidOption;
+            if (dest.* != null) return error.UnsupportedIPAM;
+            dest.* = try args.value(arg);
+        }
     }
-    if (o.gateway != null) return error.InvalidSubnet;
+
+    fn body(n: *const Network, a: A, name: Str, driver: Str, labels: V) !Str {
+        if (!(n.ipv4 orelse true) or !u.is(n.scope, "", "local") or !u.is(n.ipam_driver, "", "default")) return error.UnsupportedNetwork;
+        _ = try @import("../network/publish.zig").bindingDefault(n.options);
+        const ipam = @import("../network/ipam.zig");
+        var rows = std.json.Array.init(a);
+        if (n.subnet) |subnet| {
+            const pool = try ipam.Pool.init(subnet, n.gateway);
+            const dynamic: ?V = if (n.dynamic) |cidr| .{ .string = cidr } else null;
+            _ = try ipam.parseConstraints(pool, dynamic, n.aux);
+            var row: V = .{ .object = .empty };
+            try u.put(a, &row, "Subnet", .{ .string = subnet });
+            if (n.gateway) |gateway| try u.put(a, &row, "Gateway", .{ .string = gateway });
+            if (dynamic) |cidr| try u.put(a, &row, "IPRange", cidr);
+            if (n.aux.object.count() != 0) try u.put(a, &row, "AuxiliaryAddresses", n.aux);
+            try rows.append(row);
+        } else if (n.gateway != null or n.dynamic != null or n.aux.object.count() != 0) return error.InvalidSubnet;
+        return std.json.Stringify.valueAlloc(a, .{
+            .Name = name,
+            .Driver = driver,
+            .Labels = labels,
+            .Scope = n.scope,
+            .Attachable = n.attachable,
+            .EnableIPv4 = n.ipv4,
+            .Options = n.options,
+            .IPAM = .{ .Driver = n.ipam_driver, .Config = rows.items },
+        }, .{ .emit_null_optional_fields = false });
+    }
+};
+
+fn createBody(o: *Options, name: Str, driver: Str) !Str {
+    if (eq(u8, o.group, "network")) return o.network.body(o.a, name, driver, o.labels);
     return u.json(o.a, .{ .Name = name, .Driver = driver, .Labels = o.labels });
 }
 fn parse(o: *Options, args: *u.Args) !void {
@@ -140,10 +196,8 @@ fn parse(o: *Options, args: *u.Args) !void {
             target.* = try @import("docker.zig").instant(a, try args.value(arg));
         } else if (u.is(k, "-d", "--driver")) {
             o.driver = try args.value(arg);
-        } else if (u.is(k, "--subnet", "--gateway")) {
-            const dest = if (eq(u8, k, "--subnet")) &o.subnet else &o.gateway;
-            if (dest.* != null) return error.UnsupportedIPAM;
-            dest.* = try args.value(arg);
+        } else if (eq(u8, o.group, "network") and eq(u8, o.cmd, "create") and !eq(u8, k, "--label")) {
+            try o.network.option(a, args, arg);
         } else if (u.is(k, "-o", "--output") or u.is(k, "-i", "--input")) {
             o.file = try args.value(arg);
         } else if (eq(u8, k, "--filter") or (eq(u8, k, "-f") and u.is(o.cmd, "ls", "events"))) {

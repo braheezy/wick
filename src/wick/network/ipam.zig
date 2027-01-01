@@ -187,8 +187,8 @@ pub fn config(v: V, comptime compose: bool) !Pool {
     const gateway = if (compose) "gateway" else "Gateway";
     if (v != .object) return error.InvalidSubnet;
     for (v.object.keys(), v.object.values()) |key, item| {
-        if (compose and std.mem.eql(u8, key, "aux_addresses")) continue;
-        if (compose and std.mem.eql(u8, key, "ip_range")) continue;
+        if (std.mem.eql(u8, key, if (compose) "aux_addresses" else "AuxiliaryAddresses")) continue;
+        if (std.mem.eql(u8, key, if (compose) "ip_range" else "IPRange")) continue;
         if (!std.mem.eql(u8, key, subnet) and !std.mem.eql(u8, key, gateway)) return error.UnsupportedIPAM;
         if (item != .string) return error.InvalidSubnet;
     }
@@ -225,12 +225,17 @@ const Constraints = struct {
 };
 
 pub fn constraints(pool: Pool, row: std.json.ObjectMap) !Constraints {
+    return parseConstraints(pool, row.get("ip_range"), row.get("aux_addresses"));
+}
+
+// Engine API v1.52 IPAMConfig and Compose ipam.config differ only in key names.
+pub fn parseConstraints(pool: Pool, dynamic: ?V, addresses: ?V) !Constraints {
     var result: Constraints = .{};
-    if (row.get("ip_range")) |value| {
+    if (dynamic) |value| {
         if (value != .string) return error.InvalidIPRange;
         result.dynamic = try Range.init(pool, value.string);
     }
-    const aux = row.get("aux_addresses") orelse return result;
+    const aux = addresses orelse return result;
     if (aux != .object or aux.object.count() > result.addresses.len) return error.InvalidAuxAddresses;
     for (aux.object.keys(), aux.object.values()) |name, value| {
         if (name.len == 0 or value != .string) return error.InvalidAuxAddresses;

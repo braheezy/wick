@@ -74,14 +74,16 @@ networks:
             assert run("exec", "trial-client-1", "wget", "-T", "3", "-qO-", f"http://{target}:5054").strip() == "ready"
         assert "172.20.0.2" in run("exec", "trial-client-1", "nslookup", "proxy")
         run(*stack, "down", "-t0")
-        run("network", "create", "--subnet", "192.168.34.0/29", "--gateway", "192.168.34.6", "lab")
+        run("network", "create", "--subnet", "192.168.34.0/29", "--gateway", "192.168.34.6",
+            "--ip-range", "192.168.34.4/30", "--aux-address", "router=192.168.34.4",
+            "--attachable", "--opt=com.docker.network.bridge.host_binding_ipv4=127.0.0.1", "lab")
         opts = ("run", "-d", "--network", "lab")
         command = ("busybox:1.37", "sleep", "120")
         run(*opts, "--name", "fixed", "--ip", "192.168.34.3", *command)
-        for bad in ("192.168.34.3", "192.168.34.6", "192.168.34.7", "192.168.35.1"):
+        for bad in ("192.168.34.3", "192.168.34.4", "192.168.34.6", "192.168.34.7", "192.168.35.1"):
             run(*opts, "--name", "bad", "--ip", bad, *command, fail=True)
         run(*opts, "--name", "auto", *command)
-        assert endpoint("auto", "lab")["IPAddress"] == "192.168.34.1"
+        assert endpoint("auto", "lab")["IPAddress"] == "192.168.34.5"
         assert endpoint("fixed", "lab")["Gateway"] == "192.168.34.6"
         assert "default via 192.168.34.6" in run("exec", "auto", "ip", "route")
         run("stop", "-t0", "fixed")
@@ -90,7 +92,12 @@ networks:
         assert endpoint("fixed", "lab")["IPAddress"] == "192.168.34.3"
         run("rm", "-f", "auto", "fixed")
         run("engine", "restart")
-        assert json.loads(run("network", "inspect", "lab"))[0]["IPAM"]["Config"][0]["Gateway"] == "192.168.34.6"
+        bridge = json.loads(run("network", "inspect", "lab"))[0]
+        assert bridge["Attachable"]
+        assert bridge["Options"]["com.docker.network.bridge.host_binding_ipv4"] == "127.0.0.1"
+        row = bridge["IPAM"]["Config"][0]
+        assert row["Gateway"] == "192.168.34.6" and row["IPRange"] == "192.168.34.4/30"
+        assert row["AuxiliaryAddresses"] == {"router": "192.168.34.4"}
         run(*opts, "--name", "reuse", "--ip", "192.168.34.3", *command)
         run("rm", "-f", "reuse")
         run("network", "rm", "lab")
